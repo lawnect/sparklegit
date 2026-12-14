@@ -242,3 +242,79 @@ func TestBuildGraphUnpushedDots(t *testing.T) {
 		t.Errorf("pushed root row 2 Cells = %q, want %q", got, "┴")
 	}
 }
+
+func TestBuildGraphCompactsEmptyLaneHoles(t *testing.T) {
+	// Open 10 parallel branches from merge commit "m":
+	// lane 0: main1 -> main0
+	// lanes 1..8: b1..b8 -> base -> main0 (all 8 converge into base, leaving 7 empty holes)
+	// lane 9: r1 -> r2 -> r3 -> r4 -> r5 -> main0 (rightmost branch continues for 5 commits)
+	commits := []Commit{
+		{Hash: "m", Parents: []string{"main1", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "r1"}},
+		{Hash: "b1", Parents: []string{"base"}},
+		{Hash: "b2", Parents: []string{"base"}},
+		{Hash: "b3", Parents: []string{"base"}},
+		{Hash: "b4", Parents: []string{"base"}},
+		{Hash: "b5", Parents: []string{"base"}},
+		{Hash: "b6", Parents: []string{"base"}},
+		{Hash: "b7", Parents: []string{"base"}},
+		{Hash: "b8", Parents: []string{"base"}},
+		{Hash: "base", Parents: []string{"main0"}},
+		{Hash: "r1", Parents: []string{"r2"}},
+		{Hash: "r2", Parents: []string{"r3"}},
+		{Hash: "r3", Parents: []string{"r4"}},
+		{Hash: "r4", Parents: []string{"r5"}},
+		{Hash: "r5", Parents: []string{"main0"}},
+		{Hash: "main1", Parents: []string{"main0"}},
+		{Hash: "main0", Parents: nil},
+	}
+
+	rows := BuildGraph(commits)
+	if len(rows) != len(commits) {
+		t.Fatalf("expected %d rows, got %d", len(commits), len(rows))
+	}
+
+	validBox := map[string]bool{
+		" ": true, "│": true, "─": true,
+		"╭": true, "╮": true, "╰": true, "╯": true,
+		"├": true, "┤": true, "┬": true, "┴": true, "┼": true,
+		"●": true, "↑": true, "↓": true,
+	}
+	for i, r := range rows {
+		if len(r.Cells) != len(r.ConnectorCells) {
+			t.Fatalf("row %d: len(Cells)=%d != len(ConnectorCells)=%d", i, len(r.Cells), len(r.ConnectorCells))
+		}
+		for j, cell := range r.Cells {
+			if !validBox[cell.Char] {
+				t.Errorf("row %d cell %d: invalid glyph %q", i, j, cell.Char)
+			}
+			if cell.ColorIdx < 0 || cell.ColorIdx >= graphColorPaletteSize {
+				t.Errorf("row %d cell %d: ColorIdx out of range: %d", i, j, cell.ColorIdx)
+			}
+		}
+		for j, cell := range r.ConnectorCells {
+			if !validBox[cell.Char] {
+				t.Errorf("row %d connector %d: invalid glyph %q", i, j, cell.Char)
+			}
+			if cell.ColorIdx < 0 || cell.ColorIdx >= graphColorPaletteSize {
+				t.Errorf("row %d connector %d: ColorIdx out of range: %d", i, j, cell.ColorIdx)
+			}
+		}
+	}
+
+	// Row 9 ("base") should compact lane 9 leftward into lane 2 with a smooth ╭───╯ elbow.
+	baseConn := cellsString(rows[9].ConnectorCells)
+	if !strings.Contains(baseConn, "╭") || !strings.Contains(baseConn, "─") || !strings.Contains(baseConn, "╯") {
+		t.Errorf("row 9 (base) ConnectorCells = %q, expected compaction elbow ╭─...─╯", baseConn)
+	}
+
+	// Continuing commits r1..r5 (rows 10..14) must render compactly in <= 6 cells (no blank hole gap).
+	for i := 10; i <= 14; i++ {
+		if len(rows[i].Cells) > 6 {
+			t.Errorf("row %d (%s) len(Cells) = %d (%q), want <= 6 after compaction",
+				i, commits[i].Hash, len(rows[i].Cells), cellsString(rows[i].Cells))
+		}
+		if rows[i].NodeCol != 2 {
+			t.Errorf("row %d (%s) NodeCol = %d, want 2 after compaction", i, commits[i].Hash, rows[i].NodeCol)
+		}
+	}
+}

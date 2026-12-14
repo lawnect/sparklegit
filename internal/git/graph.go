@@ -159,6 +159,40 @@ func BuildGraph(commits []Commit) []GraphRow {
 			}
 		}
 
+		// Compact internal empty lane holes leftward when no merge branch-outs
+		// or convergences share this connector row, so active lanes stay contiguous
+		// without overlapping crossings.
+		type laneShift struct {
+			fromLane int
+			toLane   int
+			colorIdx int
+		}
+		var shifts []laneShift
+		var shiftedFromSet map[int]bool
+		var compactedLanes []graphLane
+		canCompact := len(branchTargets) == 0 && len(convergeLanes) == 0
+		if canCompact {
+			compactedLanes = make([]graphLane, 0, len(nextLanes))
+			for i, l := range nextLanes {
+				if l.hash == "" {
+					continue
+				}
+				toLane := len(compactedLanes)
+				compactedLanes = append(compactedLanes, l)
+				if toLane < i {
+					if shiftedFromSet == nil {
+						shiftedFromSet = make(map[int]bool)
+					}
+					shiftedFromSet[i] = true
+					shifts = append(shifts, laneShift{
+						fromLane: i,
+						toLane:   toLane,
+						colorIdx: l.colorIdx,
+					})
+				}
+			}
+		}
+
 		// 4. Determine shared 2-char-per-lane grid width for Cells and ConnectorCells.
 		numLanes := len(prevLanes)
 		if len(nextLanes) > numLanes {
@@ -202,13 +236,13 @@ func BuildGraph(commits []Commit) []GraphRow {
 			if fromAbove {
 				conns[col].up = true
 			}
-			if !convergeSet[i] {
+			if !convergeSet[i] && !shiftedFromSet[i] {
 				conns[col].down = true
 			}
 			conns[col].colorIdx = nextLanes[i].colorIdx
 			conns[col].hasColor = true
 
-			if i != nodeLane && fromAbove && !convergeSet[i] {
+			if i != nodeLane && fromAbove && !convergeSet[i] && !shiftedFromSet[i] {
 				passThrough[i] = true
 			}
 		}
@@ -317,6 +351,28 @@ func BuildGraph(commits []Commit) []GraphRow {
 			}
 		}
 
+		// Draw leftward compaction connectors for active lanes shifting across empty holes.
+		for _, s := range shifts {
+			fromCol := s.fromLane * 2
+			toCol := s.toLane * 2
+			conns[fromCol].up = true
+			conns[fromCol].left = true
+			conns[toCol].down = true
+			conns[toCol].right = true
+			if !conns[toCol].hasColor {
+				conns[toCol].colorIdx = s.colorIdx
+				conns[toCol].hasColor = true
+			}
+			for x := toCol + 1; x < fromCol; x++ {
+				conns[x].left = true
+				conns[x].right = true
+				if !conns[x].hasColor {
+					conns[x].colorIdx = s.colorIdx
+					conns[x].hasColor = true
+				}
+			}
+		}
+
 		connectorCells := make([]GraphCell, gridWidth)
 		for i, c := range conns {
 			ch := boxChar(c.up, c.down, c.left, c.right)
@@ -334,11 +390,15 @@ func BuildGraph(commits []Commit) []GraphRow {
 			ColorIdx:       nodeColor,
 		}
 
-		// 7. Clear converged lanes and trim trailing empty lanes for the next row.
+		// 7. Clear converged lanes and compact/trim empty lanes for the next row.
 		for _, cl := range convergeLanes {
 			nextLanes[cl] = graphLane{}
 		}
-		lanes = trimTrailingEmptyLanes(nextLanes)
+		if canCompact {
+			lanes = compactedLanes
+		} else {
+			lanes = trimTrailingEmptyLanes(nextLanes)
+		}
 	}
 
 	return rows
