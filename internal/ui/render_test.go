@@ -1,0 +1,3516 @@
+package ui
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/mattn/go-runewidth"
+	"github.com/muesli/termenv"
+	"github.com/papership/sparklegit/internal/ai"
+	"github.com/papership/sparklegit/internal/config"
+	"github.com/papership/sparklegit/internal/git"
+	"github.com/papership/sparklegit/internal/github"
+)
+
+func makeTestApp() *App {
+	cfg := &config.Config{
+		OpenRepos:     []string{"/tmp/demo-repo"},
+		ActiveRepo:    0,
+		Theme:         "sparkle-dark",
+		Language:      "ko",
+		TransparentBg: true,
+		CompactTags:   true,
+		WordWrap:      true,
+		WorkspaceDir:  "/tmp",
+	}
+	app := NewApp(cfg, "/tmp/demo-repo")
+	app.gitClient = git.NewClient("/tmp/demo-repo", "")
+	app.repoInfo = &git.RepoInfo{
+		Name:          "demo-repo",
+		RootPath:      "/tmp/demo-repo",
+		CurrentBranch: "main",
+	}
+	app.welcome.Active = false
+	app.repoDataLoaded = true
+	app.commits = []git.Commit{
+		{
+			Hash: "fb391022aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ShortHash: "fb391022",
+			Parents: []string{"336b6a9fbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+			Author:  "Papership", Email: "hello@papership.net",
+			Date: time.Now(), RelativeDate: "24 hours ago",
+			Subject: "feat: add connected tabs and inline image preview",
+			Refs:    []git.Ref{{Name: "main", Type: "branch", IsHead: true}},
+		},
+		{
+			Hash: "336b6a9fbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", ShortHash: "336b6a9f",
+			Parents: []string{"bd8425bacccccccccccccccccccccccccccccccc", "99999999dddddddddddddddddddddddddddddddd"},
+			Author:  "Papership", Email: "hello@papership.net",
+			Date: time.Now().Add(-48 * time.Hour), RelativeDate: "2 days ago",
+			Subject: "Merge branch 'feat/issues' into main",
+		},
+		{
+			Hash: "bd8425bacccccccccccccccccccccccccccccccc", ShortHash: "bd8425ba",
+			Parents: []string{},
+			Author:  "Papership", Email: "hello@papership.net",
+			Date: time.Now().Add(-72 * time.Hour), RelativeDate: "3 days ago",
+			Subject: "chore: initial commit",
+			Refs:    []git.Ref{{Name: "v1.0.0", Type: "tag"}},
+		},
+	}
+	app.graphRows = git.BuildGraph(app.commits)
+	app.branches = []git.Branch{{Name: "main", IsHead: true, Ahead: 2}}
+	app.tags = []git.Tag{{Name: "v1.0.0", Hash: "bd8425bacccccccccccccccccccccccccccccccc"}}
+	app.statusFiles = []git.FileChange{
+		{Path: "internal/ui/app.go", WorkStatus: "M", Unstaged: true},
+		{Path: "README.md", IndexStatus: "M", Staged: true},
+	}
+	app.detail.RawDiff = "diff --git a/README.md b/README.md\n@@ -1,3 +1,3 @@\n-old line\n+new line\n"
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 32})
+	app.detail.setDiffContent("README.md", app.detail.RawDiff, 80, true)
+	return app
+}
+
+func TestRenderSnapshotsNoOverflow(t *testing.T) {
+	app := makeTestApp()
+
+	checkView := func(name string) {
+		t.Helper()
+		raw := app.View()
+		stripped := ansi.Strip(raw)
+		lines := strings.Split(stripped, "\n")
+		if len(lines) > app.height {
+			t.Errorf("%s: height=%d exceeds %d", name, len(lines), app.height)
+		}
+		for i, ln := range lines {
+			w := ansi.StringWidth(ln)
+			if w > app.width {
+				t.Errorf("%s: line %d width=%d exceeds %d: %q", name, i, w, app.width, ln)
+			}
+		}
+		t.Logf("\n=== %s ===\n%s", name, stripped)
+	}
+
+	// 1. All Commits view
+	app.activeView = ViewCommits
+	checkView("AllCommits")
+
+	// 2. Local Changes view (Tree | Diff on top, Commit Composer on bottom)
+	app.activeView = ViewLocalChanges
+	checkView("LocalChanges")
+
+	// 3. All Commits in horizontal split layout
+	app.activeView = ViewCommits
+	app.layoutMode = "horizontal"
+	checkView("AllCommitsHorizontal")
+
+	// 4. Settings Modal overlaid on top of workspace
+	app.layoutMode = "vertical"
+	app.repoInfo.GitHubOwner = "papership"
+	app.repoInfo.GitHubRepo = "sparklegit"
+	app.openSettingsModal()
+	checkView("OverlaySettingsModal")
+
+	// 5. Hovered tab × + Create Branch Modal overlaid
+	app.closeModal()
+	app.hoveredTabIdx = 0
+	app.runToolbarAction("branch")
+	checkView("OverlayCreateBranchModal")
+	if !strings.Contains(ansi.Strip(app.View()), "×") {
+		t.Errorf("hovered tab close button × not rendered")
+	}
+	app.hoveredTabIdx = -1
+
+	// 6. Changed Files Tree tab + Side-by-Side Diff Modal overlaid
+	app.closeModal()
+	app.commitFiles = []git.CommitFile{
+		{Path: "internal/ui/app.go", Status: "M", Additions: 12, Deletions: 3},
+		{Path: "README.md", Status: "A", Additions: 20, Deletions: 0},
+	}
+	app.detail.setCommitFiles(app.commitFiles)
+	app.detail.ActiveTab = DetailTabChangedFiles
+	checkView("DetailTabChangedFiles")
+
+	app.openSideBySideDiffModal("internal/ui/app.go", app.detail.RawDiff)
+	checkView("OverlaySideBySideDiffModal")
+
+	// 7. Overlay Confirm Modal on top of All Commits (background must stay visible!)
+	app.closeModal()
+	app.detail.ActiveTab = DetailTabCommit
+	app.activeView = ViewCommits
+	app.openConfirm("체크아웃 확인", "main 브랜치로 체크아웃할까요?", false, "checkout", "main", "", false, 0)
+	checkView("OverlayConfirmModal")
+	stripped := ansi.Strip(app.View())
+	if !strings.Contains(stripped, "demo-repo") {
+		t.Errorf("OverlayConfirmModal wiped out background workspace!")
+	}
+	// 8. Sparkle Light Opaque mode (workspace + Welcome screen)
+	app.closeModal()
+	app.SetTransparent(false)
+	app.SetTheme("sparkle-light")
+	app.activeView = ViewLocalChanges
+	checkView("SparkleLightOpaqueLocalChanges")
+	app.welcome.Active = true
+	checkView("SparkleLightOpaqueWelcome")
+}
+
+func TestCompactRelTimeAndSBSDiff(t *testing.T) {
+	now := time.Now()
+	if got := formatCompactRelTime(now.Add(-2*time.Hour), "ko"); got != "-2시간" {
+		t.Fatalf("ko 2h = %q, want -2시간", got)
+	}
+	if got := formatCompactRelTime(now.Add(-2*time.Hour), "en"); got != "-2h" {
+		t.Fatalf("en 2h = %q, want -2h", got)
+	}
+	if got := formatCompactRelTime(now.Add(-3*24*time.Hour), "de"); got != "-3T" {
+		t.Fatalf("de 3d = %q, want -3T", got)
+	}
+
+	raw := "diff --git a/foo.go b/foo.go\n@@ -10,3 +10,3 @@\n ctx\n-old\n+new\n"
+	lines, adds, dels := parseSideBySideDiff(raw)
+	if adds != 1 || dels != 1 || len(lines) != 3 {
+		t.Fatalf("parseSideBySideDiff got len=%d add=%d del=%d, want 3/1/1", len(lines), adds, dels)
+	}
+	if lines[2].LeftKind != sbsDel || lines[2].LeftText != "old" || lines[2].RightKind != sbsAdd || lines[2].RightText != "new" {
+		t.Fatalf("paired line mismatch: %+v", lines[2])
+	}
+}
+
+func TestRunewidthAmbiguousWidthOne(t *testing.T) {
+	if got := runewidth.StringWidth("모델·사설망"); got != 11 {
+		t.Fatalf("runewidth.StringWidth(%q) = %d, want 11", "모델·사설망", got)
+	}
+	for _, s := range []string{"·", "…", "—", "─", "│", "✓", "↑", "◇"} {
+		if got := runewidth.StringWidth(s); got != 1 {
+			t.Errorf("runewidth.StringWidth(%q) = %d, want 1", s, got)
+		}
+	}
+}
+
+func TestLocalChangesAIAndModelModals(t *testing.T) {
+	app := makeTestApp()
+	app.cfg.Theme = "sparkle-light"
+	app.cfg.TransparentBg = false
+	app.cfg.AIAgent = "claude"
+	app.cfg.AIModel = "sonnet"
+	app.SetTheme("sparkle-light")
+	app.ToggleTransparent(false)
+
+	check := func(name string) {
+		t.Helper()
+		raw := app.View()
+		stripped := ansi.Strip(raw)
+		lines := strings.Split(stripped, "\n")
+		if len(lines) > app.height {
+			t.Fatalf("%s: height=%d > %d", name, len(lines), app.height)
+		}
+		for i, ln := range lines {
+			if w := ansi.StringWidth(ln); w > app.width {
+				t.Fatalf("%s: line %d width=%d > %d: %q", name, i, w, app.width, ln)
+			}
+		}
+	}
+
+	app.activeView = ViewLocalChanges
+	app.rebuildChangeRows()
+	check("LocalChangesLightOpaque")
+	if app.changesView.AIBtnW <= 0 || app.changesView.CommitBtnW <= 0 || app.changesView.StashBtnW <= 0 {
+		t.Fatalf("expected non-zero composer button widths: ai=%d commit=%d stash=%d",
+			app.changesView.AIBtnW, app.changesView.CommitBtnW, app.changesView.StashBtnW)
+	}
+	if app.changesView.AIBtnX+app.changesView.AIBtnW != app.changesView.CommitBtnX {
+		t.Fatalf("expected AI and Commit buttons to be joined: ai=[%d,+%d) commit=%d",
+			app.changesView.AIBtnX, app.changesView.AIBtnW, app.changesView.CommitBtnX)
+	}
+
+	app.openSettingsModal()
+	check("SettingsWithAgentAndModel")
+
+	app.openAgentPickerModal()
+	check("AgentPickerModal")
+
+	app.openModelPickerModal()
+	app.Update(aiModelsLoadedMsg{models: []string{"default", "sonnet", "opus", "haiku"}})
+	check("ModelPickerModal")
+
+	app.openLangPickerModal()
+	app.modal.LangOffset = 15
+	check("LangPickerModalScrolled")
+	if app.modal.LangViewH <= 0 || app.modal.LangViewH > 12 {
+		t.Fatalf("unexpected LangViewH=%d, want 1..12", app.modal.LangViewH)
+	}
+
+	// Verify close tab confirmation flow
+	app.closeModal()
+	app.openCloseTabConfirm(0)
+	if app.modal.Kind != ModalConfirm || app.modal.Confirm.Action != "close_tab" || app.modal.Confirm.Index != 0 {
+		t.Fatalf("expected close_tab confirm modal, got kind=%v confirm=%+v", app.modal.Kind, app.modal.Confirm)
+	}
+	check("CloseTabConfirmModal")
+	app.executeConfirmedAction()
+	if len(app.cfg.OpenRepos) != 0 {
+		t.Fatalf("expected OpenRepos to be empty after confirming close_tab, got %v", app.cfg.OpenRepos)
+	}
+}
+
+func TestPaintOpaqueBgNoBlackHoles(t *testing.T) {
+	prevMode := TransparentMode
+	defer func() { TransparentMode = prevMode }()
+
+	bg := lipgloss.Color("#f6f8fa")
+	input := "\x1b[38;2;106;115;125m커밋 검색...\x1b[0m          "
+
+	TransparentMode = true
+	if got := paintOpaqueBg(input, bg); got != input {
+		t.Fatalf("TransparentMode should return input unchanged, got %q", got)
+	}
+
+	TransparentMode = false
+	got := paintOpaqueBg(input, bg)
+	bgPrefix := bgANSIPrefix(bg)
+	if bgPrefix == "" {
+		t.Fatalf("expected non-empty ANSI bg prefix for %q", bg)
+	}
+	if !strings.HasPrefix(got, bgPrefix) {
+		t.Fatalf("expected painted string to start with %q, got %q", bgPrefix, got)
+	}
+	if strings.Contains(got, "\x1b[0m ") {
+		t.Fatalf("found unstyled space immediately after ANSI reset (black hole!): %q", got)
+	}
+	if !strings.HasSuffix(got, "\x1b[0m") {
+		t.Fatalf("expected painted string to end with reset, got %q", got)
+	}
+
+	// Verify overlayAt pads CJK boundary gaps using surfaceStyle(ColorText, ColorBg)
+	prevBg := ColorBg
+	ColorBg = lipgloss.Color("#ffffff")
+	defer func() { ColorBg = prevBg }()
+	base := "가나다라마바" // 12 columns (6x 2-col Hangul runes)
+	over := "XXXX"   // 4 columns at startX=1..5 (slices "가" at col 1 and "다" at col 5)
+	comp, _, _, _, _ := overlayAt(base, over, 1, 0, 12, 1)
+	if w := ansi.StringWidth(ansi.Strip(comp)); w != 12 {
+		t.Fatalf("overlayAt CJK boundary width = %d, want 12 (%q)", w, ansi.Strip(comp))
+	}
+	wantPad := surfaceStyle(ColorText, ColorBg).Render(" ")
+	if !strings.HasPrefix(comp, wantPad) {
+		t.Fatalf("overlayAt CJK left gap = %q, want prefix %q", comp, wantPad)
+	}
+}
+
+func TestStaleAsyncMessagesAndResetRepoState(t *testing.T) {
+	app := makeTestApp()
+	app.repoLoadGen = 5
+	app.commitDetailGen = 3
+	app.diffGen = 4
+	app.ghGen = 2
+	app.aiGen = 7
+	app.authGen = 9
+	app.nearbyGen = 6
+
+	app.busy = true
+	app.aiGenerating = true
+	app.repoLoading = true
+	app.modal.Kind = ModalGitHubAuth
+	app.modal.AuthPolling = true
+	app.statusErr = ""
+
+	// Stale messages from old repo or old generation must NOT mutate busy/aiGenerating/AuthPolling/state.
+	app.Update(repoLoadedMsg{repoPath: "/tmp/other-repo", gen: 5, err: errors.New("stale")})
+	app.Update(repoLoadedMsg{repoPath: "/tmp/demo-repo", gen: 4, err: errors.New("stale gen")})
+	app.Update(commitDetailLoadedMsg{repoPath: "/tmp/demo-repo", gen: 2, hash: "old", err: errors.New("stale")})
+	app.Update(diffLoadedMsg{repoPath: "/tmp/demo-repo", gen: 3, title: "old", err: errors.New("stale")})
+	app.Update(diffModalLoadedMsg{repoPath: "/tmp/demo-repo", gen: 3, title: "old", err: errors.New("stale")})
+	app.Update(filePreviewLoadedMsg{repoPath: "/tmp/demo-repo", gen: 3, relPath: "old", err: errors.New("stale")})
+	app.Update(prsLoadedMsg{repoPath: "/tmp/demo-repo", gen: 1, state: "open", err: errors.New("stale")})
+	app.Update(issuesLoadedMsg{repoPath: "/tmp/demo-repo", gen: 1, state: "open", err: errors.New("stale")})
+	app.Update(commitChecksLoadedMsg{repoPath: "/tmp/demo-repo", gen: 1, sha: "abc", summary: &github.CheckSummary{State: "success"}})
+	app.Update(prCreatedMsg{repoPath: "/tmp/other-repo", gen: 2, err: errors.New("stale")})
+	app.Update(issueCreatedMsg{repoPath: "/tmp/other-repo", gen: 2, err: errors.New("stale")})
+	app.Update(gitOpDoneMsg{repoPath: "/tmp/other-repo", action: "Pull", err: errors.New("stale")})
+	app.Update(aiCommitMsgLoadedMsg{repoPath: "/tmp/demo-repo", gen: 6, err: errors.New("stale")})
+	app.Update(oauthTokenMsg{gen: 8, err: errors.New("stale")})
+	app.Update(nearbyReposLoadedMsg{gen: 5, workspaceRepos: []string{"/tmp/stale"}})
+
+	if !app.busy || !app.aiGenerating || !app.repoLoading || !app.modal.AuthPolling {
+		t.Fatalf("stale messages mutated flags: busy=%v ai=%v repoLoading=%v authPolling=%v",
+			app.busy, app.aiGenerating, app.repoLoading, app.modal.AuthPolling)
+	}
+	if app.statusErr != "" || len(app.commitChecks) != 0 || len(app.welcome.WorkspaceRepos) != 0 {
+		t.Fatalf("stale messages mutated state: statusErr=%q checks=%d ws=%d",
+			app.statusErr, len(app.commitChecks), len(app.welcome.WorkspaceRepos))
+	}
+
+	// Verify resetRepoState clears everything cleanly.
+	app.commitFiles = []git.CommitFile{{Path: "a.go", Status: "M"}}
+	app.commitTree = []string{"a.go"}
+	app.branches = []git.Branch{{Name: "main"}}
+	app.remotes = []git.Remote{{Name: "origin"}}
+	app.tags = []git.Tag{{Name: "v1"}}
+	app.stashes = []git.Stash{{Index: 0}}
+	app.submodules = []git.Submodule{{Path: "sub"}}
+	app.prs = []github.PullRequest{{Number: 1}}
+	app.issues = []github.Issue{{Number: 2}}
+	app.resetRepoState()
+	if app.repoInfo != nil || len(app.commits) != 0 || len(app.branches) != 0 ||
+		len(app.remotes) != 0 || len(app.tags) != 0 || len(app.stashes) != 0 ||
+		len(app.submodules) != 0 || len(app.commitFiles) != 0 || len(app.commitTree) != 0 ||
+		len(app.prs) != 0 || len(app.issues) != 0 || app.detail.DiffTitle != "" {
+		t.Fatalf("resetRepoState left stale repository fields behind")
+	}
+}
+
+func TestLeftPaneScrollbarsNotShadowed(t *testing.T) {
+	app := makeTestApp()
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 32})
+	sidebarW, mainW, _, topH, _ := app.layout()
+	rightStartX := 1 + sidebarW + 1
+
+	// 1. Sidebar files scrollbar at msg.X == sidebarW-1 (1-col gap at sidebarW, divider at sidebarW+1)
+	app.sidebar.Mode = sidebarModeFiles
+	app.View()
+	app.draggingScrollbar = ""
+	app.resizingSidebar = false
+	app.Update(tea.MouseMsg{X: sidebarW - 1, Y: 6 + app.filesView.ListTopY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.draggingScrollbar != "sidebar_files" || app.resizingSidebar {
+		t.Fatalf("sidebar_files scrollbar shadowed: dragging=%q resizing=%v", app.draggingScrollbar, app.resizingSidebar)
+	}
+
+	// 2. Sidebar top & bot scrollbars at msg.X == sidebarW-1
+	app.sidebar.Mode = sidebarModeGit
+	app.View()
+	if app.sidebar.TopListY >= 0 && app.sidebar.TopListH > 0 {
+		app.draggingScrollbar = ""
+		app.resizingSidebar = false
+		app.Update(tea.MouseMsg{X: sidebarW - 1, Y: 6 + app.sidebar.TopListY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if app.draggingScrollbar != "sidebar_top" || app.resizingSidebar {
+			t.Fatalf("sidebar_top scrollbar shadowed: dragging=%q resizing=%v", app.draggingScrollbar, app.resizingSidebar)
+		}
+	}
+	if app.sidebar.BotListY >= 0 && app.sidebar.BotListH > 0 {
+		app.draggingScrollbar = ""
+		app.resizingSidebar = false
+		app.Update(tea.MouseMsg{X: sidebarW - 1, Y: 6 + app.sidebar.BotListY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if app.draggingScrollbar != "sidebar_bot" || app.resizingSidebar {
+			t.Fatalf("sidebar_bot scrollbar shadowed: dragging=%q resizing=%v", app.draggingScrollbar, app.resizingSidebar)
+		}
+	}
+
+	// 3. Commits vertical split scrollbar at innerX == leftW-2 (1-col gap at leftW-1, divider is leftW)
+	app.activeView = ViewCommits
+	app.layoutMode = "vertical"
+	leftW, _ := app.commitsSplitWidths(mainW)
+	app.draggingScrollbar = ""
+	app.resizingCommitsSplit = false
+	app.Update(tea.MouseMsg{X: rightStartX + leftW - 2, Y: 8, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.draggingScrollbar != "commits" || app.resizingCommitsSplit {
+		t.Fatalf("commits scrollbar shadowed: dragging=%q resizing=%v", app.draggingScrollbar, app.resizingCommitsSplit)
+	}
+
+	// 4. Issues & PRs vertical split scrollbars at innerX == leftW-2
+	for _, view := range []MainViewKind{ViewIssues, ViewPullRequests} {
+		app.activeView = view
+		ghLeftW, _ := app.ghSplitWidths(mainW)
+		app.draggingScrollbar = ""
+		app.resizingGHSplit = false
+		app.Update(tea.MouseMsg{X: rightStartX + ghLeftW - 2, Y: 10, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		want := "issues"
+		if view == ViewPullRequests {
+			want = "prs"
+		}
+		if app.draggingScrollbar != want || app.resizingGHSplit {
+			t.Fatalf("%s scrollbar shadowed: dragging=%q resizing=%v", want, app.draggingScrollbar, app.resizingGHSplit)
+		}
+	}
+
+	// 5. Local Changes file list scrollbar at innerX == leftW-2
+	app.activeView = ViewLocalChanges
+	chLeftW, _ := app.changesSplitWidths(mainW)
+	app.draggingScrollbar = ""
+	app.resizingChangesSplit = false
+	if topH >= 4 {
+		app.Update(tea.MouseMsg{X: rightStartX + chLeftW - 2, Y: 8, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if app.draggingScrollbar != "changes" || app.resizingChangesSplit {
+			t.Fatalf("changes scrollbar shadowed: dragging=%q resizing=%v", app.draggingScrollbar, app.resizingChangesSplit)
+		}
+	}
+}
+
+func TestDetailTabFileTreeDoubleClickAndOverscroll(t *testing.T) {
+	app := makeTestApp()
+	app.activeView = ViewCommits
+	app.layoutMode = "vertical"
+	app.detail.ActiveTab = DetailTabFileTree
+	app.commitTree = []string{"README.md", "main.go"}
+	app.detail.setFileTree(app.commitTree, app.tr.NoTreeFiles)
+	app.View()
+
+	sidebarW, mainW, _, _, _ := app.layout()
+	leftW, _ := app.commitsSplitWidths(mainW)
+	detailX := 1 + sidebarW + 1 + leftW + 1 + 2
+
+	// Single click selects without opening diff modal
+	app.Update(tea.MouseMsg{X: detailX, Y: 8, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.detail.TreeLastClickIdx != 0 {
+		t.Fatalf("expected TreeLastClickIdx=0 after single click, got %d", app.detail.TreeLastClickIdx)
+	}
+	if app.modal.Kind == ModalSideBySideDiff {
+		t.Fatalf("single click on DetailTabFileTree should not open side-by-side diff modal")
+	}
+
+	// Second click within 450ms returns command to load diff modal
+	_, cmd := app.Update(tea.MouseMsg{X: detailX, Y: 8, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if cmd == nil {
+		t.Fatalf("double click on DetailTabFileTree file should return a cmd")
+	}
+
+	// Wheel overscroll clamp on filesView and changesView
+	app.filesView.Entries = make([]fileTreeEntry, 25)
+	app.changesView.Rows = make([]changeRow, 15)
+	app.sidebar.Mode = sidebarModeFiles
+	app.View()
+	for i := 0; i < 30; i++ {
+		app.Update(tea.MouseMsg{X: 5, Y: 10, Button: tea.MouseButtonWheelDown})
+	}
+	_, _, middleH, topH, _ := app.layout()
+	wantMaxFiles := max(0, len(app.filesView.Entries)-max(1, middleH-app.filesView.ListTopY))
+	if app.filesView.Offset != wantMaxFiles {
+		t.Fatalf("filesView.Offset = %d, want %d", app.filesView.Offset, wantMaxFiles)
+	}
+
+	app.activeView = ViewLocalChanges
+	for i := 0; i < 30; i++ {
+		app.Update(tea.MouseMsg{X: 1 + sidebarW + 5, Y: 10, Button: tea.MouseButtonWheelDown})
+	}
+	wantMaxChanges := max(0, len(app.changesView.Rows)-max(1, topH-2))
+	if app.changesView.Offset != wantMaxChanges {
+		t.Fatalf("changesView.Offset = %d, want %d", app.changesView.Offset, wantMaxChanges)
+	}
+}
+
+func TestImageCacheBounded32AndDimsKey(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	img.SetNRGBA(0, 0, color.NRGBA{R: 1, G: 2, B: 3, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	pngBytes := buf.Bytes()
+
+	prevTransport := imageHTTPTransport
+	imageRenderCacheMu.Lock()
+	imageRenderCache = make(map[imageCacheKey]string)
+	imageRenderCacheMu.Unlock()
+	defer func() {
+		imageHTTPTransport = prevTransport
+	}()
+
+	imageHTTPTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(bytes.NewReader(pngBytes)),
+			Header:     http.Header{"Content-Type": []string{"image/png"}},
+		}, nil
+	})
+
+	for i := 0; i < 40; i++ {
+		u := fmt.Sprintf("https://example.com/img-%d.png", i)
+		if _, err := RenderImageFromURL(context.Background(), u, "", 10, 10); err != nil {
+			t.Fatalf("RenderImageFromURL %d: %v", i, err)
+		}
+	}
+
+	imageRenderCacheMu.Lock()
+	n := len(imageRenderCache)
+	imageRenderCacheMu.Unlock()
+	if n > maxImageCacheEntries {
+		t.Fatalf("imageRenderCache grew to %d, want <= %d", n, maxImageCacheEntries)
+	}
+}
+
+func TestDefensiveEdgeCasesNoPanic(t *testing.T) {
+	sizes := [][2]int{
+		{0, 0},
+		{1, 1},
+		{15, 6},
+		{30, 10},
+		{80, 15},
+		{240, 60},
+	}
+	views := []MainViewKind{
+		ViewCommits,
+		ViewLocalChanges,
+		ViewFiles,
+		ViewPullRequests,
+		ViewIssues,
+	}
+	modals := []modalKind{
+		ModalNone,
+		ModalGitHubAuth,
+		ModalQuickLaunch,
+		ModalCreateBranch,
+		ModalCreatePR,
+		ModalCreateIssue,
+		ModalStash,
+		ModalPush,
+		ModalSettings,
+		ModalThemePicker,
+		ModalLangPicker,
+		ModalAgentPicker,
+		ModalModelPicker,
+		ModalHelp,
+		ModalConfirm,
+		ModalSideBySideDiff,
+	}
+
+	// Construct with nil config and empty repo state
+	app := NewApp(nil, "")
+	app.cfg = nil
+	app.gitClient = nil
+	app.repoInfo = nil
+	app.commits = nil
+	app.graphRows = nil
+	app.statusFiles = nil
+
+	for _, welcome := range []bool{true, false} {
+		app.welcome.Active = welcome
+		for _, sz := range sizes {
+			app.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+			for _, vk := range views {
+				app.activeView = vk
+				for _, mk := range modals {
+					app.modal.Kind = mk
+					out := app.View()
+					if sz[0] <= 0 || sz[1] <= 0 {
+						if out != "" {
+							t.Fatalf("expected empty view for %dx%d, got %q", sz[0], sz[1], out)
+						}
+					}
+					// Rapid out-of-bounds mouse events must never panic
+					for _, pos := range [][2]int{{-5, -5}, {9999, 9999}, {0, 0}, {sz[0], sz[1]}} {
+						app.Update(tea.MouseMsg{X: pos[0], Y: pos[1], Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+						app.Update(tea.MouseMsg{X: pos[0], Y: pos[1], Action: tea.MouseActionMotion})
+						app.Update(tea.MouseMsg{X: pos[0], Y: pos[1], Button: tea.MouseButtonWheelDown})
+						app.Update(tea.MouseMsg{X: pos[0], Y: pos[1], Action: tea.MouseActionRelease})
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestGitHubAuthModalQuickAndDeviceTabs(t *testing.T) {
+	app := makeTestApp()
+	app.SetTransparent(false)
+	app.SetTheme("sparkle-light")
+	app.openGitHubAuthModal()
+	app.modal.AuthHasGHCLI = true
+
+	if app.modal.AuthTab != 0 || !app.modal.TokenInput.Focused() {
+		t.Fatalf("expected Quick Sign-In tab (0) with TokenInput focused, got tab=%d focused=%v",
+			app.modal.AuthTab, app.modal.TokenInput.Focused())
+	}
+
+	raw := app.View()
+	stripped := ansi.Strip(raw)
+	if !strings.Contains(stripped, "GitHub CLI (gh)") || !strings.Contains(stripped, "OAuth Device Flow") {
+		t.Fatalf("expected GitHub CLI button and OAuth Device Flow tab in rendered modal:\n%s", stripped)
+	}
+
+	hasHit := func(id string) bool {
+		for _, h := range app.modal.RelHits {
+			if h.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	for _, id := range []string{"gh:tab:0", "gh:tab:1", "gh:import_cli", "gh:open_pat_url", "gh:login_pat"} {
+		if !hasHit(id) {
+			t.Fatalf("missing expected modal hit %q", id)
+		}
+	}
+
+	// Empty token submit shows validation error without polling
+	if cmd := app.submitGHToken(); cmd != nil || app.modal.AuthError == "" {
+		t.Fatalf("expected error on empty token submit, got cmd=%v err=%q", cmd, app.modal.AuthError)
+	}
+
+	// Non-empty token starts validation polling
+	app.modal.TokenInput.SetValue("ghp_testtoken123")
+	if cmd := app.submitGHToken(); cmd == nil || !app.modal.AuthPolling {
+		t.Fatalf("expected cmd and AuthPolling=true on token submit, got cmd=%v polling=%v", cmd, app.modal.AuthPolling)
+	}
+
+	// Switch to OAuth Device Flow tab
+	app.modal.AuthPolling = false
+	app.switchGitHubAuthTab(1)
+	if app.modal.AuthTab != 1 {
+		t.Fatalf("expected AuthTab=1, got %d", app.modal.AuthTab)
+	}
+	devStripped := ansi.Strip(app.View())
+	if !strings.Contains(devStripped, "Client ID") {
+		t.Fatalf("expected Client ID prompt on Device Flow tab:\n%s", devStripped)
+	}
+}
+
+func TestSmartInlineTagPlacement(t *testing.T) {
+	app := makeTestApp()
+	app.compactTags = false
+	app.commits = []git.Commit{
+		{
+			Hash:         "11111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			ShortHash:    "11111111",
+			Author:       "Papership",
+			Date:         time.Now(),
+			RelativeDate: "방금",
+			Subject:      "chore(ui-sface): 0.103.0 판 올림",
+			Refs: []git.Ref{
+				{Name: "ui-v3.122.0", Type: "tag"},
+				{Name: "ui-sface-v0.103.0", Type: "tag"},
+			},
+		},
+	}
+	app.graphRows = git.BuildGraph(app.commits)
+
+	// 1. Wide pane: subject + 2 tags fit on Line 1 without truncating subject -> inline, NO IsTagRow.
+	wideOut := ansi.Strip(app.renderCommitsPane(110, 6))
+	wideLines := strings.Split(wideOut, "\n")
+	if !strings.Contains(wideLines[0], "chore(ui-sface): 0.103.0 판 올림") ||
+		!strings.Contains(wideLines[0], "◇ ui-v3.122.0") ||
+		!strings.Contains(wideLines[0], "◇ ui-sface-v0.103.0") {
+		t.Fatalf("expected inline subject + tags on Line 1 in wide pane, got line 0: %q", wideLines[0])
+	}
+	for _, vr := range app.commitsView.VisualRows {
+		if vr.IsTagRow {
+			t.Fatalf("expected no IsTagRow when tags fit inline, got %+v", vr)
+		}
+	}
+
+	// 2. Narrow pane: inline tags wouldn't fit without truncating subject -> Line 1 clean, IsTagRow emitted on Line 2.
+	narrowOut := ansi.Strip(app.renderCommitsPane(55, 6))
+	narrowLines := strings.Split(narrowOut, "\n")
+	if strings.Contains(narrowLines[0], "◇ ui-v3.122.0") {
+		t.Fatalf("expected tags NOT inline in narrow pane, got line 0: %q", narrowLines[0])
+	}
+	if !strings.Contains(narrowLines[1], "◇ ui-v3.122.0") {
+		t.Fatalf("expected tags on Line 2 in narrow pane, got line 1: %q", narrowLines[1])
+	}
+	hasTagRow := false
+	for _, vr := range app.commitsView.VisualRows {
+		if vr.IsTagRow {
+			hasTagRow = true
+		}
+	}
+	if !hasTagRow {
+		t.Fatalf("expected IsTagRow in VisualRows for narrow pane")
+	}
+}
+
+func TestRestoreLastSessionSettingAndStartup(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	repo1 := t.TempDir()
+	repo2 := t.TempDir()
+	missing := t.TempDir()
+	_ = os.RemoveAll(missing)
+
+	// 1. RestoreLastSession == false -> Welcome stays active when no initialRepoPath
+	cfgOff := &config.Config{
+		OpenRepos:          []string{repo1, repo2},
+		ActiveRepo:         1,
+		RestoreLastSession: false,
+		Theme:              "sparkle-dark",
+		Language:           "ko",
+		TransparentBg:      true,
+	}
+	appOff := NewApp(cfgOff, "")
+	if !appOff.welcome.Active || appOff.gitClient != nil {
+		t.Fatalf("expected Welcome when RestoreLastSession=false, got welcome=%v gitClient=%v", appOff.welcome.Active, appOff.gitClient)
+	}
+
+	// 2. RestoreLastSession == true -> prunes missing repos and opens active valid repo
+	cfgOn := &config.Config{
+		OpenRepos:          []string{missing, repo1, repo2},
+		ActiveRepo:         2,
+		RestoreLastSession: true,
+		Theme:              "sparkle-dark",
+		Language:           "ko",
+		TransparentBg:      true,
+	}
+	appOn := NewApp(cfgOn, "")
+	if appOn.welcome.Active || appOn.gitClient == nil {
+		t.Fatalf("expected restored repo session, got welcome=%v gitClient=%v", appOn.welcome.Active, appOn.gitClient)
+	}
+	if appOn.gitClient.RepoPath != repo2 || len(cfgOn.OpenRepos) != 2 || cfgOn.ActiveRepo != 1 {
+		t.Fatalf("unexpected restored state: path=%q open=%v active=%d", appOn.gitClient.RepoPath, cfgOn.OpenRepos, cfgOn.ActiveRepo)
+	}
+
+	// 3. Settings Modal shows toggle row & toggles RestoreLastSession
+	appOn.openSettingsModal()
+	stripped := ansi.Strip(appOn.View())
+	if !strings.Contains(stripped, "마지막 세션 자동 열기") {
+		t.Fatalf("expected Settings modal to render restore session row:\n%s", stripped)
+	}
+	appOn.activateSettingsRow(7)
+	if cfgOn.RestoreLastSession {
+		t.Fatalf("expected activateSettingsRow(7) to toggle RestoreLastSession off")
+	}
+	loaded, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load() error: %v", err)
+	}
+	if loaded.RestoreLastSession {
+		t.Fatalf("expected persisted RestoreLastSession=false, got true")
+	}
+
+	// 4. Welcome screen shows "Restore Last Window" as very first action with tab count hint
+	acts := appOff.welcomeActions()
+	if len(acts) == 0 || acts[0].ID != "restore_session" || acts[0].Value != "2개 탭" {
+		t.Fatalf("expected restore_session with '2개 탭' as first welcome action, got %+v", acts)
+	}
+	wOut := ansi.Strip(appOff.View())
+	if !strings.Contains(wOut, "마지막 창 복원") || !strings.Contains(wOut, "2개 탭") {
+		t.Fatalf("expected Welcome view to render restore action and tab count:\n%s", wOut)
+	}
+	appOff.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	if appOff.welcome.Active || appOff.gitClient == nil || appOff.gitClient.RepoPath != repo2 {
+		t.Fatalf("expected 'r' key on Welcome to restore %q, got welcome=%v gitClient=%v", repo2, appOff.welcome.Active, appOff.gitClient)
+	}
+
+	// 5. Fallback to RecentRepos[0] when OpenRepos is empty
+	cfgRecent := &config.Config{
+		RecentRepos: []string{repo1},
+		Theme:       "sparkle-dark",
+		Language:    "en",
+	}
+	appRecent := NewApp(cfgRecent, "")
+	rActs := appRecent.welcomeActions()
+	if len(rActs) == 0 || rActs[0].ID != "restore_session" || rActs[0].Value != filepath.Base(repo1) {
+		t.Fatalf("expected recent fallback restore_session with %q, got %+v", filepath.Base(repo1), rActs)
+	}
+}
+
+func TestWelcomeRepoSortAndDropdown(t *testing.T) {
+	app := makeTestApp()
+	app.welcome.Active = true
+	now := time.Now()
+	app.welcome.WorkspaceRepos = []string{
+		"/tmp/ws/beta",
+		"/tmp/ws/alpha",
+		"/tmp/ws/gamma",
+	}
+	app.welcome.RepoModTimes = map[string]time.Time{
+		"/tmp/ws/alpha": now.Add(-3 * time.Hour),
+		"/tmp/ws/beta":  now.Add(-1 * time.Hour),
+		"/tmp/ws/gamma": now.Add(-2 * time.Hour),
+	}
+
+	// Default sort is "date" descending (newest first) -> beta (-1h), gamma (-2h), alpha (-3h)
+	items := app.buildWelcomeRepoItems()
+	if len(items) < 3 || items[0].Label != "beta" || items[1].Label != "gamma" || items[2].Label != "alpha" {
+		t.Fatalf("expected date-desc order [beta gamma alpha], got %+v", items)
+	}
+
+	// Render Welcome screen and verify sort pill + hit region
+	stripped := ansi.Strip(app.View())
+	if !strings.Contains(stripped, "날짜순 ↓ ▾") {
+		t.Fatalf("expected '날짜순 ↓ ▾' sort pill in Welcome view:\n%s", stripped)
+	}
+	var sortHit *welcomeHit
+	for i := range app.welcome.Hits {
+		if app.welcome.Hits[i].Kind == "welcome:sort_menu" {
+			sortHit = &app.welcome.Hits[i]
+			break
+		}
+	}
+	if sortHit == nil {
+		t.Fatalf("missing welcome:sort_menu hit region")
+	}
+
+	// Click sort pill -> opens context menu with 2 options
+	app.Update(tea.MouseMsg{X: sortHit.X1, Y: sortHit.Y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if !app.contextMenu.Open || len(app.contextMenu.Items) != 2 {
+		t.Fatalf("expected open contextMenu with 2 sort options, open=%v items=%d", app.contextMenu.Open, len(app.contextMenu.Items))
+	}
+	menuView := ansi.Strip(app.View())
+	if !strings.Contains(menuView, "✓ 날짜순") || !strings.Contains(menuView, "↓") || !strings.Contains(menuView, "이름순") {
+		t.Fatalf("expected 2-item sort dropdown overlay on Welcome screen:\n%s", menuView)
+	}
+
+	// Selecting already-active "date" toggles SortAsc to true (oldest first) -> alpha, gamma, beta
+	app.executeContextMenuItem(app.contextMenu.Items[0])
+	itemsDateAsc := app.buildWelcomeRepoItems()
+	if itemsDateAsc[0].Label != "alpha" || itemsDateAsc[1].Label != "gamma" || itemsDateAsc[2].Label != "beta" {
+		t.Fatalf("expected date-asc [alpha gamma beta], got %+v", itemsDateAsc)
+	}
+	if !strings.Contains(ansi.Strip(app.View()), "날짜순 ↑ ▾") {
+		t.Fatalf("expected '날짜순 ↑ ▾' pill after toggling date direction")
+	}
+
+	// Switch to "name" -> defaults to ascending ↑ (alpha, beta, gamma)
+	app.executeContextMenuItem(app.contextMenu.Items[1])
+	itemsAsc := app.buildWelcomeRepoItems()
+	if itemsAsc[0].Label != "alpha" || itemsAsc[1].Label != "beta" || itemsAsc[2].Label != "gamma" {
+		t.Fatalf("expected name-asc [alpha beta gamma], got %+v", itemsAsc)
+	}
+	if !strings.Contains(ansi.Strip(app.View()), "이름순 ↑ ▾") {
+		t.Fatalf("expected '이름순 ↑ ▾' pill after switching to name")
+	}
+
+	// Selecting active "name" toggles SortAsc to false ↓ (gamma, beta, alpha)
+	app.executeContextMenuItem(app.contextMenu.Items[1])
+	itemsDesc := app.buildWelcomeRepoItems()
+	if itemsDesc[0].Label != "gamma" || itemsDesc[1].Label != "beta" || itemsDesc[2].Label != "alpha" {
+		t.Fatalf("expected name-desc [gamma beta alpha], got %+v", itemsDesc)
+	}
+	if !strings.Contains(ansi.Strip(app.View()), "이름순 ↓ ▾") {
+		t.Fatalf("expected '이름순 ↓ ▾' pill after toggling name direction")
+	}
+}
+
+func TestWelcomeOpenBadgeAndPinnedRightClick(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	app := makeTestApp()
+	app.welcome.Active = true
+	now := time.Now()
+
+	app.cfg.OpenRepos = []string{"/tmp/ws/alpha"}
+	app.welcome.WorkspaceRepos = []string{
+		"/tmp/ws/beta",
+		"/tmp/ws/alpha",
+		"/tmp/ws/gamma",
+	}
+	app.welcome.RepoModTimes = map[string]time.Time{
+		"/tmp/ws/alpha": now.Add(-3 * time.Hour),
+		"/tmp/ws/beta":  now.Add(-1 * time.Hour),
+		"/tmp/ws/gamma": now.Add(-2 * time.Hour),
+	}
+
+	// Render and verify open badge on alpha
+	stripped := ansi.Strip(app.View())
+	if !strings.Contains(stripped, "● 열림") {
+		t.Fatalf("expected '● 열림' open badge in Welcome view:\n%s", stripped)
+	}
+
+	// Find repo hit for alpha (currently row index 2 because date-desc order is beta, gamma, alpha)
+	var alphaHit *welcomeHit
+	for i := range app.welcome.Hits {
+		if app.welcome.Hits[i].Kind == "repo" && app.welcome.Hits[i].Index == 2 {
+			alphaHit = &app.welcome.Hits[i]
+			break
+		}
+	}
+	if alphaHit == nil {
+		t.Fatalf("missing repo hit for alpha")
+	}
+
+	// Right-click alpha -> opens context menu with Pin + Open
+	app.Update(tea.MouseMsg{X: alphaHit.X1 + 2, Y: alphaHit.Y, Action: tea.MouseActionPress, Button: tea.MouseButtonRight})
+	if !app.contextMenu.Open || len(app.contextMenu.Items) != 2 {
+		t.Fatalf("expected contextMenu with 2 items, open=%v len=%d", app.contextMenu.Open, len(app.contextMenu.Items))
+	}
+	if app.contextMenu.Items[0].Action != "welcome_toggle_pin" || !strings.Contains(app.contextMenu.Items[0].Label, "상단에 고정") {
+		t.Fatalf("unexpected pin menu item: %+v", app.contextMenu.Items[0])
+	}
+
+	// Pin alpha -> floats to top even though it has oldest timestamp
+	app.executeContextMenuItem(app.contextMenu.Items[0])
+	app.closeContextMenu()
+	items := app.buildWelcomeRepoItems()
+	if items[0].Label != "alpha" || !items[0].IsPinned || items[1].Label != "beta" || items[2].Label != "gamma" {
+		t.Fatalf("expected pinned alpha at top followed by [beta gamma], got %+v", items)
+	}
+	if !strings.Contains(ansi.Strip(app.View()), "★") {
+		t.Fatalf("expected gold ★ indicator for pinned repo")
+	}
+
+	// Verify persisted PinnedRepos
+	loaded, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load() error: %v", err)
+	}
+	if !loaded.IsPinnedRepo("/tmp/ws/alpha") {
+		t.Fatalf("expected alpha to be persisted in PinnedRepos, got %v", loaded.PinnedRepos)
+	}
+
+	// Right-click pinned alpha -> shows Unpin label
+	var topHit *welcomeHit
+	for i := range app.welcome.Hits {
+		if app.welcome.Hits[i].Kind == "repo" && app.welcome.Hits[i].Index == 0 {
+			topHit = &app.welcome.Hits[i]
+			break
+		}
+	}
+	if topHit == nil {
+		t.Fatalf("missing hit for top pinned repo")
+	}
+	app.Update(tea.MouseMsg{X: topHit.X1 + 2, Y: topHit.Y, Action: tea.MouseActionPress, Button: tea.MouseButtonRight})
+	if !strings.Contains(app.contextMenu.Items[0].Label, "고정 해제") {
+		t.Fatalf("expected unpin label when already pinned, got %+v", app.contextMenu.Items[0])
+	}
+}
+
+func TestScroll20kCommitsFast(t *testing.T) {
+	app := makeTestApp()
+	app.Update(tea.WindowSizeMsg{Width: 160, Height: 48})
+	app.activeView = ViewCommits
+	app.layoutMode = "vertical"
+
+	const total = 20000
+	commits := make([]git.Commit, total)
+	now := time.Now()
+	for i := 0; i < total; i++ {
+		hash := fmt.Sprintf("%040x", total-i)
+		var parents []string
+		if i+1 < total {
+			parents = []string{fmt.Sprintf("%040x", total-(i+1))}
+		}
+		var refs []git.Ref
+		if i == 0 {
+			refs = []git.Ref{{Name: "main", Type: "branch", IsHead: true}}
+		} else if i%500 == 0 {
+			refs = []git.Ref{{Name: fmt.Sprintf("v1.%d.0", i/500), Type: "tag"}}
+		}
+		commits[i] = git.Commit{
+			Hash:         hash,
+			ShortHash:    hash[:8],
+			Parents:      parents,
+			Author:       "Papership",
+			Email:        "hello@papership.net",
+			Date:         now.Add(-time.Duration(i) * time.Minute),
+			RelativeDate: "1m",
+			Subject:      fmt.Sprintf("feat: commit item #%d for scrolling benchmark", i),
+			Refs:         refs,
+		}
+	}
+	app.commits = commits
+	app.graphRows = git.BuildGraph(commits)
+	app.invalidateCommitVisualRows()
+
+	// Warm cache with initial render
+	_ = app.View()
+	if !app.commitsView.visualRowsValid || len(app.commitsView.commitToVisual) != total {
+		t.Fatalf("expected cached visual rows for %d commits", total)
+	}
+
+	sidebarW, mainW, _, _, _ := app.layout()
+	leftW, _ := app.commitsSplitWidths(mainW)
+	scrollX := 1 + sidebarW + 1 + max(1, leftW/2)
+
+	start := time.Now()
+	for i := 0; i < 50; i++ {
+		app.Update(tea.MouseMsg{X: scrollX, Y: 12, Button: tea.MouseButtonWheelDown})
+		_ = app.View()
+	}
+	elapsed := time.Since(start)
+	t.Logf("20,000 commits: 50 wheel scrolls + 50 full View() renders took %v (avg %v/frame)", elapsed, elapsed/50)
+	budget := 200 * time.Millisecond
+	if raceDetectorEnabled {
+		budget = 1000 * time.Millisecond
+	}
+	if elapsed >= budget {
+		t.Fatalf("scrolling 20k commits was too slow: %v (want < %v)", elapsed, budget)
+	}
+}
+
+func TestPerfAllPanesFast(t *testing.T) {
+	budget := 200 * time.Millisecond
+	if raceDetectorEnabled {
+		budget = 1000 * time.Millisecond
+	}
+
+	app := makeTestApp()
+	app.Update(tea.WindowSizeMsg{Width: 160, Height: 48})
+
+	// 1. ViewCommits with 20,000 commits
+	const totalCommits = 20000
+	commits := make([]git.Commit, totalCommits)
+	now := time.Now()
+	for i := 0; i < totalCommits; i++ {
+		h := fmt.Sprintf("%040x", totalCommits-i)
+		commits[i] = git.Commit{
+			Hash: h, ShortHash: h[:8], Author: "Papership",
+			Date: now.Add(-time.Duration(i) * time.Minute), RelativeDate: "1m",
+			Subject: fmt.Sprintf("chore: commit #%d", i),
+		}
+	}
+	app.commits = commits
+	app.graphRows = git.BuildGraph(commits)
+	app.invalidateCommitVisualRows()
+	app.activeView = ViewCommits
+	_ = app.View()
+	t0 := time.Now()
+	for i := 0; i < 50; i++ {
+		app.Update(tea.MouseMsg{X: 50, Y: 12, Button: tea.MouseButtonWheelDown})
+		_ = app.View()
+	}
+	commitsElapsed := time.Since(t0)
+	t.Logf("ViewCommits (20k commits, 50 frames): %v (avg %v/frame)", commitsElapsed, commitsElapsed/50)
+	if commitsElapsed >= budget {
+		t.Fatalf("ViewCommits 50 frames too slow: %v (want < %v)", commitsElapsed, budget)
+	}
+
+	// 2. ViewLocalChanges with 1,000 changed files
+	statusFiles := make([]git.FileChange, 1000)
+	for i := 0; i < 1000; i++ {
+		statusFiles[i] = git.FileChange{
+			Path:       fmt.Sprintf("pkg/mod%d/file_%d.go", i/20, i),
+			WorkStatus: "M",
+			Unstaged:   true,
+		}
+	}
+	app.statusFiles = statusFiles
+	app.changesView.Expanded = map[string]bool{"pkg": true}
+	for i := 0; i < 50; i++ {
+		app.changesView.Expanded[fmt.Sprintf("pkg/mod%d", i)] = true
+	}
+	app.invalidateChangeRows()
+	app.activeView = ViewLocalChanges
+	_ = app.View()
+	if app.changesView.Dirty || len(app.changesView.Rows) != 1051 {
+		t.Fatalf("expected 1051 cached change tree rows, dirty=%v len=%d", app.changesView.Dirty, len(app.changesView.Rows))
+	}
+	t1 := time.Now()
+	for i := 0; i < 50; i++ {
+		app.Update(tea.MouseMsg{X: 45, Y: 12, Button: tea.MouseButtonWheelDown})
+		_ = app.View()
+	}
+	changesElapsed := time.Since(t1)
+	t.Logf("ViewLocalChanges (1k files, 50 frames): %v (avg %v/frame)", changesElapsed, changesElapsed/50)
+	if changesElapsed >= budget {
+		t.Fatalf("ViewLocalChanges 50 frames too slow: %v (want < %v)", changesElapsed, budget)
+	}
+
+	// 3. ViewFiles (no os.ReadDir re-run on cached frames)
+	tmpRepo := t.TempDir()
+	for i := 0; i < 50; i++ {
+		_ = os.WriteFile(filepath.Join(tmpRepo, fmt.Sprintf("file_%02d.go", i)), []byte("package demo\n"), 0o644)
+	}
+	app.gitClient = git.NewClient(tmpRepo, "")
+	app.invalidateFileExplorer()
+	app.sidebar.Mode = sidebarModeFiles
+	app.activeView = ViewFiles
+	_ = app.View()
+	if app.filesView.Dirty || len(app.filesView.Entries) != 50 {
+		t.Fatalf("expected 50 cached file entries, dirty=%v len=%d", app.filesView.Dirty, len(app.filesView.Entries))
+	}
+	// Create a new file on disk without invalidating; cached View() frames must NOT re-scan os.ReadDir
+	_ = os.WriteFile(filepath.Join(tmpRepo, "new_unscanned.go"), []byte("package demo\n"), 0o644)
+	t2 := time.Now()
+	for i := 0; i < 50; i++ {
+		_ = app.View()
+	}
+	filesElapsed := time.Since(t2)
+	if len(app.filesView.Entries) != 50 {
+		t.Fatalf("ViewFiles unexpectedly re-ran os.ReadDir during cached View() frames: entries=%d", len(app.filesView.Entries))
+	}
+	t.Logf("ViewFiles (50 cached frames): %v (avg %v/frame)", filesElapsed, filesElapsed/50)
+	if filesElapsed >= budget {
+		t.Fatalf("ViewFiles 50 frames too slow: %v (want < %v)", filesElapsed, budget)
+	}
+
+	// 4. ViewIssues with long markdown + image references (CommitVP cached)
+	app.sidebar.Mode = sidebarModeGit
+	app.repoInfo.GitHubOwner = "papership"
+	app.repoInfo.GitHubRepo = "sparklegit"
+	app.ghClient = github.NewClient("tok")
+	longBody := strings.Repeat("This is a long issue paragraph describing layout details and performance benchmarks.\n\n", 40) +
+		"![shot](https://example.com/shot.png)\n"
+	app.issues = []github.Issue{
+		{Number: 42, Title: "Benchmark issue detail", State: "open", Author: "papership", Body: longBody, HTMLURL: "https://github.com/papership/sparklegit/issues/42"},
+	}
+	app.activeView = ViewIssues
+	_ = app.View()
+	if !app.detail.lastGHVPValid || app.detail.lastGHVPNumber != 42 {
+		t.Fatalf("expected cached GH detail CommitVP, valid=%v num=%d", app.detail.lastGHVPValid, app.detail.lastGHVPNumber)
+	}
+	t3 := time.Now()
+	for i := 0; i < 50; i++ {
+		app.Update(tea.MouseMsg{X: 120, Y: 12, Button: tea.MouseButtonWheelDown})
+		_ = app.View()
+	}
+	issuesElapsed := time.Since(t3)
+	t.Logf("ViewIssues (50 frames): %v (avg %v/frame)", issuesElapsed, issuesElapsed/50)
+	if issuesElapsed >= budget {
+		t.Fatalf("ViewIssues 50 frames too slow: %v (want < %v)", issuesElapsed, budget)
+	}
+}
+
+func TestDoubleClickCommitCheckoutConfirm(t *testing.T) {
+	app := makeTestApp()
+	app.activeView = ViewCommits
+	app.layoutMode = "vertical"
+	app.commits = []git.Commit{
+		{
+			Hash:      "1111111111111111111111111111111111111111",
+			ShortHash: "1111111",
+			Subject:   "head and feature branch",
+			Refs: []git.Ref{
+				{Name: "main", Type: "branch", IsHead: true},
+				{Name: "feature/login", Type: "branch", IsHead: false},
+			},
+		},
+		{
+			Hash:      "2222222222222222222222222222222222222222",
+			ShortHash: "2222222",
+			Subject:   "plain commit without non-head branch",
+			Refs: []git.Ref{
+				{Name: "origin/main", Type: "remote", IsHead: false},
+				{Name: "v1.0.0", Type: "tag", IsHead: false},
+			},
+		},
+	}
+	app.graphRows = git.BuildGraph(app.commits)
+	app.invalidateCommitVisualRows()
+	_ = app.View()
+
+	sidebarW, _, _, _, _ := app.layout()
+	commitX := 1 + sidebarW + 1 + 5
+
+	// 1. Single click on commit 0 selects without opening Confirm modal
+	app.Update(tea.MouseMsg{X: commitX, Y: 6, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.commitsView.LastClickIdx != 0 {
+		t.Fatalf("expected LastClickIdx=0 after single click, got %d", app.commitsView.LastClickIdx)
+	}
+	if app.modal.Kind == ModalConfirm {
+		t.Fatalf("single click should not open Confirm modal")
+	}
+
+	// 2. Double-click on commit 0 (has non-HEAD local branch) opens checkout Confirm for "feature/login"
+	app.Update(tea.MouseMsg{X: commitX, Y: 6, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.modal.Kind != ModalConfirm {
+		t.Fatalf("expected ModalConfirm after double-click, got %v", app.modal.Kind)
+	}
+	if app.modal.Confirm.Action != "checkout" || app.modal.Confirm.Payload != "feature/login" {
+		t.Fatalf("unexpected Confirm target: action=%q payload=%q", app.modal.Confirm.Action, app.modal.Confirm.Payload)
+	}
+	if app.commitsView.LastClickIdx != -1 {
+		t.Fatalf("expected LastClickIdx=-1 after double-click modal open, got %d", app.commitsView.LastClickIdx)
+	}
+
+	// Close modal and verify a 3rd click does NOT immediately re-open Confirm modal
+	app.closeModal()
+	app.Update(tea.MouseMsg{X: commitX, Y: 6, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.modal.Kind == ModalConfirm {
+		t.Fatalf("3rd click after modal close should behave as fresh single click, not re-open Confirm")
+	}
+	if app.commitsView.LastClickIdx != 0 {
+		t.Fatalf("expected LastClickIdx=0 after fresh single click, got %d", app.commitsView.LastClickIdx)
+	}
+
+	// 3. Test horizontal layout + commit without non-HEAD local branch + dirty working tree
+	app.layoutMode = "horizontal"
+	app.statusFiles = []git.FileChange{{Path: "dirty.go", WorkStatus: "M", Unstaged: true}}
+	app.commitsView.LastClickIdx = -1
+	app.invalidateCommitVisualRows()
+	_ = app.View()
+
+	// Find visual row Y for commit 1
+	vIdx1 := -1
+	for i, vr := range app.commitsView.VisualRows {
+		if vr.CommitIdx == 1 && !vr.IsTagRow && !vr.IsConnector {
+			vIdx1 = i
+			break
+		}
+	}
+	if vIdx1 < 0 {
+		t.Fatalf("could not find visual row for commit 1")
+	}
+	rowY := 6 + vIdx1 - app.commitsView.Offset
+	app.Update(tea.MouseMsg{X: commitX, Y: rowY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	app.Update(tea.MouseMsg{X: commitX, Y: rowY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.modal.Kind != ModalConfirm {
+		t.Fatalf("expected ModalConfirm on horizontal double-click, got %v", app.modal.Kind)
+	}
+	if app.modal.Confirm.Action != "checkout" || app.modal.Confirm.Payload != "2222222222222222222222222222222222222222" {
+		t.Fatalf("unexpected detached checkout payload: action=%q payload=%q", app.modal.Confirm.Action, app.modal.Confirm.Payload)
+	}
+	if !app.modal.Confirm.Danger {
+		t.Fatalf("expected Danger=true when working tree is dirty")
+	}
+	if !strings.Contains(app.modal.Confirm.Message, "2222222") || !strings.Contains(app.modal.Confirm.Message, "detached HEAD") {
+		t.Fatalf("expected ShortHash + detached HEAD note in confirm message, got: %q", app.modal.Confirm.Message)
+	}
+	if !strings.Contains(app.modal.Confirm.Message, "1") {
+		t.Fatalf("expected dirty warning count in confirm message, got: %q", app.modal.Confirm.Message)
+	}
+}
+
+func TestSettingsSubModalBackNavigation(t *testing.T) {
+	app := makeTestApp()
+	app.activeView = ViewCommits
+	app.themes = LoadThemes()
+	if len(app.themes) < 2 {
+		t.Fatalf("expected >= 2 themes")
+	}
+	origTheme := app.theme.Name
+
+	hasModalHit := func(id string) (modalHit, bool) {
+		for _, h := range app.modal.RelHits {
+			if h.ID == id {
+				return h, true
+			}
+		}
+		return modalHit{}, false
+	}
+
+	// 1. Direct shortcuts set ReturnToSettings = false and omit modal:back
+	for _, k := range []string{"T", "G", "L"} {
+		app.closeModal()
+		app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)})
+		if app.modal.ReturnToSettings {
+			t.Fatalf("direct shortcut %q should have ReturnToSettings=false", k)
+		}
+		_ = app.View()
+		if _, ok := hasModalHit("modal:back"); ok {
+			t.Fatalf("direct shortcut %q should not render modal:back", k)
+		}
+		app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		if app.modal.Kind != ModalNone {
+			t.Fatalf("Esc from direct modal %q should close completely, got %v", k, app.modal.Kind)
+		}
+	}
+
+	// 2. Open each of the 4 sub-modals from ModalSettings and verify back navigation
+	subRows := []struct {
+		row  int
+		kind modalKind
+	}{
+		{1, ModalThemePicker},
+		{3, ModalLangPicker},
+		{4, ModalGitHubAuth},
+		{5, ModalAgentPicker},
+		{6, ModalQuickLaunch},
+	}
+
+	for _, sr := range subRows {
+		app.openSettingsModal()
+		app.activateSettingsRow(sr.row)
+		if app.modal.Kind != sr.kind || !app.modal.ReturnToSettings {
+			t.Fatalf("row %d: kind=%v return=%v, want kind=%v return=true", sr.row, app.modal.Kind, app.modal.ReturnToSettings, sr.kind)
+		}
+		out := ansi.Strip(app.View())
+		if !strings.Contains(out, "←") {
+			t.Fatalf("row %d (%v): expected ← back button in modal header", sr.row, sr.kind)
+		}
+		backHit, ok := hasModalHit("modal:back")
+		if !ok {
+			t.Fatalf("row %d (%v): expected modal:back hit region", sr.row, sr.kind)
+		}
+
+		// Clicking ← returns to ModalSettings
+		app.Update(tea.MouseMsg{
+			X:      app.modal.ContentX + backHit.X1,
+			Y:      app.modal.ContentY + backHit.Y,
+			Action: tea.MouseActionPress,
+			Button: tea.MouseButtonLeft,
+		})
+		if app.modal.Kind != ModalSettings || app.modal.ReturnToSettings {
+			t.Fatalf("clicking ← on row %d should return to ModalSettings (kind=%v, return=%v)", sr.row, app.modal.Kind, app.modal.ReturnToSettings)
+		}
+
+		// Re-open and test Esc returning to ModalSettings
+		app.activateSettingsRow(sr.row)
+		app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		if app.modal.Kind != ModalSettings {
+			t.Fatalf("Esc on row %d should return to ModalSettings, got %v", sr.row, app.modal.Kind)
+		}
+	}
+
+	// 3. Theme preview revert on Cancel/Esc vs persist on Apply, plus top-right ✕ closing completely
+	app.openSettingsModal()
+	app.activateSettingsRow(1) // ThemePicker
+	app.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if app.theme.Name == origTheme {
+		// Ensure we moved to a different theme if orig was index 0
+		app.Update(tea.KeyMsg{Type: tea.KeyDown})
+	}
+	_ = app.View()
+	// Esc reverts preview and returns to ModalSettings
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.modal.Kind != ModalSettings || app.theme.Name != origTheme {
+		t.Fatalf("Esc from ThemePicker should revert to %q and return to Settings (got theme=%q kind=%v)", origTheme, app.theme.Name, app.modal.Kind)
+	}
+
+	// Clicking top-right ✕ closes all the way to ModalNone
+	app.activateSettingsRow(1)
+	_ = app.View()
+	closeHit, ok := hasModalHit("modal:close")
+	if !ok {
+		t.Fatalf("expected modal:close hit region")
+	}
+	app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + closeHit.X1,
+		Y:      app.modal.ContentY + closeHit.Y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	if app.modal.Kind != ModalNone {
+		t.Fatalf("clicking top-right ✕ should close completely to ModalNone, got %v", app.modal.Kind)
+	}
+
+	// Backdrop click also closes completely to ModalNone
+	app.openSettingsModal()
+	app.activateSettingsRow(3) // LangPicker
+	_ = app.View()
+	app.Update(tea.MouseMsg{X: 0, Y: 0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.modal.Kind != ModalNone {
+		t.Fatalf("clicking modal backdrop should close completely to ModalNone, got %v", app.modal.Kind)
+	}
+
+	// Apply returns to ModalSettings
+	app.openSettingsModal()
+	app.activateSettingsRow(5) // AgentPicker
+	_ = app.View()
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if app.modal.Kind != ModalSettings {
+		t.Fatalf("applying AgentPicker from Settings should return to ModalSettings, got %v", app.modal.Kind)
+	}
+
+	// switchGitHubAuthTab cancels active auth polling & clears DeviceCode
+	app.openGitHubAuthModal()
+	cancelled := false
+	prevGen := app.authGen
+	app.modal.AuthPolling = true
+	app.modal.AuthCancel = func() { cancelled = true }
+	app.modal.DeviceCode = &github.DeviceCodeResponse{UserCode: "ABCD-1234"}
+	app.switchGitHubAuthTab(0)
+	if !cancelled || app.authGen != prevGen+1 || app.modal.AuthPolling || app.modal.DeviceCode != nil {
+		t.Fatalf("switchGitHubAuthTab should cancel auth flow and reset polling/deviceCode (cancelled=%v gen=%d->%d polling=%v)",
+			cancelled, prevGen, app.authGen, app.modal.AuthPolling)
+	}
+}
+
+func TestCommitComposerAmendAutoFillAndClear(t *testing.T) {
+	app := makeTestApp()
+	app.activeView = ViewLocalChanges
+	app.commits = []git.Commit{
+		{
+			Hash:    "aaaa1111bbbb2222",
+			Subject: "feat: initial login flow",
+			Body:    "Added OAuth token refresh\n\nSigned-off-by: dev",
+			Refs:    []git.Ref{{Name: "main", Type: "branch", IsHead: true}},
+		},
+	}
+	app.statusFiles = []git.FileChange{{Path: "main.go", WorkStatus: "M", Unstaged: true}}
+	app.invalidateChangeRows()
+
+	// Korean localization: "직전 커밋 수정" + "비우기", NO stray "Tab" hint
+	app.SetLanguage("ko")
+	koOut := ansi.Strip(app.View())
+	if !strings.Contains(koOut, "직전 커밋 수정") || !strings.Contains(koOut, "비우기") {
+		t.Fatalf("expected Korean Amend and Clear labels in LocalChanges view")
+	}
+	for _, ln := range strings.Split(koOut, "\n") {
+		if strings.Contains(ln, "직전 커밋 수정") && strings.Contains(ln, "Tab") {
+			t.Fatalf("stray Tab hint should not appear next to Amend checkbox: %q", ln)
+		}
+	}
+
+	// English localization + button geometry
+	app.SetLanguage("en")
+	enOut := ansi.Strip(app.View())
+	if !strings.Contains(enOut, "Amend") || !strings.Contains(enOut, "Clear") {
+		t.Fatalf("expected English Amend and Clear labels in LocalChanges view")
+	}
+	if app.changesView.ClearBtnW <= 0 || app.changesView.ClearBtnX+app.changesView.ClearBtnW != app.changesView.AIBtnX {
+		t.Fatalf("expected Clear button joined directly to the left of AI button: clear=[%d,+%d) ai=%d",
+			app.changesView.ClearBtnX, app.changesView.ClearBtnW, app.changesView.AIBtnX)
+	}
+
+	// Toggle Amend ON via Alt+A when Subject & Body are empty -> auto-populates HEAD commit message
+	app.focus = FocusDetail
+	app.changesView.SubFocus = changesFocusSubject
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a"), Alt: true})
+	if !app.changesView.Amend {
+		t.Fatalf("expected Amend=true after Alt+A")
+	}
+	if app.changesView.Subject.Value() != "feat: initial login flow" {
+		t.Fatalf("expected Subject auto-populated from HEAD, got %q", app.changesView.Subject.Value())
+	}
+	if !strings.Contains(app.changesView.Body.Value(), "Added OAuth token refresh") {
+		t.Fatalf("expected Body auto-populated from HEAD, got %q", app.changesView.Body.Value())
+	}
+
+	// Clicking Clear resets Subject, Body, and Amend = false
+	_, mainW, _, topH, _ := app.layout()
+	rightStartX := 1
+	if app.sidebarVisible {
+		rightStartX += app.sidebarWidth + 1
+	}
+	_ = mainW
+	clearScreenX := rightStartX + app.changesView.ClearBtnX
+	clearScreenY := 6 + topH + 1 + 2 + app.changesView.ClearBtnY
+	app.Update(tea.MouseMsg{X: clearScreenX, Y: clearScreenY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.changesView.Amend || app.changesView.Subject.Value() != "" || app.changesView.Body.Value() != "" {
+		t.Fatalf("expected Clear button to empty Subject/Body and reset Amend (amend=%v subj=%q body=%q)",
+			app.changesView.Amend, app.changesView.Subject.Value(), app.changesView.Body.Value())
+	}
+
+	// If user already typed custom text, toggling Amend ON does not overwrite it
+	app.changesView.Subject.SetValue("custom wip")
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a"), Alt: true})
+	if !app.changesView.Amend || app.changesView.Subject.Value() != "custom wip" {
+		t.Fatalf("toggling Amend ON should preserve existing Subject text, got %q", app.changesView.Subject.Value())
+	}
+}
+
+func TestCompactTagsModeAndTightCommitMetrics(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	// 1. Tightened Author/Date column metrics (4-col initial badge + 6-col date + 2-col right reserve)
+	contentW, mainColW, authorW, dateW := commitsPaneMetrics(90)
+	if contentW != 88 || authorW != 4 || dateW != 6 || mainColW != 75 {
+		t.Fatalf("unexpected commitsPaneMetrics(90): content=%d main=%d author=%d date=%d", contentW, mainColW, authorW, dateW)
+	}
+	_, mainNarrow, authorNarrow, dateNarrow := commitsPaneMetrics(70)
+	if authorNarrow != 4 || dateNarrow != 6 || mainNarrow != 55 {
+		t.Fatalf("unexpected commitsPaneMetrics(70): main=%d author=%d date=%d", mainNarrow, authorNarrow, dateNarrow)
+	}
+
+	// 2. CompactTags default ON: no IsTagRow, renders ◇ pill, clicking opens tag dropdown
+	app := makeTestApp()
+	if !app.compactTags {
+		t.Fatalf("expected compactTags=true by default")
+	}
+	app.activeView = ViewCommits
+	app.layoutMode = "vertical"
+	app.commits = []git.Commit{
+		{
+			Hash:      "11111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			ShortHash: "11111111",
+			Author:    "Papership",
+			Date:      time.Now().Add(-24 * time.Hour),
+			Subject:   "chore(ui-sface): 0.103.0 판 올림",
+			Refs: []git.Ref{
+				{Name: "ui-v3.122.0", Type: "tag"},
+				{Name: "ui-sface-v0.103.0", Type: "tag"},
+			},
+		},
+	}
+	app.graphRows = git.BuildGraph(app.commits)
+	app.invalidateCommitVisualRows()
+	out := ansi.Strip(app.View())
+	if !strings.Contains(out, " ◇ ") {
+		t.Fatalf("expected compact tag pill ' ◇ ' in commits view")
+	}
+	if strings.Contains(out, "ui-sface-v0.103.0") {
+		t.Fatalf("compact tag mode should not render full tag names inline/sub-row")
+	}
+	for _, vr := range app.commitsView.VisualRows {
+		if vr.IsTagRow {
+			t.Fatalf("compact tag mode must not emit IsTagRow, got %+v", vr)
+		}
+	}
+	if len(app.commitsView.TagOverflowHits) != 1 {
+		t.Fatalf("expected 1 TagOverflowHit for compact tag pill, got %d", len(app.commitsView.TagOverflowHits))
+	}
+	hit := app.commitsView.TagOverflowHits[0]
+	if len(hit.Tags) != 2 || hit.Tags[0] != "ui-v3.122.0" || hit.Tags[1] != "ui-sface-v0.103.0" {
+		t.Fatalf("unexpected tag hit payload: %+v", hit.Tags)
+	}
+
+	// Click on compact tag pill opens floating tag dropdown
+	sidebarW, _, _, _, _ := app.layout()
+	clickX := 1 + sidebarW + 1 + hit.X1
+	clickY := 6 + hit.Y
+	app.Update(tea.MouseMsg{X: clickX, Y: clickY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if !app.contextMenu.Open || len(app.contextMenu.Items) != 2 {
+		t.Fatalf("expected tag dropdown context menu with 2 tags, open=%v items=%d", app.contextMenu.Open, len(app.contextMenu.Items))
+	}
+	app.closeContextMenu()
+
+	// 3. ModalSettings toggle row 7 persists CompactTags=false and shows full tag names
+	app.openSettingsModal()
+	settingsOut := ansi.Strip(app.View())
+	if !strings.Contains(settingsOut, "태그 작게 보기") {
+		t.Fatalf("expected '태그 작게 보기' row in Korean settings modal")
+	}
+	app.activateSettingsRow(8)
+	if app.compactTags || app.cfg.CompactTags {
+		t.Fatalf("expected CompactTags toggled OFF")
+	}
+	app.closeModal()
+	fullOut := ansi.Strip(app.View())
+	if !strings.Contains(fullOut, "ui-v3.122.0") {
+		t.Fatalf("expected full tag name rendered after toggling CompactTags OFF")
+	}
+}
+
+func TestSidebarSyncBarAndDetailStatsMetadata(t *testing.T) {
+	app := makeTestApp()
+	app.activeView = ViewCommits
+	app.layoutMode = "vertical"
+	app.commitFiles = []git.CommitFile{
+		{Path: "a.go", Status: "M", Additions: 12, Deletions: 3},
+		{Path: "b.go", Status: "A", Additions: 237, Deletions: 0},
+	}
+	out := ansi.Strip(app.View())
+
+	// 1. Top toolbar has no fetch/pull/push hits; sidebar sync bar has all 3 at row 0
+	for _, h := range app.toolbar.ToolbarHits {
+		if h.ID == "fetch" || h.ID == "pull" || h.ID == "push" {
+			t.Fatalf("sync button %q should be moved out of top toolbar", h.ID)
+		}
+	}
+	if len(app.sidebar.SyncHits) != 3 {
+		t.Fatalf("expected 3 sidebar SyncHits, got %d", len(app.sidebar.SyncHits))
+	}
+	if !strings.Contains(out, "↓ "+app.tr.BtnFetch) || !strings.Contains(out, "↙ "+app.tr.BtnPull) || !strings.Contains(out, "↗ "+app.tr.BtnPush) {
+		t.Fatalf("expected Fetch/Pull/Push sync bar in sidebar:\n%s", out)
+	}
+
+	// Clicking sb:push inside the 3-row rounded sync box (Y=7) opens Push modal
+	pushHit := app.sidebar.SyncHits[2]
+	app.Update(tea.MouseMsg{X: 1 + pushHit.X1, Y: 7, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.modal.Kind != ModalPush {
+		t.Fatalf("clicking sidebar Push should open ModalPush, got %v", app.modal.Kind)
+	}
+	app.closeModal()
+
+	// Clicking seg:files at row SegY (Y=10) switches sidebar to Files mode
+	var filesHit hitRegion
+	for _, h := range app.sidebar.SegHits {
+		if h.ID == "seg:files" {
+			filesHit = h
+		}
+	}
+	app.Update(tea.MouseMsg{X: 1 + filesHit.X1, Y: 6 + app.sidebar.SegY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.sidebar.Mode != sidebarModeFiles {
+		t.Fatalf("clicking seg:files at row %d should switch to sidebarModeFiles, got %v", app.sidebar.SegY, app.sidebar.Mode)
+	}
+	_ = app.View()
+	// Switch back to Git mode / ViewCommits before testing DetailTabCommit click
+	var gitHit hitRegion
+	for _, h := range app.sidebar.SegHits {
+		if h.ID == "seg:git" {
+			gitHit = h
+		}
+	}
+	app.Update(tea.MouseMsg{X: 1 + gitHit.X1, Y: 6 + app.sidebar.SegY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.sidebar.Mode != sidebarModeGit || app.activeView != ViewCommits {
+		t.Fatalf("clicking seg:git should restore sidebarModeGit/ViewCommits, got mode=%v view=%v", app.sidebar.Mode, app.activeView)
+	}
+	_ = app.View()
+
+	// 2. DetailTabCommit renders clickable Stats row in top metadata block beneath Parents
+	if app.detail.CommitStatsLineIdx < 0 || app.detail.CommitStatsLineIdx > 5 {
+		t.Fatalf("expected CommitStatsLineIdx in top metadata block (0..5), got %d", app.detail.CommitStatsLineIdx)
+	}
+	if !strings.Contains(out, "변경:") || !strings.Contains(out, "+249") {
+		t.Fatalf("expected localized stats metadata row with +249 in DetailTabCommit")
+	}
+	sidebarW, mainW, _, _, _ := app.layout()
+	leftW, _ := app.commitsSplitWidths(mainW)
+	detailClickX := 1 + sidebarW + 1 + leftW + 1 + 4
+	detailStatsY := 6 + 2 + app.detail.CommitStatsLineIdx
+	app.Update(tea.MouseMsg{X: detailClickX, Y: detailStatsY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.detail.ActiveTab != DetailTabChangedFiles {
+		t.Fatalf("clicking top metadata stats row should switch to DetailTabChangedFiles, got %v", app.detail.ActiveTab)
+	}
+}
+
+func TestCIIconSelectionBgAndHoverTooltip(t *testing.T) {
+	app := makeTestApp()
+	app.activeView = ViewCommits
+	app.layoutMode = "vertical"
+	app.focus = FocusMain
+	app.commitsView.Cursor = 0
+	app.commitChecks[app.commits[0].Hash] = &github.CheckSummary{
+		State:   "failure",
+		Total:   3,
+		Success: 2,
+		Failure: 1,
+		Checks: []github.CheckRun{
+			{Name: "build", Conclusion: "success"},
+			{Name: "lint", Conclusion: "success"},
+			{Name: "test", Conclusion: "failure"},
+		},
+	}
+	_ = app.View()
+
+	if len(app.commitsView.CIHits) != 1 {
+		t.Fatalf("expected 1 CIHits entry, got %d", len(app.commitsView.CIHits))
+	}
+	h := app.commitsView.CIHits[0]
+	if h.CommitIdx != 0 {
+		t.Fatalf("expected CIHit on commit 0, got %d", h.CommitIdx)
+	}
+
+	// Selected row CI icon must carry selection background styling (differs from unselected)
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	selIcon := ciIndicator("failure", ColorSelectionDim, true)
+	unselIcon := ciIndicator("failure", ColorBg, false)
+	lipgloss.SetColorProfile(prevProfile)
+	if selIcon == unselIcon {
+		t.Fatalf("expected selected CI indicator to include selection background styling")
+	}
+
+	// Hovering over CI icon activates tooltip with failure summary
+	sidebarW, _, _, _, _ := app.layout()
+	hoverX := 1 + sidebarW + 1 + h.X1
+	hoverY := 6 + h.Y
+	app.Update(tea.MouseMsg{X: hoverX, Y: hoverY, Action: tea.MouseActionMotion})
+	if !app.hoverTooltip.Active {
+		t.Fatalf("expected hoverTooltip.Active=true when hovering CI icon")
+	}
+	if !strings.Contains(app.hoverTooltip.Text, "CI 실패 (1/3): test") {
+		t.Fatalf("unexpected CI tooltip text: %q", app.hoverTooltip.Text)
+	}
+	rendered := ansi.Strip(app.View())
+	if !strings.Contains(rendered, "CI 실패 (1/3): test") {
+		t.Fatalf("expected rendered view to include CI hover tooltip")
+	}
+
+	// Moving mouse away clears tooltip
+	app.Update(tea.MouseMsg{X: hoverX + 20, Y: hoverY, Action: tea.MouseActionMotion})
+	if app.hoverTooltip.Active {
+		t.Fatalf("expected hoverTooltip to clear when moving away from CI icon")
+	}
+}
+
+func TestInvertedRoundedCenterRepoTab(t *testing.T) {
+	app := makeTestApp()
+	app.activeView = ViewCommits
+	out := ansi.Strip(app.View())
+	lines := strings.Split(out, "\n")
+	if len(lines) < 3 {
+		t.Fatalf("expected at least 3 top lines, got %d", len(lines))
+	}
+	x1 := app.toolbar.CenterPillX1
+	x2 := app.toolbar.CenterPillX2
+	if x1 <= 0 || x2 <= x1 {
+		t.Fatalf("expected valid CenterPillX1/X2, got %d..%d", x1, x2)
+	}
+	col1 := 1 + x1
+	col2 := 1 + x2
+	if ansi.Cut(lines[0], col1, col1+1) != "┬" || ansi.Cut(lines[0], col2, col2+1) != "┬" {
+		t.Fatalf("expected '┬' junctions on top border at cols %d,%d, got %q", col1, col2, lines[0])
+	}
+	if ansi.Cut(lines[1], col1, col1+1) != "│" || ansi.Cut(lines[1], col2, col2+1) != "│" {
+		t.Fatalf("expected '│' walls on toolbar row at cols %d,%d, got %q", col1, col2, lines[1])
+	}
+	if ansi.Cut(lines[2], col1, col1+1) != "╰" || ansi.Cut(lines[2], col2, col2+1) != "╯" {
+		t.Fatalf("expected '╰'/'╯' bottom corners on gap row at cols %d,%d, got %q", col1, col2, lines[2])
+	}
+
+	// Verify CJK-aware word wrap in renderCommitDetailTab for long Subject and Body
+	app.commits[0].Subject = "아주 긴 한글 커밋 제목이 오른쪽 경계에서 잘리지 않고 깔끔하게 여러 줄로 자동 줄바꿈되는지 확인하는 테스트 문장입니다"
+	app.commits[0].Body = "두 번째 줄 본문도 마찬가지로 화면 너비를 초과할 때 CJK 문자를 포함하여 자연스럽게 줄바꿈되어야 합니다 ENDMARKER"
+	app.detail.lastCommitVPValid = false
+	detailOut := ansi.Strip(app.renderCommitDetailTab(36, 16))
+	if !strings.Contains(detailOut, "테스트 문장입니다") || !strings.Contains(detailOut, "ENDMARKER") {
+		t.Fatalf("expected wrapped commit subject and body to preserve full text without clipping:\n%s", detailOut)
+	}
+}
+
+func TestWordWrapSettingToolbarBrandAndGHHeaders(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	app := makeTestApp()
+	if !app.wordWrap {
+		t.Fatalf("expected wordWrap=true by default")
+	}
+
+	// 1. Toolbar brand+version pill
+	out := ansi.Strip(app.View())
+	if !strings.Contains(out, "✦ SparkleGit "+AppVersion) {
+		t.Fatalf("expected brand+version pill in toolbar")
+	}
+	foundBrandHit := false
+	for _, h := range app.toolbar.ToolbarHits {
+		if h.ID == "open_sparklegit_gh" {
+			foundBrandHit = true
+			break
+		}
+	}
+	if !foundBrandHit {
+		t.Fatalf("expected open_sparklegit_gh hit region in ToolbarHits")
+	}
+
+	// 2. colorizeDiff + file preview + SideBySideDiff wrap vs truncate
+	longDiff := "diff --git a/a.go b/a.go\n@@ -1,1 +1,1 @@\n-아주 긴 한글 삭제 라인이 여러 줄로 줄바꿈되어야 합니다 OLDEND\n+아주 긴 한글 추가 라인이 여러 줄로 줄바꿈되어야 합니다 NEWEND\n"
+	wrappedDiff := ansi.Strip(colorizeDiff(longDiff, 36, true))
+	if !strings.Contains(wrappedDiff, "OLDEND") || !strings.Contains(wrappedDiff, "NEWEND") {
+		t.Fatalf("expected wrapped colorizeDiff to keep full line ends:\n%s", wrappedDiff)
+	}
+	truncDiff := ansi.Strip(colorizeDiff(longDiff, 36, false))
+	if strings.Contains(truncDiff, "NEWEND") {
+		t.Fatalf("expected wordWrap=false colorizeDiff to truncate long lines:\n%s", truncDiff)
+	}
+
+	longPreview := "한글 소스 코드가 긴 경우 오른쪽에서 잘리지 않고 줄바꿈되어 끝까지 보여야 합니다 PREVEND"
+	wrappedPrev := ansi.Strip(formatFilePreviewContent(longPreview, "", false, 40, true))
+	if !strings.Contains(wrappedPrev, "PREVEND") {
+		t.Fatalf("expected wrapped file preview to preserve PREVEND:\n%s", wrappedPrev)
+	}
+	truncPrev := ansi.Strip(formatFilePreviewContent(longPreview, "", false, 40, false))
+	if strings.Contains(truncPrev, "PREVEND") {
+		t.Fatalf("expected wordWrap=false file preview to truncate PREVEND:\n%s", truncPrev)
+	}
+
+	app.openSideBySideDiffModal("a.go", longDiff)
+	sbsOut := ansi.Strip(app.View())
+	if !strings.Contains(sbsOut, "NEWEND") || app.modal.SBSDiff.TotalVisRows <= len(app.modal.SBSDiff.Lines) {
+		t.Fatalf("expected SideBySideDiff modal to wrap long lines (TotalVisRows=%d, Lines=%d):\n%s",
+			app.modal.SBSDiff.TotalVisRows, len(app.modal.SBSDiff.Lines), sbsOut)
+	}
+	app.closeModal()
+
+	// 3. Settings row 9 Word Wrap toggle
+	app.openSettingsModal()
+	settingsOut := ansi.Strip(app.View())
+	if !strings.Contains(settingsOut, "자동 줄바꿈") {
+		t.Fatalf("expected '자동 줄바꿈' row in Settings modal")
+	}
+	if !strings.Contains(settingsOut, "기본 폴더") || !strings.Contains(settingsOut, "Auto ›") {
+		t.Fatalf("expected '기본 폴더' row and concise 'Auto ›' in Settings modal:\n%s", settingsOut)
+	}
+	app.activateSettingsRow(9)
+	if app.wordWrap || app.cfg.WordWrap {
+		t.Fatalf("expected WordWrap toggled OFF")
+	}
+	app.closeModal()
+
+	// 4. Clean Issues & PRs headers (+ 새로 만들기 & ↻) + responsive collapse + compact relative time
+	app.repoInfo.GitHubOwner = "lawnect"
+	app.repoInfo.GitHubRepo = "sparklegit"
+	app.ghClient = github.NewClient("tok")
+	app.issues = []github.Issue{
+		{Number: 12, Title: "Clean header test", State: "open", Author: "papership", UpdatedAt: time.Now().Add(-3 * time.Hour)},
+	}
+	app.activeView = ViewIssues
+	narrowIssOut := ansi.Strip(app.View())
+	if !strings.Contains(narrowIssOut, "+") || !strings.Contains(narrowIssOut, "↻") {
+		t.Fatalf("expected responsive '+' and '↻' in narrow Issues header:\n%s", narrowIssOut)
+	}
+
+	app.width = 160
+	issOut := ansi.Strip(app.View())
+	if !strings.Contains(issOut, "+ 새로 만들기") || !strings.Contains(issOut, "↻") {
+		t.Fatalf("expected '+ 새로 만들기' and '↻' in wide Issues header:\n%s", issOut)
+	}
+	if strings.Contains(issOut, "[n] 새로") {
+		t.Fatalf("did not expect old '[n] 새로' hint in Issues header")
+	}
+	if len(app.issuesView.HeaderHits) != 4 {
+		t.Fatalf("expected 4 Issues header hits (state, label, new, refresh), got %d", len(app.issuesView.HeaderHits))
+	}
+	sidebarW, _, _, _, _ := app.layout()
+	var newHit hitRegion
+	for _, h := range app.issuesView.HeaderHits {
+		if h.ID == "issue:new" {
+			newHit = h
+			break
+		}
+	}
+	app.Update(tea.MouseMsg{X: 1 + sidebarW + 1 + newHit.X1, Y: 6, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.modal.Kind != ModalCreateIssue {
+		t.Fatalf("clicking '+ 새로 만들기' in Issues header should open ModalCreateIssue, got %v", app.modal.Kind)
+	}
+	app.closeModal()
+}
+
+func TestMarkdownRendererCommentsEditAndClickableURLs(t *testing.T) {
+	md := "# Title\n**bold** and `code` and [docs](https://example.com/docs)\n\n" +
+		"- [ ] todo item\n- [x] done item\n> quote line\n\n" +
+		"```go\nfmt.Println(1)\n```\n\n" +
+		"![shot](https://example.com/shot.png)\n<img alt=\"banner\" src=\"https://example.com/banner.png\" />"
+	lines := renderMarkdownLines(md, 60, true)
+	var plainLines []string
+	foundLink, foundImg1, foundImg2 := false, false, false
+	for _, ml := range lines {
+		st := ansi.Strip(ml.Text)
+		plainLines = append(plainLines, st)
+		if ml.URL == "https://example.com/docs" && strings.Contains(st, "docs ↗") {
+			foundLink = true
+		}
+		if ml.URL == "https://example.com/shot.png" && strings.Contains(st, "◫ shot ↗") {
+			foundImg1 = true
+		}
+		if ml.URL == "https://example.com/banner.png" && strings.Contains(st, "◫ banner ↗") {
+			foundImg2 = true
+		}
+	}
+	joined := strings.Join(plainLines, "\n")
+	if strings.Contains(joined, "https://example.com/shot.png") || strings.Contains(joined, "<img") {
+		t.Fatalf("expected markdown image chips without raw URL/HTML:\n%s", joined)
+	}
+	if !foundLink || !foundImg1 || !foundImg2 {
+		t.Fatalf("expected clickable link & image URLs recorded (link=%v img1=%v img2=%v):\n%s", foundLink, foundImg1, foundImg2, joined)
+	}
+	if !strings.Contains(joined, "☐ todo item") || !strings.Contains(joined, "☑ done item") || !strings.Contains(joined, "▎ quote line") {
+		t.Fatalf("expected rendered lists and blockquotes:\n%s", joined)
+	}
+
+	app := makeTestApp()
+	app.repoInfo.GitHubOwner = "lawnect"
+	app.repoInfo.GitHubRepo = "sparklegit"
+	app.ghClient = github.NewClient("tok")
+	app.issues = []github.Issue{
+		{
+			Number:    42,
+			Title:     "Clickable detail",
+			State:     "open",
+			Author:    "papership",
+			HTMLURL:   "https://github.com/lawnect/sparklegit/issues/42",
+			Body:      "See [spec](https://example.com/spec)",
+			UpdatedAt: time.Now().Add(-1 * time.Hour),
+		},
+	}
+	app.activeView = ViewIssues
+	app.Update(ghCommentsLoadedMsg{
+		repoPath: app.activeRepoPath(),
+		gen:      app.ghGen,
+		number:   42,
+		comments: []github.Comment{
+			{ID: 1, Author: "alice", Body: "Looks good **now**!", HTMLURL: "https://github.com/lawnect/sparklegit/issues/42#issuecomment-1", CreatedAt: time.Now().Add(-10 * time.Minute)},
+		},
+	})
+	view := ansi.Strip(app.View())
+	if !strings.Contains(view, "✎ 편집") || !strings.Contains(view, "+ 댓글") || !strings.Contains(view, "Looks good now!") {
+		t.Fatalf("expected GH detail header edit button, bottom '+ 댓글' button, and rendered comment:\n%s", view)
+	}
+	if strings.Contains(view, "💬") {
+		t.Fatalf("did not expect emoji '💬' in GH detail view:\n%s", view)
+	}
+
+	// Verify title ↗ hit exists (and [o] 열기 pill was removed)
+	hasOpenTitleHit := false
+	for _, h := range app.detail.GHHeaderHits {
+		if h.ID == "gh:open_item" {
+			hasOpenTitleHit = true
+		}
+	}
+	if !hasOpenTitleHit {
+		t.Fatalf("expected gh:open_item hit region on detail title")
+	}
+
+	// Open docked inline comment composer via 'c' and test ghCommentCreatedMsg
+	app.focus = FocusMain
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	if !app.ghInlineCommentOpen || app.ghInlineCommentTarget != 42 || app.focus != FocusGHComment {
+		t.Fatalf("expected inline comment composer for #42 focused, got open=%v target=%d focus=%v", app.ghInlineCommentOpen, app.ghInlineCommentTarget, app.focus)
+	}
+	app.Update(ghCommentCreatedMsg{
+		repoPath: app.activeRepoPath(),
+		gen:      app.ghGen,
+		number:   42,
+		comment:  &github.Comment{ID: 2, Author: "bob", Body: "Second comment", CreatedAt: time.Now()},
+	})
+	if app.ghInlineCommentOpen || len(app.ghComments[42]) != 2 {
+		t.Fatalf("expected inline comment composer closed and 2 comments after ghCommentCreatedMsg, got open=%v len=%d", app.ghInlineCommentOpen, len(app.ghComments[42]))
+	}
+
+	// Open ModalEditGHItem via 'E' and test ghItemUpdatedMsg
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'E'}})
+	if app.modal.Kind != ModalEditGHItem || app.modal.EditTitleInput.Value() != "Clickable detail" {
+		t.Fatalf("expected ModalEditGHItem pre-populated, got %v title=%q", app.modal.Kind, app.modal.EditTitleInput.Value())
+	}
+	app.Update(ghItemUpdatedMsg{
+		repoPath: app.activeRepoPath(),
+		gen:      app.ghGen,
+		number:   42,
+		isPR:     false,
+		issue:    &github.Issue{Number: 42, Title: "Updated title", Body: "New body"},
+	})
+	if app.modal.Kind != ModalNone || app.issues[0].Title != "Updated title" {
+		t.Fatalf("expected updated issue title, got kind=%v title=%q", app.modal.Kind, app.issues[0].Title)
+	}
+}
+
+func TestCreateTagHoverDropdownSidebarTagFilterAndStateMenu(t *testing.T) {
+	app := makeTestApp()
+	app.tags = []git.Tag{
+		{Name: "v1.0.0", Hash: "abc1234"},
+		{Name: "release-2026", Hash: "def5678"},
+	}
+	app.commits[0].Refs = []git.Ref{
+		{Name: "v1.0.0", Type: "tag"},
+		{Name: "v1.0.1", Type: "tag"},
+	}
+	app.invalidateCommitVisualRows()
+	_ = app.View()
+
+	// 1. Sidebar Tag Filter only appears on Tags tab (RefsBotTab == 0) and filters in-memory
+	tagView := ansi.Strip(app.View())
+	if !strings.Contains(tagView, "태그 검색...") {
+		t.Fatalf("expected '태그 검색...' box on Tags tab:\n%s", tagView)
+	}
+	app.sidebar.Filter.SetValue("release")
+	app.invalidateSidebarItems()
+	app.rebuildSidebarItems()
+	if len(app.sidebar.BotItems) != 1 || app.sidebar.BotItems[0].Value != "release-2026" {
+		t.Fatalf("expected live tag filter to narrow BotItems to release-2026, got %+v", app.sidebar.BotItems)
+	}
+	app.sidebar.RefsBotTab = 1
+	app.invalidateSidebarItems()
+	stashView := ansi.Strip(app.View())
+	if strings.Contains(stashView, "태그 검색...") {
+		t.Fatalf("did not expect tag filter box on Stashes tab:\n%s", stashView)
+	}
+	app.sidebar.RefsBotTab = 0
+	app.sidebar.Filter.SetValue("")
+	app.invalidateSidebarItems()
+
+	// 2. Create Tag modal via sidebar 'tag:add' & default TagPushRemote == false
+	_ = app.View()
+	var tagAddHit hitRegion
+	for _, h := range app.sidebar.BotTabHits {
+		if h.ID == "tag:add" {
+			tagAddHit = h
+			break
+		}
+	}
+	if tagAddHit.ID == "" {
+		t.Fatalf("expected tag:add hit region on Tags tab header")
+	}
+	app.Update(tea.MouseMsg{X: 1 + tagAddHit.X1, Y: 6 + app.sidebar.BotTabY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.modal.Kind != ModalCreateTag || app.modal.TagPushRemote {
+		t.Fatalf("expected ModalCreateTag with TagPushRemote=false, got kind=%v push=%v", app.modal.Kind, app.modal.TagPushRemote)
+	}
+	app.handleModalAction("tag:toggle_push")
+	if !app.modal.TagPushRemote {
+		t.Fatalf("expected TagPushRemote toggled ON")
+	}
+	app.closeModal()
+
+	// 3. Hover-to-open tag dropdown on ' ◇ ' pill + auto-close on moving away
+	app.compactTags = true
+	app.invalidateCommitVisualRows()
+	_ = app.View()
+	if len(app.commitsView.TagOverflowHits) == 0 {
+		t.Fatalf("expected TagOverflowHits when compactTags=true and commit has tags")
+	}
+	sidebarW, _, _, _, _ := app.layout()
+	th := app.commitsView.TagOverflowHits[0]
+	trigScreenX := 1 + sidebarW + 1 + th.X1
+	trigScreenY := 6 + th.Y
+	app.Update(tea.MouseMsg{X: trigScreenX, Y: trigScreenY, Action: tea.MouseActionMotion})
+	if !app.contextMenu.Open || !app.contextMenu.HoverOpened || app.contextMenu.BorderColor != ColorBadgeTagFg {
+		t.Fatalf("expected hover tag dropdown open with tag-colored border, got open=%v hover=%v border=%v",
+			app.contextMenu.Open, app.contextMenu.HoverOpened, app.contextMenu.BorderColor)
+	}
+	_ = app.View() // populate BoxX1..BoxY2
+	app.Update(tea.MouseMsg{X: 1, Y: 1, Action: tea.MouseActionMotion})
+	if app.contextMenu.Open {
+		t.Fatalf("expected hover tag dropdown to auto-close when moving mouse outside")
+	}
+
+	// 4. Issues state filter dropdown
+	app.repoInfo.GitHubOwner = "lawnect"
+	app.repoInfo.GitHubRepo = "sparklegit"
+	app.ghClient = github.NewClient("tok")
+	app.activeView = ViewIssues
+	_ = app.View()
+	app.handleGHListHeaderClick(app.issuesView.HeaderHits[0].X1, 40, 6)
+	if !app.contextMenu.Open || len(app.contextMenu.Items) != 3 {
+		t.Fatalf("expected 3-item GH state dropdown, got open=%v len=%d", app.contextMenu.Open, len(app.contextMenu.Items))
+	}
+	app.executeContextMenuItem(app.contextMenu.Items[1]) // closed
+	if app.issuesView.State != "closed" {
+		t.Fatalf("expected issuesView.State == 'closed', got %q", app.issuesView.State)
+	}
+}
+
+func TestSyncSpinnerTooltipsQuickLaunchAndAIHelper(t *testing.T) {
+	app := makeTestApp()
+	_ = app.View()
+
+	// 1. Live spinner on Fetch button
+	app.busy = true
+	app.busyAction = "fetch"
+	spinView := ansi.Strip(app.View())
+	if strings.Contains(spinView, "↓ Fetch") {
+		t.Fatalf("expected Fetch arrow icon replaced by spinner while busyAction=='fetch':\n%s", spinView)
+	}
+	app.Update(gitOpDoneMsg{repoPath: app.activeRepoPath(), action: "Fetch", message: "ok"})
+	if app.busy || app.busyAction != "" {
+		t.Fatalf("expected busy and busyAction cleared after gitOpDoneMsg")
+	}
+
+	// 2. Redundant full-text toolbar AI button suppresses tooltip when wide, shows tooltip when collapsed icon-only
+	var aiHit hitRegion
+	for _, h := range app.toolbar.ToolbarHits {
+		if h.ID == "ai_helper" {
+			aiHit = h
+			break
+		}
+	}
+	if aiHit.ID == "" {
+		t.Fatalf("expected ai_helper hit in toolbar")
+	}
+	app.Update(tea.MouseMsg{X: 1 + aiHit.X1, Y: 1, Action: tea.MouseActionMotion})
+	if app.hoverTooltip.Active {
+		t.Fatalf("did not expect redundant tooltip when 'AI 헬퍼' full label is visible, got %+v", app.hoverTooltip)
+	}
+	app.Update(tea.WindowSizeMsg{Width: 80, Height: 32})
+	_ = app.View()
+	aiHit = hitRegion{}
+	for _, h := range app.toolbar.ToolbarHits {
+		if h.ID == "ai_helper" {
+			aiHit = h
+			break
+		}
+	}
+	app.Update(tea.MouseMsg{X: 1 + aiHit.X1, Y: 1, Action: tea.MouseActionMotion})
+	if !app.hoverTooltip.Active || !strings.Contains(app.hoverTooltip.Text, "어시스턴트") {
+		t.Fatalf("expected Assistant hover tooltip in narrow icon-only mode, got %+v", app.hoverTooltip)
+	}
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 32})
+	_ = app.View()
+
+	// 3. Quick Launch UX: single-click selects non-git folder showing [Git 시작] + [+ 새 폴더], double-click descends, Enter browses
+	tmp := t.TempDir()
+	sub := filepath.Join(tmp, "plain-folder")
+	if err := os.MkdirAll(filepath.Join(sub, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	app.openQuickLaunchModal()
+	app.loadQLBrowseDir(tmp)
+	app.modal.QLPathInput.SetValue("plain")
+	qlView := ansi.Strip(app.View())
+	if !strings.Contains(qlView, "기본 폴더로 설정") || !strings.Contains(qlView, "Git 시작") || !strings.Contains(qlView, "+ 새 폴더") {
+		t.Fatalf("expected '기본 폴더로 설정', '+ 새 폴더', and 'Git 시작' in QuickLaunch footer:\n%s", qlView)
+	}
+	app.submitQuickLaunch(false) // Enter browses into plain-folder and clears filter
+	if app.modal.QLBrowseDir != sub || app.modal.QLPathInput.Value() != "" {
+		t.Fatalf("expected Enter to browse into %s and clear filter, got dir=%s filter=%q", sub, app.modal.QLBrowseDir, app.modal.QLPathInput.Value())
+	}
+	app.loadQLBrowseDir(tmp)
+	// Single-click non-git folder only selects it (does not descend)
+	app.modal.QLBrowseCursor = 0
+	app.handleModalAction("ql:browse:1")
+	if app.modal.QLBrowseDir != tmp || app.modal.QLBrowseCursor != 1 {
+		t.Fatalf("expected single-click on non-git folder to only select idx=1 in %s, got dir=%s cursor=%d", tmp, app.modal.QLBrowseDir, app.modal.QLBrowseCursor)
+	}
+	// Double-click descends into plain-folder
+	app.handleModalAction("ql:browse:1")
+	if app.modal.QLBrowseDir != sub {
+		t.Fatalf("expected double-click on non-git folder to descend into %s, got %s", sub, app.modal.QLBrowseDir)
+	}
+	app.loadQLBrowseDir(tmp)
+	app.handleModalAction("ql:new_folder")
+	if !app.modal.QLNewFolderMode {
+		t.Fatalf("expected ql:new_folder to enter QLNewFolderMode")
+	}
+	app.modal.QLNewFolderInput.SetValue("sandbox_docx")
+	app.submitQLNewFolder()
+	if app.modal.QLNewFolderMode || app.modal.QLBrowseEntries[app.modal.QLBrowseCursor].Name != "sandbox_docx" {
+		t.Fatalf("expected newly created folder selected, got mode=%v sel=%+v", app.modal.QLNewFolderMode, app.modal.QLBrowseEntries[app.modal.QLBrowseCursor])
+	}
+	app.submitQuickLaunch(true) // Clicking [Git 시작] offers init_repo confirm
+	if app.modal.Kind != ModalConfirm || app.modal.Confirm.Action != "init_repo" {
+		t.Fatalf("expected init_repo Confirm modal on Git 시작 click, got kind=%v action=%q", app.modal.Kind, app.modal.Confirm.Action)
+	}
+	app.closeModal()
+
+	app.openQuickLaunchModal()
+	app.loadQLBrowseDir(tmp)
+	app.handleModalAction("ql:set_dev_dir")
+	if app.modal.Kind != ModalConfirm || app.modal.Confirm.Action != "set_workspace_dir" {
+		t.Fatalf("expected set_workspace_dir Confirm modal, got kind=%v action=%q", app.modal.Kind, app.modal.Confirm.Action)
+	}
+	app.closeModal()
+
+	// 4. Docked AI Helper Panel lifecycle + non-blocking focus + history persistence
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'A'}})
+	if !app.aiPanelOpen || app.focus != FocusAI {
+		t.Fatalf("expected docked AI panel open & FocusAI via 'A' shortcut, got open=%v focus=%v", app.aiPanelOpen, app.focus)
+	}
+	app.aiChat.Input.SetValue("최근 커밋 요약해줘")
+	app.submitAIHelperPrompt()
+	if !app.aiChat.Loading || len(app.aiChat.Entries) != 1 {
+		t.Fatalf("expected loading=true and 1 user entry")
+	}
+	app.Update(aiChatReplyMsg{
+		repoPath: app.activeRepoPath(),
+		gen:      app.aiChat.Gen,
+		reply: ai.ChatReply{
+			Text:          "최근 커밋을 확인하려면 아래 명령을 실행하세요.",
+			SuggestedCmds: []string{"git status --short"},
+		},
+	})
+	if app.aiChat.Loading || len(app.aiChat.SuggestedCmds) != 1 {
+		t.Fatalf("expected reply with 1 suggested cmd")
+	}
+	aiView := ansi.Strip(app.View())
+	if !strings.Contains(aiView, "⚙ git status --short") || !strings.Contains(aiView, "거부") || !strings.Contains(aiView, "실행") || !strings.Contains(aiView, "새 대화") {
+		t.Fatalf("expected inline approval card and New Chat in AI Helper panel:\n%s", aiView)
+	}
+	// Esc closes panel while preserving chat history
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.aiPanelOpen || len(app.aiChat.Entries) != 2 {
+		t.Fatalf("expected Esc to close AI panel while preserving 2 chat entries, got open=%v len=%d", app.aiPanelOpen, len(app.aiChat.Entries))
+	}
+	app.openAIHelperPanel()
+	_ = app.View()
+	// Clicking New Chat in panel clears entries
+	for _, h := range app.aiChat.PaneRelHits {
+		if h.ID == "ai_helper:clear" {
+			app.Update(tea.MouseMsg{
+				X:      app.aiChat.ScreenX + h.X1,
+				Y:      app.aiChat.ScreenY + h.Y,
+				Action: tea.MouseActionPress,
+				Button: tea.MouseButtonLeft,
+			})
+			break
+		}
+	}
+	if len(app.aiChat.Entries) != 0 || len(app.aiChat.SuggestedCmds) != 0 {
+		t.Fatalf("expected New Chat to clear entries and suggested cmds")
+	}
+	app.closeAIHelperPanel()
+}
+
+func TestQuickLaunchOpenMutedCompactTagCountChangesTreeAndSingleDiffHeader(t *testing.T) {
+	// 1. Quick Launch muted gray + '열림' for already-open repos
+	app := makeTestApp()
+	tmp := t.TempDir()
+	openRepo := filepath.Join(tmp, "alpha-open")
+	otherRepo := filepath.Join(tmp, "beta-closed")
+	if err := os.MkdirAll(filepath.Join(openRepo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(otherRepo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	app.cfg.OpenRepos = []string{openRepo}
+	app.openQuickLaunchModal()
+	app.loadQLBrowseDir(tmp)
+	qlOut := ansi.Strip(app.View())
+	if !strings.Contains(qlOut, "alpha-open") || !strings.Contains(qlOut, "열림") {
+		t.Fatalf("expected already-open repo 'alpha-open' with '열림' badge in Quick Launch:\n%s", qlOut)
+	}
+	if !strings.Contains(qlOut, "beta-closed") || !strings.Contains(qlOut, "git") {
+		t.Fatalf("expected closed repo 'beta-closed' with 'git' badge in Quick Launch:\n%s", qlOut)
+	}
+	app.closeModal()
+
+	// 2. Compact Tag Badge Count (◇ / ◇2 / ◇9+)
+	app.compactTags = true
+	app.commits[0].Refs = []git.Ref{
+		{Name: "v1.0.0", Type: "tag"},
+		{Name: "v1.0.1", Type: "tag"},
+	}
+	app.commits[1].Refs = nil
+	for i := 0; i < 10; i++ {
+		app.commits[1].Refs = append(app.commits[1].Refs, git.Ref{Name: fmt.Sprintf("t%d", i), Type: "tag"})
+	}
+	app.invalidateCommitVisualRows()
+	commitsOut := ansi.Strip(app.View())
+	if !strings.Contains(commitsOut, "◇2") || !strings.Contains(commitsOut, "◇9+") {
+		t.Fatalf("expected compact tag count badges '◇2' and '◇9+':\n%s", commitsOut)
+	}
+
+	// 3. Hierarchical Folder Tree for Local Changes
+	app.statusFiles = []git.FileChange{
+		{Path: "pkg/sub/a.go", WorkStatus: "M", Unstaged: true},
+		{Path: "pkg/sub/b.go", WorkStatus: "A", Unstaged: true},
+		{Path: "root.go", WorkStatus: "M", Unstaged: true},
+	}
+	app.changesView.ActiveTab = 0
+	app.changesView.Expanded = make(map[string]bool)
+	app.invalidateChangeRows()
+	app.activeView = ViewLocalChanges
+	changesOut := ansi.Strip(app.View())
+	if !strings.Contains(changesOut, "pkg/") || !strings.Contains(changesOut, "sub/") || !strings.Contains(changesOut, "└─") {
+		t.Fatalf("expected hierarchical folder tree with guides in Local Changes:\n%s", changesOut)
+	}
+	paths := app.filesInChangeFolder("pkg/sub", false)
+	if len(paths) != 2 {
+		t.Fatalf("expected 2 unstaged files in pkg/sub, got %v", paths)
+	}
+	// Toggle collapse on pkg/ folder via Enter
+	app.focus = FocusMain
+	app.changesView.SubFocus = changesFocusFiles
+	app.changesView.Cursor = 0 // pkg/
+	prevRows := len(app.changesView.Rows)
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if len(app.changesView.Rows) >= prevRows {
+		t.Fatalf("expected collapsing folder via Enter to reduce visible change rows (before=%d after=%d)", prevRows, len(app.changesView.Rows))
+	}
+
+	// > 50 files defaults folders to collapsed
+	var many []git.FileChange
+	for i := 0; i < 55; i++ {
+		many = append(many, git.FileChange{Path: fmt.Sprintf("dir/f%02d.go", i), WorkStatus: "M", Unstaged: true})
+	}
+	app.statusFiles = many
+	app.changesView.Expanded = make(map[string]bool)
+	app.invalidateChangeRows()
+	app.rebuildChangeRows()
+	if len(app.changesView.Rows) != 1 || !app.changesView.Rows[0].IsDir {
+		t.Fatalf("expected folders collapsed by default when >50 files, got %d rows", len(app.changesView.Rows))
+	}
+
+	// 4. Strip redundant diff --git / index / --- / +++ headers on single-file diffs, keep on multi-file diffs
+	singleDiff := "diff --git a/foo.go b/foo.go\nindex 1111111..2222222 100644\n--- a/foo.go\n+++ b/foo.go\n@@ -1,2 +1,2 @@\n-old\n+new\n"
+	singleOut := ansi.Strip(colorizeDiff(singleDiff, 60, true))
+	if strings.Contains(singleOut, "diff --git") || strings.Contains(singleOut, "index ") || strings.Contains(singleOut, "--- a/foo.go") || strings.Contains(singleOut, "+++ b/foo.go") {
+		t.Fatalf("expected redundant headers stripped on single-file diff:\n%s", singleOut)
+	}
+	if !strings.Contains(singleOut, "@@ -1,2 +1,2 @@") || !strings.Contains(singleOut, "+new") {
+		t.Fatalf("expected hunk and code preserved on single-file diff:\n%s", singleOut)
+	}
+
+	multiDiff := singleDiff + "diff --git a/bar.go b/bar.go\nindex 3333333..4444444 100644\n--- a/bar.go\n+++ b/bar.go\n@@ -1 +1 @@\n-a\n+b\n"
+	multiOut := ansi.Strip(colorizeDiff(multiDiff, 60, true))
+	if !strings.Contains(multiOut, "diff --git a/foo.go") || !strings.Contains(multiOut, "diff --git a/bar.go") {
+		t.Fatalf("expected file headers preserved on multi-file diff:\n%s", multiOut)
+	}
+}
+
+func TestSplitCommitSubjectPrefix(t *testing.T) {
+	cases := []struct {
+		in   string
+		pfx  string
+		rest string
+	}{
+		{"feat: add login", "feat:", " add login"},
+		{"fix(ui): resolve black hole", "fix(ui):", " resolve black hole"},
+		{"07/docs: update readme", "07/docs:", " update readme"},
+		{"00-3/fix: handle nil", "00-3/fix:", " handle nil"},
+		{"test(admin/storage): add case", "test(admin/storage):", " add case"},
+		{"feat!: breaking change", "feat!:", " breaking change"},
+		{"Update README without colon", "", "Update README without colon"},
+		{"https://example.com is a link", "", "https://example.com is a link"},
+		{"very-long-prefix-exceeding-32-chars(scope): msg", "", "very-long-prefix-exceeding-32-chars(scope): msg"},
+	}
+	for _, tc := range cases {
+		p, r := splitCommitSubjectPrefix(tc.in)
+		if p != tc.pfx || r != tc.rest {
+			t.Errorf("splitCommitSubjectPrefix(%q) = (%q, %q), want (%q, %q)", tc.in, p, r, tc.pfx, tc.rest)
+		}
+	}
+
+	// Verify prefix styling in opaque light mode preserves full bg coverage
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prevProfile)
+	app := makeTestApp()
+	app.SetTransparent(false)
+	app.SetTheme("sparkle-light")
+	app.commits[0].Subject = "fix(ui): dark background leak"
+	app.invalidateCommitVisualRows()
+	assertNoMissingBg(t, "CommitPrefixOpaqueLight", app.View())
+}
+
+func TestGFMTableKoreanAndOpaqueLight(t *testing.T) {
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prevProfile)
+
+	md := "| 항목 | 상태 | 설명 |\n| --- | --- | --- |\n| 로그인 화면 | 완료 | 한글 셀 자동 줄바꿈 및 정렬 확인 |\n| 설정 모달 | 진행중 | `code` 및 **강조** 표시 |"
+	lines := renderMarkdownLines(md, 44, true)
+	var plain []string
+	for _, l := range lines {
+		plain = append(plain, ansi.Strip(l.Text))
+	}
+	joined := strings.Join(plain, "\n")
+	if !strings.Contains(joined, "┌") || !strings.Contains(joined, "├") || !strings.Contains(joined, "└") {
+		t.Fatalf("expected Unicode box-drawing table:\n%s", joined)
+	}
+	if !strings.Contains(joined, "로그인 화면") || !strings.Contains(joined, "진행중") {
+		t.Fatalf("expected Korean cell contents inside table:\n%s", joined)
+	}
+
+	app := makeTestApp()
+	app.SetTransparent(false)
+	app.SetTheme("sparkle-light")
+	app.repoInfo.GitHubOwner = "lawnect"
+	app.repoInfo.GitHubRepo = "sparklegit"
+	app.ghClient = github.NewClient("tok")
+	app.issues = []github.Issue{
+		{
+			Number:    88,
+			Title:     "Table & Commit SHA Issue",
+			State:     "open",
+			Author:    "papership",
+			HTMLURL:   "https://github.com/lawnect/sparklegit/issues/88",
+			Body:      md + "\n\n관련 커밋: `336b6a9f` 및 bd8425ba\n\n![img](https://example.com/pic.png)",
+			UpdatedAt: time.Now(),
+		},
+	}
+	app.activeView = ViewIssues
+	out := app.View()
+	assertNoMissingBg(t, "IssueDetailGFMTableOpaqueLight", out)
+	stripped := ansi.Strip(out)
+	if !strings.Contains(stripped, "● 열림 ▾") || !strings.Contains(stripped, "\uf02c") {
+		t.Fatalf("expected state dot and label icon in Issues header:\n%s", stripped)
+	}
+	if strings.Contains(stripped, "불러오는 중") {
+		t.Fatalf("did not expect redundant loading text in Issues view")
+	}
+}
+
+func TestAIHelperLiveContextInlineCmdAndBusyState(t *testing.T) {
+	app := makeTestApp()
+	app.cfg.OpenRepos = []string{"/tmp/demo-repo", "/tmp/other-repo"}
+	app.cfg.ActiveRepo = 0
+	app.repoVis = visPrivate
+	app.commitFiles = []git.CommitFile{{Path: "internal/ui/ai_helper.go", Status: "M"}}
+	app.commitChecks[app.commits[0].Hash] = &github.CheckSummary{State: "success", Success: 3, Total: 3}
+
+	// 1. Live UI Context across ViewCommits, ViewLocalChanges, ViewIssues, and Files Explorer
+	app.activeView = ViewCommits
+	ctxCommits := app.buildAIHelperLiveContext()
+	for _, want := range []string{
+		"*demo-repo (/tmp/demo-repo)",
+		"other-repo (/tmp/other-repo)",
+		"Branch: main (ahead 2, behind 0) [private]",
+		"Active view: All Commits",
+		"Selected commit: fb391022",
+		"Visible commits in viewport:",
+		"336b6a9f Merge branch",
+		"M:internal/ui/ai_helper.go",
+	} {
+		if !strings.Contains(ctxCommits, want) {
+			t.Fatalf("expected %q in ViewCommits live context:\n%s", want, ctxCommits)
+		}
+	}
+
+	app.activeView = ViewLocalChanges
+	app.changesView.Subject.SetValue("feat: live context")
+	ctxChanges := app.buildAIHelperLiveContext()
+	if !strings.Contains(ctxChanges, "Active view: Local Changes") || !strings.Contains(ctxChanges, "Commit draft (amend=false): feat: live context") {
+		t.Fatalf("unexpected LocalChanges live context:\n%s", ctxChanges)
+	}
+
+	app.activeView = ViewIssues
+	app.issueLabelFilter = "bug"
+	app.issues = []github.Issue{{Number: 77, Title: "Context Issue", State: "open", Author: "alice", Labels: []string{"bug"}, Body: "Body details"}}
+	ctxIssues := app.buildAIHelperLiveContext()
+	if !strings.Contains(ctxIssues, "Active view: Issues (state=open, label=bug)") || !strings.Contains(ctxIssues, "Selected issue: #77 [open] Context Issue") {
+		t.Fatalf("unexpected Issues live context:\n%s", ctxIssues)
+	}
+
+	app.sidebar.Mode = sidebarModeFiles
+	app.activeView = ViewFiles
+	app.detail.DiffTitle = "README.md"
+	ctxFiles := app.buildAIHelperLiveContext()
+	if !strings.Contains(ctxFiles, "Active view: Files Explorer") {
+		t.Fatalf("unexpected Files live context:\n%s", ctxFiles)
+	}
+
+	// 2. Inline chronological command buttons + '+ 새 대화' + busy input lock & spinner in Send button
+	app.sidebar.Mode = sidebarModeGit
+	app.activeView = ViewCommits
+	app.openAIHelperPanel()
+	app.aiChat.Entries = []aiChatEntry{
+		{Role: "user", Content: "status?"},
+		{Role: "assistant", Content: "Check status.", SuggestedCmds: []string{"git status --short"}},
+	}
+	app.aiChat.ContentDirty = true
+	view := ansi.Strip(app.View())
+	if !strings.Contains(view, "+ 새 대화") || !strings.Contains(view, "⚙ git status --short") || !strings.Contains(view, "거부") || !strings.Contains(view, "실행") || !strings.Contains(view, "☐ 자동 실행") || !strings.Contains(view, "↵") {
+		t.Fatalf("expected '+ 새 대화', '↵', '☐ 자동 실행', and inline approval card in AI drawer:\n%s", view)
+	}
+	if len(app.aiChat.VPCmdHits) != 2 || app.aiChat.VPCmdHits[0].Action != "reject_all" || app.aiChat.VPCmdHits[1].Action != "approve_all" {
+		t.Fatalf("expected 2 inline approval card hits (reject_all+approve_all), got %+v", app.aiChat.VPCmdHits)
+	}
+
+	// Input clear button (×) appears when Input.Value() != "" and clears it on click
+	app.aiChat.Input.SetValue("rebase help")
+	_ = app.View()
+	var clrHit modalHit
+	for _, h := range app.aiChat.PaneRelHits {
+		if h.ID == "ai_helper:clear_input" {
+			clrHit = h
+			break
+		}
+	}
+	if clrHit.ID == "" {
+		t.Fatalf("expected ai_helper:clear_input hit region when input is non-empty")
+	}
+	app.Update(tea.MouseMsg{X: app.aiChat.ScreenX + clrHit.X1, Y: app.aiChat.ScreenY + clrHit.Y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.aiChat.Input.Value() != "" {
+		t.Fatalf("expected clicking input clear button to clear input, got %q", app.aiChat.Input.Value())
+	}
+
+	// Busy state blurs input, blocks typing/Enter, replaces ↵ with ■ stop button, and shows pending assistant spinner
+	app.aiChat.Loading = true
+	app.aiChat.Input.SetValue("ignored")
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	if app.aiChat.Input.Value() != "ignored" {
+		t.Fatalf("expected typing ignored while AI is busy, got %q", app.aiChat.Input.Value())
+	}
+	busyView := ansi.Strip(app.View())
+	if strings.Contains(busyView, " ↵ ") || !strings.Contains(busyView, " ■ ") {
+		t.Fatalf("expected Send ↵ replaced by ■ stop button while loading:\n%s", busyView)
+	}
+	// Clicking ■ stop button cancels loading and restores input focus
+	var stopHit modalHit
+	for _, h := range app.aiChat.PaneRelHits {
+		if h.ID == "ai_helper:stop" {
+			stopHit = h
+			break
+		}
+	}
+	if stopHit.ID == "" {
+		t.Fatalf("expected ai_helper:stop hit region while Loading=true")
+	}
+	app.Update(tea.MouseMsg{X: app.aiChat.ScreenX + stopHit.X1, Y: app.aiChat.ScreenY + stopHit.Y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.aiChat.Loading || !app.aiChat.Input.Focused() {
+		t.Fatalf("expected ai_helper:stop click to cancel loading and focus input, got loading=%v focused=%v", app.aiChat.Loading, app.aiChat.Input.Focused())
+	}
+
+	app.aiChat.Loading = true
+	app.gitClient = git.NewClient("/tmp/demo-repo", "")
+	prevRepoGen := app.repoLoadGen
+	_, replyCmd := app.Update(aiChatReplyMsg{repoPath: app.activeRepoPath(), gen: app.aiChat.Gen, reply: ai.ChatReply{Text: "Done"}})
+	if !app.aiChat.Input.Focused() {
+		t.Fatalf("expected input re-focused after aiChatReplyMsg when FocusAI is active")
+	}
+	if app.repoLoadGen != prevRepoGen+1 || replyCmd == nil {
+		t.Fatalf("expected clean aiChatReplyMsg to fire background loadRepoCmd (gen %d -> %d, cmd=%v)", prevRepoGen, app.repoLoadGen, replyCmd != nil)
+	}
+}
+
+func TestDetailRoutingCITabGHStateResponsiveAndSmartPrompts(t *testing.T) {
+	app := makeTestApp()
+	app.activeView = ViewCommits
+	app.layoutMode = "vertical"
+	app.commits[0].Hash = "fb391022aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	app.commitFiles = []git.CommitFile{{Path: "main.go", Status: "M", Additions: 5, Deletions: 2}}
+	app.commitTree = []string{"main.go", "README.md"}
+	app.detail.setCommitFiles(app.commitFiles)
+	app.detail.setFileTree(app.commitTree, app.tr.NoTreeFiles)
+	app.commitChecks[app.commits[0].Hash] = &github.CheckSummary{State: "success", Total: 1, Success: 1}
+	app.commitCheckRuns[app.commits[0].Hash] = []github.CheckRunDetail{
+		{Name: "build", Status: "completed", Conclusion: "success", HTMLURL: "https://github.com/lawnect/sparklegit/actions/runs/1", StartedAt: time.Now().Add(-20 * time.Second), CompletedAt: time.Now(), OutputTitle: "All checks passed"},
+	}
+
+	// 1. Tab 1 (ChangedFiles) Enter -> openCommitFileSideBySideCmd (diffModalLoadedMsg source="commit"), Tab 2 (FileTree) Enter -> openCommitTreeFilePreviewCmd
+	app.detail.ActiveTab = DetailTabChangedFiles
+	app.focus = FocusDetail
+	_ = app.View()
+	_, sbsCmd := app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if sbsCmd == nil {
+		t.Fatalf("expected Enter on DetailTabChangedFiles file to return side-by-side diff cmd")
+	}
+	app.Update(diffModalLoadedMsg{repoPath: app.activeRepoPath(), gen: app.diffGen, title: "main.go", diff: "diff --git a/main.go b/main.go\n@@ -1 +1 @@\n-a\n+b\n", source: "commit", commitHash: app.commits[0].Hash, files: []string{"main.go"}, fileIdx: 0})
+	if app.modal.Kind != ModalSideBySideDiff {
+		t.Fatalf("expected DetailTabChangedFiles to open ModalSideBySideDiff, got %v", app.modal.Kind)
+	}
+	app.closeModal()
+
+	app.detail.ActiveTab = DetailTabFileTree
+	_ = app.View()
+	_, fpCmd := app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if fpCmd == nil {
+		t.Fatalf("expected Enter on DetailTabFileTree file to return file preview cmd")
+	}
+	app.Update(fileAtCommitLoadedMsg{repoPath: app.activeRepoPath(), gen: app.diffGen, relPath: "main.go", hash: app.commits[0].Hash, rawText: "package main\n"})
+	if app.modal.Kind != ModalFilePreview {
+		t.Fatalf("expected DetailTabFileTree to open ModalFilePreview, got %v", app.modal.Kind)
+	}
+	app.closeModal()
+
+	// 2. Conditional CI tab rendering & auto-fallback when commit without CI is selected
+	app.detail.ActiveTab = DetailTabCI
+	ciOut := ansi.Strip(app.View())
+	if !strings.Contains(ciOut, "✓") || !strings.Contains(ciOut, "CI") || !strings.Contains(ciOut, "build") || !strings.Contains(ciOut, "All checks passed") {
+		t.Fatalf("expected DetailTabCI tab and check run details:\n%s", ciOut)
+	}
+	app.selectCommitCmd(1)
+	if app.detail.ActiveTab != DetailTabCommit {
+		t.Fatalf("expected auto-fallback to DetailTabCommit when selecting commit without CI, got %v", app.detail.ActiveTab)
+	}
+
+	// 3. Issue Detail Header: #N copy, non-clickable gh:title_tooltip, ↗-only gh:open_item, gh:change_state dropdown + confirm
+	app.repoInfo.GitHubOwner = "lawnect"
+	app.repoInfo.GitHubRepo = "sparklegit"
+	app.ghClient = github.NewClient("tok")
+	app.issues = []github.Issue{{Number: 317, Title: "Very Long Issue Title For Tooltip Verification", State: "open", Author: "papership", HTMLURL: "https://github.com/lawnect/sparklegit/issues/317"}}
+	app.activeView = ViewIssues
+	_ = app.View()
+	sidebarW, mainW, _, _, _ := app.layout()
+	leftW, _ := app.ghSplitWidths(mainW)
+	detailBaseX := 1 + sidebarW + 1 + leftW + 1
+
+	var titleHit, openHit, stateHit hitRegion
+	for _, h := range app.detail.GHHeaderHits {
+		switch h.ID {
+		case "gh:title_tooltip":
+			titleHit = h
+		case "gh:open_item":
+			openHit = h
+		case "gh:change_state":
+			stateHit = h
+		}
+	}
+	if titleHit.ID == "" || openHit.ID == "" || stateHit.ID == "" {
+		t.Fatalf("expected gh:title_tooltip, gh:open_item, gh:change_state hits, got %+v", app.detail.GHHeaderHits)
+	}
+	if openHit.X2-openHit.X1 != 2 {
+		t.Fatalf("expected gh:open_item restricted to ' ↗' (width 2), got %+v", openHit)
+	}
+	if tip := app.tooltipForPos(detailBaseX+titleHit.X1, 6); !tip.Active || tip.Text != app.issues[0].Title {
+		t.Fatalf("expected full title tooltip on gh:title_tooltip, got %+v", tip)
+	}
+	app.statusMsg = ""
+	app.Update(tea.MouseMsg{X: detailBaseX + titleHit.X1, Y: 6, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.statusMsg != "" {
+		t.Fatalf("clicking gh:title_tooltip should not open browser, got statusMsg=%q", app.statusMsg)
+	}
+	app.Update(tea.MouseMsg{X: detailBaseX + stateHit.X1, Y: 6, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if !app.contextMenu.Open || len(app.contextMenu.Items) != 2 {
+		t.Fatalf("expected 2-item state dropdown on clicking leading state icon, got %+v", app.contextMenu.Items)
+	}
+	app.executeContextMenuItem(app.contextMenu.Items[1]) // closed
+	if app.modal.Kind != ModalConfirm || app.modal.Confirm.Action != "gh_change_state" || app.modal.Confirm.Payload != "closed" {
+		t.Fatalf("expected ModalConfirm for gh_change_state, got kind=%v confirm=%+v", app.modal.Kind, app.modal.Confirm)
+	}
+	app.closeModal()
+
+	// 4. Responsive isHorizontalLayout() when mainW < 96 + bottom-half AI drawer + smart prompts + ViewLocalChanges suppression
+	app.activeView = ViewCommits
+	app.layoutMode = "vertical"
+	app.Update(tea.WindowSizeMsg{Width: 110, Height: 36}) // mainW < 96
+	if !app.isHorizontalLayout() {
+		t.Fatalf("expected isHorizontalLayout()=true when mainW=%d < 96", app.mainAreaWidth())
+	}
+	app.openAIHelperPanel()
+	app.aiChat.Entries = nil
+	app.aiChat.ContentDirty = true
+	_ = app.View()
+	_, ay, _, ah := app.aiDrawerRect()
+	if ay <= 6 || ah >= 24 {
+		t.Fatalf("expected narrow-terminal AI drawer anchored to bottom half, got y=%d h=%d", ay, ah)
+	}
+	if len(app.aiChat.VPStarterHits) != 4 {
+		t.Fatalf("expected 4 smart starter prompt hits, got %d", len(app.aiChat.VPStarterHits))
+	}
+	app.activeView = ViewLocalChanges
+	if app.isAIDrawerVisible() {
+		t.Fatalf("expected AI drawer suppressed in ViewLocalChanges")
+	}
+}
+
+func TestAuthorInitialsUnicode(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"홍길동", "홍"},
+		{"山田太郎", "山"},
+		{"张伟", "张"},
+		{"أحمد محمد", "أم"},
+		{"अमित शर्मा", "अश"},
+		{"Lawnect Inc.", "LI"},
+		{"@andrew-noh", "AN"},
+		{"john.doe", "JD"},
+		{"Papership", "PA"},
+		{"", "? "},
+	}
+	for _, tc := range cases {
+		got := authorInitials(tc.in)
+		if got != tc.want {
+			t.Errorf("authorInitials(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if w := lipgloss.Width(got); w != 2 {
+			t.Errorf("lipgloss.Width(authorInitials(%q)) = %d, want 2 (%q)", tc.in, w, got)
+		}
+	}
+}
+
+func TestGHInlineCommentNavChipsQuickPreviewFilesSearchAndRepoViews(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	app := makeTestApp()
+	app.repoInfo.GitHubOwner = "lawnect"
+	app.repoInfo.GitHubRepo = "sparklegit"
+	app.ghClient = github.NewClient("tok")
+	app.issues = []github.Issue{
+		{Number: 42, Title: "First Issue", State: "open", Author: "papership", Body: "Details on #42"},
+		{Number: 99, Title: "Second Issue", State: "open", Author: "andrew-noh", Body: "More details"},
+	}
+	app.prs = []github.PullRequest{
+		{Number: 77, Title: "Cool PR", State: "open", Author: "Lawnect Inc.", HeadRef: "feat", BaseRef: "main"},
+	}
+
+	// 1. [+ 댓글] aligned on same row as ▸ 댓글 header + docked inline comment composer
+	app.activeView = ViewIssues
+	_ = app.View()
+	if app.detail.GHCommentBtnLine < 0 {
+		t.Fatalf("expected GHCommentBtnLine >= 0 on comments header row")
+	}
+	app.openCommentModal()
+	if !app.ghInlineCommentOpen || app.focus != FocusGHComment {
+		t.Fatalf("expected inline comment composer open & focused")
+	}
+	_ = app.View()
+	if app.detail.GHInlineStartRelY < 0 || app.detail.GHInlineFooterRelY <= app.detail.GHInlineStartRelY {
+		t.Fatalf("expected valid inline composer coordinates, got start=%d footer=%d", app.detail.GHInlineStartRelY, app.detail.GHInlineFooterRelY)
+	}
+	// Esc closes inline composer
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.ghInlineCommentOpen || app.focus != FocusDetail {
+		t.Fatalf("expected Esc to close inline comment composer and return focus to FocusDetail")
+	}
+
+	// 2. AI Nav Chips: single-click navigates keeping AI Drawer open; double-click opens ModalQuickPreview
+	app.activeView = ViewLocalChanges
+	app.openAIHelperPanel() // wait, suppressed on LocalChanges; switch to Commits first
+	app.activeView = ViewCommits
+	app.openAIHelperPanel()
+	app.aiChat.Entries = []aiChatEntry{
+		{Role: "user", Content: "check commit and issue"},
+		{Role: "assistant", Content: "Inspect commit 336b6a9f and issue #42 and PR #77."},
+	}
+	app.aiChat.ContentDirty = true
+	_ = app.View()
+	if len(app.aiChat.VPNavHits) != 3 {
+		t.Fatalf("expected 3 AI nav chip hits (commit, issue, pr), got %+v", app.aiChat.VPNavHits)
+	}
+	// Empty AI drawer has zero scrollbar thumb
+	app.aiChat.Entries = nil
+	app.aiChat.ContentDirty = true
+	emptyAI := ansi.Strip(app.View())
+	if strings.Contains(emptyAI, "█") {
+		t.Fatalf("expected zero scrollbar thumb in empty AI drawer:\n%s", emptyAI)
+	}
+	app.aiChat.Entries = []aiChatEntry{
+		{Role: "user", Content: "check"},
+		{Role: "assistant", Content: "Inspect 336b6a9f and #42."},
+	}
+	app.aiChat.ContentDirty = true
+	_ = app.View()
+	var commitHit aiNavHit
+	for _, nh := range app.aiChat.VPNavHits {
+		if nh.Kind == "commit" {
+			commitHit = nh
+			break
+		}
+	}
+	if commitHit.Hash == "" {
+		t.Fatalf("expected commit nav hit")
+	}
+	// Single-click commit chip selects commit without closing AI drawer
+	app.Update(tea.MouseMsg{X: app.aiChat.ScreenX + commitHit.X1, Y: app.aiChat.ScreenY + app.aiChat.VPTopY + commitHit.Line - app.aiChat.VP.YOffset, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if !app.aiPanelOpen || app.commitsView.Cursor != 1 || app.modal.Kind != ModalNone {
+		t.Fatalf("expected single-click nav chip to jump to commit 1 with AI open, got panel=%v cursor=%d modal=%v", app.aiPanelOpen, app.commitsView.Cursor, app.modal.Kind)
+	}
+	// Double-click commit chip opens ModalQuickPreview
+	app.Update(tea.MouseMsg{X: app.aiChat.ScreenX + commitHit.X1, Y: app.aiChat.ScreenY + app.aiChat.VPTopY + commitHit.Line - app.aiChat.VP.YOffset, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.modal.Kind != ModalQuickPreview || app.modal.QuickPreview.Kind != "commit" {
+		t.Fatalf("expected double-click nav chip to open ModalQuickPreview(commit), got %v (%q)", app.modal.Kind, app.modal.QuickPreview.Kind)
+	}
+	app.closeModal()
+
+	// 3. Mutating AI command opens ModalConfirm (default Cancel) instead of immediate run
+	app.runAICommandLine("git checkout -b danger-test")
+	if app.modal.Kind != ModalConfirm || !app.modal.Confirm.Danger || app.modal.Confirm.Cursor != 1 {
+		t.Fatalf("expected mutating AI git command to open ModalConfirm(danger, cursor=1), got kind=%v confirm=%+v", app.modal.Kind, app.modal.Confirm)
+	}
+	app.closeModal()
+
+	// 4. Sidebar Files search header, options menu, and targetLine preview jump
+	app.sidebar.Mode = sidebarModeFiles
+	app.activeView = ViewFiles
+	_ = app.View()
+	if app.filesView.SearchBoxY1 < 4 || app.filesView.SearchModeRowY < 7 || app.filesView.SearchOptsHit.ID != "files:search_opts" {
+		t.Fatalf("expected Files search header coordinates populated, got boxY1=%d modeY=%d opts=%+v", app.filesView.SearchBoxY1, app.filesView.SearchModeRowY, app.filesView.SearchOptsHit)
+	}
+	app.openFilesSearchOptionsMenu(10, 14)
+	if !app.contextMenu.Open || len(app.contextMenu.Items) != 3 {
+		t.Fatalf("expected 3 search options in menu, got %+v", app.contextMenu.Items)
+	}
+	app.executeContextMenuItem(app.contextMenu.Items[0]) // regex
+	if !app.filesView.SearchRegex {
+		t.Fatalf("expected SearchRegex=true after toggling option")
+	}
+	app.closeContextMenu()
+
+	var longLines []string
+	for i := 1; i <= 80; i++ {
+		longLines = append(longLines, fmt.Sprintf("line %d", i))
+	}
+	app.Update(filePreviewLoadedMsg{
+		repoPath:   app.activeRepoPath(),
+		gen:        app.diffGen,
+		relPath:    "long.go",
+		rawText:    strings.Join(longLines, "\n"),
+		targetLine: 42,
+	})
+	if app.detail.DiffVP.YOffset != 41 {
+		t.Fatalf("expected targetLine=42 to scroll DiffVP to YOffset=41, got %d", app.detail.DiffVP.YOffset)
+	}
+
+	// 5. Per-repo active view & sidebar mode memory across switchRepoTab
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+	app.cfg.OpenRepos = []string{repoA, repoB}
+	app.cfg.ActiveRepo = 0
+	app.gitClient = git.NewClient(repoA, "")
+	app.sidebar.Mode = sidebarModeFiles
+	app.activeView = ViewFiles
+	app.switchRepoTab(1)
+	if app.activeView != ViewCommits || app.sidebar.Mode != sidebarModeGit {
+		t.Fatalf("expected newly opened repoB to start at ViewCommits/sidebarModeGit, got view=%v mode=%v", app.activeView, app.sidebar.Mode)
+	}
+	app.activeView = ViewIssues
+	app.switchRepoTab(0)
+	if app.activeView != ViewFiles || app.sidebar.Mode != sidebarModeFiles {
+		t.Fatalf("expected switching back to repoA to restore ViewFiles/sidebarModeFiles, got view=%v mode=%v", app.activeView, app.sidebar.Mode)
+	}
+	app.switchRepoTab(1)
+	if app.activeView != ViewIssues || app.sidebar.Mode != sidebarModeGit {
+		t.Fatalf("expected switching back to repoB to restore ViewIssues/sidebarModeGit, got view=%v mode=%v", app.activeView, app.sidebar.Mode)
+	}
+
+	// 6. Compact state-colored ●N / ○N column in Issues & PRs lists + state+copy tooltip
+	app.closeAIHelperPanel()
+	app.repoInfo = &git.RepoInfo{GitHubOwner: "lawnect", GitHubRepo: "sparklegit"}
+	app.issues = []github.Issue{
+		{Number: 42, Title: "First Issue", State: "open", Author: "papership"},
+		{Number: 43, Title: "Closed Issue", State: "closed", Author: "papership"},
+	}
+	app.activeView = ViewIssues
+	issOut := ansi.Strip(app.View())
+	if !strings.Contains(issOut, "●42") || !strings.Contains(issOut, "●43") {
+		t.Fatalf("expected compact '●42' and '●43' in Issues list:\n%s", issOut)
+	}
+	app.prs = []github.PullRequest{
+		{Number: 77, Title: "Open PR", State: "open", Author: "papership"},
+		{Number: 78, Title: "Draft PR", State: "open", Draft: true, Author: "papership"},
+		{Number: 79, Title: "Merged PR", State: "merged", Author: "papership"},
+	}
+	app.activeView = ViewPullRequests
+	prOut := ansi.Strip(app.View())
+	if !strings.Contains(prOut, "●77") || !strings.Contains(prOut, "○78") || !strings.Contains(prOut, "●79") {
+		t.Fatalf("expected compact '●77', '○78', '●79' in PRs list:\n%s", prOut)
+	}
+	sidebarW, _, _, _, _ := app.layout()
+	draftHit := app.prsView.NumberHits[1]
+	draftTip := app.tooltipForPos(1+sidebarW+1+draftHit.X1, 6+draftHit.Y)
+	if !draftTip.Active || draftTip.Text != "초안 · 클릭하여 #78 복사" {
+		t.Fatalf("expected draft state+copy tooltip for ○78, got %+v", draftTip)
+	}
+}
+
+func TestPerRepoAIHelperStateAcrossTabSwitch(t *testing.T) {
+	cfg := &config.Config{Theme: "sparkle-light", Language: "ko"}
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+	cfg.OpenRepos = []string{repoA, repoB}
+	cfg.ActiveRepo = 0
+
+	app := NewApp(cfg, repoA)
+	app.Update(tea.WindowSizeMsg{Width: 130, Height: 40})
+	app.openAIHelperPanel()
+
+	// Simulate an in-flight AI reply for repoA with an active Cancel func.
+	cancelCalled := false
+	app.aiChat.Gen++
+	genA := app.aiChat.Gen
+	app.aiChat.Loading = true
+	app.aiChat.Cancel = func() { cancelCalled = true }
+	app.aiChat.Entries = []aiChatEntry{{Role: "user", Content: "solve repo A issue"}}
+	app.saveCurrentAISession()
+
+	// Switch to repoB while repoA's request is still running — MUST NOT cancel repoA's in-flight request.
+	app.switchRepoTab(1)
+	if cancelCalled {
+		t.Fatalf("switching tabs MUST NOT cancel repoA's in-flight AI request")
+	}
+	if app.aiChat.Loading || len(app.aiChat.Entries) != 0 {
+		t.Fatalf("expected clean AI state on repoB, got loading=%v entries=%d", app.aiChat.Loading, len(app.aiChat.Entries))
+	}
+
+	// Deliver repoA's AI response while repoB is active.
+	app.Update(aiChatReplyMsg{
+		repoPath:  repoA,
+		gen:       genA,
+		reply:     ai.ChatReply{Text: "Repo A solved", SessionID: "sess-a"},
+		elapsedMs: 1200,
+	})
+	if len(app.aiChat.Entries) != 0 || app.aiChat.Loading {
+		t.Fatalf("expected repoB AI state untouched when repoA finishes in background")
+	}
+
+	// Switch back to repoA and verify the completed response is waiting there.
+	app.switchRepoTab(0)
+	if app.aiChat.Loading {
+		t.Fatalf("expected repoA AI loading to be false after background completion")
+	}
+	if app.aiChat.CLISessionID != "sess-a" {
+		t.Fatalf("expected CLISessionID 'sess-a' restored on repoA, got %q", app.aiChat.CLISessionID)
+	}
+	if len(app.aiChat.Entries) != 2 || app.aiChat.Entries[1].Content != "Repo A solved" {
+		t.Fatalf("expected repoA reply restored, got %+v", app.aiChat.Entries)
+	}
+	out := ansi.Strip(app.View())
+	if !strings.Contains(out, "Repo A solved") || !strings.Contains(out, "1.2s") {
+		t.Fatalf("expected rendered repoA drawer to contain reply & elapsed time:\n%s", out)
+	}
+}
+
+func TestAIHelperLiveContextSparklegitXMLAndVisibleIssuesPRs(t *testing.T) {
+	cfg := &config.Config{Theme: "sparkle-light", Language: "ko"}
+	repoA := t.TempDir()
+	cfg.OpenRepos = []string{repoA}
+	cfg.ActiveRepo = 0
+
+	app := NewApp(cfg, repoA)
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	app.repoInfo = &git.RepoInfo{CurrentBranch: "main", GitHubOwner: "lawnect", GitHubRepo: "sparklegit"}
+
+	app.issues = make([]github.Issue, 0, 30)
+	for n := 330; n >= 301; n-- {
+		app.issues = append(app.issues, github.Issue{
+			Number: n,
+			Title:  fmt.Sprintf("Issue %d title", n),
+			State:  "open",
+			Author: "papership",
+		})
+	}
+	app.activeView = ViewIssues
+	app.issuesView.Offset = 7 // starts at #323
+	app.issuesView.Cursor = 7
+	issCtx := app.buildAIHelperLiveContext()
+	for _, want := range []string{
+		"<sparklegit_context>",
+		"</sparklegit_context>",
+		"open_tabs:",
+		"sidebar_mode: git",
+		"Active view: Issues",
+		"Selected issue: #323",
+		"Visible issues in viewport (#323..",
+	} {
+		if !strings.Contains(issCtx, want) {
+			t.Fatalf("expected %q in Issues live context:\n%s", want, issCtx)
+		}
+	}
+
+	app.prs = make([]github.PullRequest, 0, 20)
+	for n := 220; n >= 201; n-- {
+		app.prs = append(app.prs, github.PullRequest{
+			Number:  n,
+			Title:   fmt.Sprintf("PR %d title", n),
+			State:   "open",
+			HeadRef: "feat",
+			BaseRef: "main",
+			Author:  "papership",
+		})
+	}
+	app.activeView = ViewPullRequests
+	app.prsView.Offset = 5 // starts at #215
+	app.prsView.Cursor = 5
+	prCtx := app.buildAIHelperLiveContext()
+	for _, want := range []string{
+		"<sparklegit_context>",
+		"</sparklegit_context>",
+		"Active view: Pull Requests",
+		"Selected PR: #215",
+		"Visible PRs in viewport (#215..",
+	} {
+		if !strings.Contains(prCtx, want) {
+			t.Fatalf("expected %q in PRs live context:\n%s", want, prCtx)
+		}
+	}
+}
+
+func TestAIHelperStreamingChunksAndDone(t *testing.T) {
+	cfg := &config.Config{Theme: "sparkle-light", Language: "ko"}
+	repoA := t.TempDir()
+	cfg.OpenRepos = []string{repoA}
+	cfg.ActiveRepo = 0
+
+	app := NewApp(cfg, repoA)
+	app.Update(tea.WindowSizeMsg{Width: 130, Height: 40})
+	app.openAIHelperPanel()
+
+	ch := make(chan aiStreamEventMsg, 8)
+	app.aiChat.Gen++
+	gen := app.aiChat.Gen
+	app.aiChat.Loading = true
+	app.aiChat.StreamCh = ch
+	app.aiChat.Entries = []aiChatEntry{{Role: "user", Content: "check repo"}}
+
+	// Emit tool status + incremental delta chunks.
+	_, cmd1 := app.Update(aiStreamEventMsg{
+		repoPath: repoA,
+		gen:      gen,
+		ev:       ai.ChatStreamEvent{ToolStatus: "Read", DeltaText: "Checking ", SessionID: "stream-sess-1"},
+	})
+	if cmd1 == nil {
+		t.Fatalf("expected non-nil wait command after intermediate stream event")
+	}
+	app.Update(aiStreamEventMsg{
+		repoPath: repoA,
+		gen:      gen,
+		ev:       ai.ChatStreamEvent{DeltaText: "status now."},
+	})
+
+	midView := ansi.Strip(app.View())
+	if !strings.Contains(midView, "⚙ Read") || !strings.Contains(midView, "Checking status now.") {
+		t.Fatalf("expected live tool pill and streaming text in drawer:\n%s", midView)
+	}
+
+	// Final Done event finalizes the message and clears streaming state.
+	app.Update(aiStreamEventMsg{
+		repoPath: repoA,
+		gen:      gen,
+		ev:       ai.ChatStreamEvent{Done: true, SessionID: "stream-sess-1"},
+		reply:    ai.ChatReply{Text: "Checking status now. Everything clean!", SessionID: "stream-sess-1"},
+		elapsed:  1500 * time.Millisecond,
+	})
+	if app.aiChat.Loading || app.aiChat.StreamText != "" || app.aiChat.StreamTool != "" || app.aiChat.StreamCh != nil {
+		t.Fatalf("expected streaming state cleared on Done, got loading=%v text=%q tool=%q", app.aiChat.Loading, app.aiChat.StreamText, app.aiChat.StreamTool)
+	}
+
+	// Verify throttled live mid-stream repo refresh on mutating tool events
+	app.gitClient = git.NewClient(repoA, "")
+	app.lastAIRepoRefresh = time.Time{}
+	app.aiChat.Loading = true
+	app.aiChat.StreamCh = make(chan aiStreamEventMsg, 4)
+	app.aiChat.Gen++
+	gen2 := app.aiChat.Gen
+	_, refreshCmd := app.Update(aiStreamEventMsg{
+		repoPath: repoA,
+		gen:      gen2,
+		ev:       ai.ChatStreamEvent{ToolStatus: "Bash", DeltaText: "⚙ Bash: git status\n"},
+	})
+	if app.lastAIRepoRefresh.IsZero() || refreshCmd == nil {
+		t.Fatalf("expected mid-stream mutating tool event to update lastAIRepoRefresh and schedule repo refresh")
+	}
+	firstRefresh := app.lastAIRepoRefresh
+	app.Update(aiStreamEventMsg{
+		repoPath: repoA,
+		gen:      gen2,
+		ev:       ai.ChatStreamEvent{ToolStatus: "Edit", DeltaText: "⚙ Edit: app.go\n"},
+	})
+	if !app.lastAIRepoRefresh.Equal(firstRefresh) {
+		t.Fatalf("expected second mutating tool event within 2s to be throttled")
+	}
+	app.aiChat.Loading = false
+	app.aiChat.StreamCh = nil
+	if len(app.aiChat.Entries) != 2 || app.aiChat.Entries[1].Content != "Checking status now. Everything clean!" {
+		t.Fatalf("expected finalized assistant entry, got %+v", app.aiChat.Entries)
+	}
+	doneView := ansi.Strip(app.View())
+	expectedTS := app.aiChat.Entries[1].CompletedAt.Local().Format("15:04")
+	if !strings.Contains(doneView, "Everything clean!") || !strings.Contains(doneView, expectedTS+" · 1.5s") {
+		t.Fatalf("expected finalized message & %q in drawer:\n%s", expectedTS+" · 1.5s", doneView)
+	}
+	if old := formatAICompletedMeta(time.Date(2025, 1, 2, 4, 31, 0, 0, time.Local), 11200, time.Date(2026, 12, 14, 10, 0, 0, 0, time.Local)); old != "01-02 04:31 · 11.2s" {
+		t.Fatalf("expected older chat meta '01-02 04:31 · 11.2s', got %q", old)
+	}
+}
+
+func TestToolbarRepoRevealFinderHitAndTooltip(t *testing.T) {
+	cfg := &config.Config{Theme: "sparkle-light", Language: "ko"}
+	repoDir := t.TempDir()
+	cfg.OpenRepos = []string{repoDir}
+	cfg.ActiveRepo = 0
+
+	app := NewApp(cfg, repoDir)
+	app.repoInfo = &git.RepoInfo{
+		Name:          "nextwrite-live",
+		CurrentBranch: "main",
+		GitHubOwner:   "lawnect",
+		GitHubRepo:    "nextwrite-live",
+	}
+	app.repoVis = visPrivate
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 36})
+	_ = app.View()
+
+	var visHit, nameHit, ghHit hitRegion
+	for _, h := range app.toolbar.ToolbarHits {
+		switch h.ID {
+		case "repo:visibility":
+			visHit = h
+		case "repo:reveal_finder":
+			nameHit = h
+		case "open_gh":
+			ghHit = h
+		}
+	}
+	if visHit.ID == "" || nameHit.ID == "" || ghHit.ID == "" {
+		t.Fatalf("expected vis/name/gh hits in toolbar, got vis=%+v name=%+v gh=%+v", visHit, nameHit, ghHit)
+	}
+	if nameHit.X1 < visHit.X2 || nameHit.X2 >= ghHit.X1 {
+		t.Fatalf("expected repo:reveal_finder (%d..%d) strictly between repo:visibility (%d..%d) and open_gh (%d..%d)",
+			nameHit.X1, nameHit.X2, visHit.X1, visHit.X2, ghHit.X1, ghHit.X2)
+	}
+	if gotW := nameHit.X2 - nameHit.X1; gotW != len("nextwrite-live") {
+		t.Fatalf("expected repo:reveal_finder width=%d, got %d", len("nextwrite-live"), gotW)
+	}
+
+	app.Update(tea.MouseMsg{X: 1 + nameHit.X1, Y: 1, Action: tea.MouseActionMotion})
+	if !app.hoverTooltip.Active || !strings.Contains(app.hoverTooltip.Text, shortenHome(repoDir)) {
+		t.Fatalf("expected repo:reveal_finder tooltip with path %q, got %+v", shortenHome(repoDir), app.hoverTooltip)
+	}
+
+	// Single-click records click timestamp without launching anything; repo:visibility click is a no-op.
+	if cmd := app.runToolbarAction("repo:visibility"); cmd != nil {
+		t.Fatalf("expected repo:visibility click to be a no-op")
+	}
+	app.runToolbarAction("repo:reveal_finder")
+	if app.toolbar.LastRepoClickTime.IsZero() || app.toolbar.LastRepoClickPath != repoDir {
+		t.Fatalf("expected single click to record LastRepoClickTime & LastRepoClickPath, got %+v", app.toolbar)
+	}
+}
+
+func TestFilesModeAISideBySideContextAndFileNavChip(t *testing.T) {
+	cfg := &config.Config{Theme: "sparkle-light", Language: "ko"}
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetFile := filepath.Join(repoDir, "pkg", "hello.go")
+	var helloLines []string
+	helloLines = append(helloLines, "package pkg", "")
+	for i := 3; i <= 60; i++ {
+		if i == 45 {
+			helloLines = append(helloLines, "func Hello() string { return \"world\" }")
+		} else {
+			helloLines = append(helloLines, fmt.Sprintf("// line %d", i))
+		}
+	}
+	if err := os.WriteFile(targetFile, []byte(strings.Join(helloLines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg.OpenRepos = []string{repoDir}
+	cfg.ActiveRepo = 0
+
+	app := NewApp(cfg, repoDir)
+	app.Update(tea.WindowSizeMsg{Width: 160, Height: 40})
+	app.sidebar.Mode = sidebarModeFiles
+	app.activeView = ViewFiles
+	app.openAIHelperPanel()
+
+	// 1. Side-by-side split shrinks File Preview to mainW - aiW when mainW >= 80
+	_, mainW, _, _, _ := app.layout()
+	_, _, aiW, _ := app.aiDrawerRect()
+	previewW := app.filesPreviewWidth(mainW)
+	if !app.isFilesAISplit() || previewW != mainW-aiW {
+		t.Fatalf("expected side-by-side files preview width %d (mainW=%d, aiW=%d), got %d (split=%v)",
+			mainW-aiW, mainW, aiW, previewW, app.isFilesAISplit())
+	}
+
+	// 2. Open file content is injected into <sparklegit_context> (up to ~1000 chars)
+	longBody := strings.Repeat("func line() {}\n", 80) // >1000 bytes
+	app.detail.setFilePreview("pkg/hello.go", longBody, "", false, previewW-2, true)
+	ctx := app.buildAIHelperLiveContext()
+	if !strings.Contains(ctx, "Previewing file: pkg/hello.go") || !strings.Contains(ctx, "Open file excerpt:\nfunc line()") {
+		t.Fatalf("expected open file path & excerpt in live context:\n%s", ctx)
+	}
+
+	// 3. Clickable file nav chip in AI reply opens file in Files Explorer while keeping AI Drawer open
+	app.sidebar.Mode = sidebarModeGit
+	app.activeView = ViewCommits
+	app.aiChat.Entries = []aiChatEntry{
+		{Role: "user", Content: "where is Hello?"},
+		{Role: "assistant", Content: "Check `pkg/hello.go:45` for Hello()."},
+	}
+	app.aiChat.ContentDirty = true
+	out := ansi.Strip(app.View())
+	if !strings.Contains(out, "\ue5ff pkg/hello.go") {
+		t.Fatalf("expected file nav chip 'pkg/hello.go' in AI drawer:\n%s", out)
+	}
+	var fileHit aiNavHit
+	for _, nh := range app.aiChat.VPNavHits {
+		if nh.Kind == "file" && nh.RelPath == "pkg/hello.go" {
+			fileHit = nh
+			break
+		}
+	}
+	if fileHit.RelPath == "" || fileHit.Number != 45 {
+		t.Fatalf("expected file nav hit for pkg/hello.go:45, got %+v (hits=%+v)", fileHit, app.aiChat.VPNavHits)
+	}
+
+	loadCmd := app.handleAINavChipClick(fileHit)
+	if loadCmd == nil {
+		t.Fatalf("expected non-nil load preview cmd when clicking file nav chip")
+	}
+	if app.sidebar.Mode != sidebarModeFiles || app.activeView != ViewFiles || !app.aiPanelOpen {
+		t.Fatalf("expected ViewFiles + sidebarModeFiles + aiPanelOpen=true after clicking file chip, got mode=%v view=%v aiOpen=%v",
+			app.sidebar.Mode, app.activeView, app.aiPanelOpen)
+	}
+	msg := loadCmd()
+	app.Update(msg)
+	if app.detail.DiffTitle != "pkg/hello.go" || app.detail.DiffVP.YOffset == 0 {
+		t.Fatalf("expected pkg/hello.go scrolled toward line 45, got title=%q yOff=%d", app.detail.DiffTitle, app.detail.DiffVP.YOffset)
+	}
+	sideBySideOut := ansi.Strip(app.View())
+	if !strings.Contains(sideBySideOut, "func Hello()") || !strings.Contains(sideBySideOut, "\ue5ff pkg/hello.go") {
+		t.Fatalf("expected both open file content and AI drawer visible side-by-side:\n%s", sideBySideOut)
+	}
+}
+
+func TestAIHelperInlineApprovalCardsAndAutoRunToggle(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	cfg := &config.Config{Theme: "sparkle-light", Language: "ko"}
+	repoDir := t.TempDir()
+	cfg.OpenRepos = []string{repoDir}
+	cfg.ActiveRepo = 0
+
+	app := NewApp(cfg, repoDir)
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+	app.openAIHelperPanel()
+
+	app.aiChat.Entries = []aiChatEntry{
+		{Role: "user", Content: "check and branch"},
+		{
+			Role:          "assistant",
+			Content:       "Proposing commands:",
+			SuggestedCmds: []string{"git status --short", "git checkout -b feat"},
+		},
+	}
+	app.aiChat.ContentDirty = true
+	// Reject single command OR batch commands cleanly
+	out := ansi.Strip(app.View())
+	if !strings.Contains(out, "☐ 자동 실행") || !strings.Contains(out, "⚙ git status --short") || !strings.Contains(out, "⚙ git checkout -b feat") || !strings.Contains(out, "모두 거부") || !strings.Contains(out, "모두 실행") {
+		t.Fatalf("expected unified batch card with [모두 거부][모두 실행] and unchecked toggle:\n%s", out)
+	}
+
+	// Click toggle_auto hit region -> switches to ☑ 자동 실행
+	var toggleHit modalHit
+	for _, h := range app.aiChat.PaneRelHits {
+		if h.ID == "ai_helper:toggle_auto" {
+			toggleHit = h
+			break
+		}
+	}
+	if toggleHit.ID == "" {
+		t.Fatalf("expected ai_helper:toggle_auto hit region")
+	}
+	app.handleAIPanelClick(toggleHit.X1, toggleHit.Y, app.aiChat.PaneW, app.aiChat.ScreenY+toggleHit.Y, 30)
+	if !app.cfg.AIAutoMode {
+		t.Fatalf("expected AIAutoMode=true after clicking toggle")
+	}
+	outAuto := ansi.Strip(app.View())
+	if !strings.Contains(outAuto, "☑ 자동 실행") {
+		t.Fatalf("expected '☑ 자동 실행' after toggling on:\n%s", outAuto)
+	}
+
+	// Run All sequentially: starts cmd 0, hides [모두 거부][모두 실행] immediately while running, advances to cmd 1 on success
+	batchCmd := app.approveAllAICommandCards(1)
+	if batchCmd == nil || !app.aiChat.RunningCmd || app.aiChat.Entries[1].CmdStates["0"] != "running" || len(app.aiChat.BatchQueue) != 1 {
+		t.Fatalf("expected cmd 0 running with 1 queued command, got state=%q queue=%v", app.aiChat.Entries[1].CmdStates["0"], app.aiChat.BatchQueue)
+	}
+	runningOut := ansi.Strip(app.View())
+	if strings.Contains(runningOut, "모두 실행") || strings.Contains(runningOut, "모두 거부") || len(app.aiChat.VPCmdHits) != 0 {
+		t.Fatalf("expected [모두 거부][모두 실행] footer and hits to hide immediately while running:\nhits=%d\n%s", len(app.aiChat.VPCmdHits), runningOut)
+	}
+	app.Update(aiChatCmdDoneMsg{
+		repoPath: repoDir,
+		gen:      app.aiChat.Gen,
+		msgIdx:   1,
+		cmdIdx:   0,
+		command:  "git status --short",
+		output:   "clean",
+	})
+	if app.aiChat.Entries[1].CmdStates["0"] != "done" || app.aiChat.Entries[1].CmdStates["1"] != "running" || app.aiChat.Loading {
+		t.Fatalf("expected cmd 0 done -> cmd 1 running (without premature continuation), got states=%+v loading=%v",
+			app.aiChat.Entries[1].CmdStates, app.aiChat.Loading)
+	}
+	_, doneCmd := app.Update(aiChatCmdDoneMsg{
+		repoPath: repoDir,
+		gen:      app.aiChat.Gen,
+		msgIdx:   1,
+		cmdIdx:   1,
+		command:  "git checkout -b feat",
+		output:   "Switched to a new branch 'feat'",
+	})
+	if app.aiChat.RunningCmd || app.aiChat.Entries[1].CmdStates["1"] != "done" || doneCmd == nil || !app.aiChat.Loading || len(app.aiChat.Entries) != 2 {
+		t.Fatalf("expected batch complete -> combined silent continuation stream, got running=%v loading=%v entries=%d states=%+v",
+			app.aiChat.RunningCmd, app.aiChat.Loading, len(app.aiChat.Entries), app.aiChat.Entries[1].CmdStates)
+	}
+	app.stopAIHelper()
+	doneView := ansi.Strip(app.View())
+	if !strings.Contains(doneView, "✓ git status --short") || !strings.Contains(doneView, "✓ git checkout -b feat") || strings.Contains(doneView, "모두 실행") {
+		t.Fatalf("expected completed compact unified card without footer buttons:\n%s", doneView)
+	}
+
+	// Verify Reject All marks all pending commands rejected and launches continuation turn
+	app.aiChat.Entries = append(app.aiChat.Entries, aiChatEntry{
+		Role:          "assistant",
+		Content:       "Batch 2:",
+		SuggestedCmds: []string{"git reset --hard", "git clean -fd"},
+	})
+	rejAllCmd := app.rejectAllAICommandCards(2)
+	if app.aiChat.Entries[2].CmdStates["0"] != "rejected" || app.aiChat.Entries[2].CmdStates["1"] != "rejected" || rejAllCmd == nil || !app.aiChat.Loading {
+		t.Fatalf("expected rejectAll to mark all pending rejected & trigger continuation, got states=%+v loading=%v",
+			app.aiChat.Entries[2].CmdStates, app.aiChat.Loading)
+	}
+	app.stopAIHelper()
+	rejView := ansi.Strip(app.View())
+	if !strings.Contains(rejView, "✕ git reset --hard") || !strings.Contains(rejView, "✕ git clean -fd") {
+		t.Fatalf("expected unified rejected lines:\n%s", rejView)
+	}
+
+	// Also verify "failed" stops batch and renders short error
+	app.aiChat.Entries = append(app.aiChat.Entries, aiChatEntry{
+		Role:          "assistant",
+		Content:       "Batch 3:",
+		SuggestedCmds: []string{"git checkout missing", "git status"},
+	})
+	app.approveAllAICommandCards(3)
+	_, failCmd := app.Update(aiChatCmdDoneMsg{
+		repoPath: repoDir,
+		gen:      app.aiChat.Gen,
+		msgIdx:   3,
+		cmdIdx:   0,
+		command:  "git checkout missing",
+		output:   "error: pathspec 'missing' did not match",
+		err:      fmt.Errorf("git checkout failed"),
+	})
+	if failCmd == nil || !app.aiChat.Loading || len(app.aiChat.BatchQueue) != 0 || app.aiChat.Entries[3].CmdStates["1"] != "" {
+		t.Fatalf("expected failure to stop remaining queued commands and launch continuation, got states=%+v queue=%v loading=%v",
+			app.aiChat.Entries[3].CmdStates, app.aiChat.BatchQueue, app.aiChat.Loading)
+	}
+	app.stopAIHelper()
+	failView := ansi.Strip(app.View())
+	if app.aiChat.Entries[3].CmdStates["0"] != "failed" || !strings.Contains(failView, "✗ git checkout missing") || !strings.Contains(failView, "pathspec 'missing'") {
+		t.Fatalf("expected failed card line and error summary in view:\n%s", failView)
+	}
+}
+
+func TestFinalPolishesCursorComposerHomeAgentModalLangModalAndSyntax(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	app := makeTestApp()
+	app.Update(tea.WindowSizeMsg{Width: 130, Height: 38})
+
+	// 1. Click-to-position cursor in textinput & textarea (including Korean double-width runes)
+	app.changesView.Subject.SetValue("가나다abc")
+	setTextInputCursorFromCol(&app.changesView.Subject, 4) // "가나" = 4 display cols -> rune idx 2
+	if got := app.changesView.Subject.Position(); got != 2 {
+		t.Fatalf("expected textinput cursor at rune 2 for col 4, got %d", got)
+	}
+	app.changesView.Body.SetWidth(40)
+	app.changesView.Body.SetHeight(4)
+	app.changesView.Body.SetValue("first line\n가나다라")
+	setTextareaCursorFromPos(&app.changesView.Body, 0, 5)
+	if app.changesView.Body.Line() != 0 || app.changesView.Body.LineInfo().CharOffset != 5 {
+		t.Fatalf("expected textarea line=0 charOff=5, got line=%d charOff=%d", app.changesView.Body.Line(), app.changesView.Body.LineInfo().CharOffset)
+	}
+	setTextareaCursorFromPos(&app.changesView.Body, 1, 4)
+	if app.changesView.Body.Line() != 1 || app.changesView.Body.LineInfo().ColumnOffset != 2 || app.changesView.Body.LineInfo().CharOffset != 4 {
+		t.Fatalf("expected textarea line=1 colOff=2 charOff=4 on CJK, got line=%d colOff=%d charOff=%d",
+			app.changesView.Body.Line(), app.changesView.Body.LineInfo().ColumnOffset, app.changesView.Body.LineInfo().CharOffset)
+	}
+
+	// 2. Commit composer disabled while m.aiGenerating == true
+	app.activeView = ViewLocalChanges
+	app.focus = FocusDetail
+	app.changesView.SubFocus = changesFocusSubject
+	app.aiGenerating = true
+	app.changesView.Subject.SetValue("keep-me")
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("x")})
+	app.clearCommitComposer()
+	if app.changesView.Subject.Value() != "keep-me" {
+		t.Fatalf("expected commit composer input & clear disabled while aiGenerating, got %q", app.changesView.Subject.Value())
+	}
+	app.aiGenerating = false
+
+	// 3. Home toolbar button + Agent "off" hides AI buttons
+	var hasHome bool
+	for _, h := range app.toolbar.ToolbarHits {
+		if h.ID == "toolbar:home" {
+			hasHome = true
+		}
+	}
+	if !hasHome {
+		_ = app.View()
+		for _, h := range app.toolbar.ToolbarHits {
+			if h.ID == "toolbar:home" {
+				hasHome = true
+			}
+		}
+	}
+	if !hasHome {
+		t.Fatalf("expected toolbar:home hit region")
+	}
+	app.cfg.AIAgent = ai.AgentOff
+	_ = app.View()
+	for _, h := range app.toolbar.ToolbarHits {
+		if h.ID == "ai_helper" {
+			t.Fatalf("expected ai_helper hidden when AIAgent==off")
+		}
+	}
+	app.runToolbarAction("toolbar:home")
+	if !app.welcome.Active {
+		t.Fatalf("expected toolbar:home to activate welcome screen")
+	}
+	app.welcome.Active = false
+
+	// 4. ModalAgentPicker 2-column side-by-side + right/left focus switch
+	app.cfg.AIAgent = ai.AgentAuto
+	app.openAgentPickerModal()
+	app.Update(tea.KeyMsg{Type: tea.KeyRight})
+	if app.modal.AgentSectionFocus != 1 {
+		t.Fatalf("expected right key to focus Model column in ModalAgentPicker, got %d", app.modal.AgentSectionFocus)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	if app.modal.AgentSectionFocus != 0 {
+		t.Fatalf("expected left key to focus Agent column in ModalAgentPicker, got %d", app.modal.AgentSectionFocus)
+	}
+	agentModalOut := ansi.Strip(app.View())
+	if !strings.Contains(agentModalOut, "│") || !strings.Contains(agentModalOut, "┼") {
+		t.Fatalf("expected 2-column side-by-side divider in ModalAgentPicker:\n%s", agentModalOut)
+	}
+	app.closeModal()
+
+	// 5. ModalLangPicker fits within short terminal height & has uniform right borders
+	app.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
+	app.openLangPickerModal()
+	langView := app.View()
+	langLines := strings.Split(langView, "\n")
+	if len(langLines) > 20 {
+		t.Fatalf("expected ModalLangPicker to fit within height=20, got %d lines", len(langLines))
+	}
+	app.closeModal()
+
+	// 6. Syntax highlighting produces ANSI escapes on Go code in File Preview, ModalFilePreview, and Markdown fences
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prevProfile)
+	goSrc := "package main\n\nfunc main() {\n\tprintln(\"hi\")\n}\n"
+	prevOut := formatFilePreviewContentForFile("main.go", goSrc, "", false, 60, true)
+	if !strings.Contains(prevOut, "\x1b[") || !strings.Contains(ansi.Strip(prevOut), "func main()") {
+		t.Fatalf("expected syntax-highlighted Go file preview, got:\n%s", prevOut)
+	}
+	modalLines := formatFilePreviewModalLines("main.go", goSrc, "", false, 60, true)
+	if len(modalLines) == 0 || !strings.Contains(strings.Join(modalLines, "\n"), "\x1b[") {
+		t.Fatalf("expected syntax-highlighted ModalFilePreview lines")
+	}
+	mdLines := renderMarkdownLinesWithBg("```go\nfunc f() int { return 1 }\n```", 60, true, nil, ColorBg)
+	if len(mdLines) == 0 || !strings.Contains(mdLines[0].Text, "\x1b[") || !strings.Contains(ansi.Strip(mdLines[0].Text), "return") {
+		t.Fatalf("expected syntax-highlighted markdown go fence, got %+v", mdLines)
+	}
+
+	// 7. English default install fits Sync bar, Branches|Remotes +, Tags|Stashes|Submodules + and Assistant label
+	enApp := NewApp(&config.Config{Theme: "sparkle-light", Language: "en"}, t.TempDir())
+	enApp.Update(tea.WindowSizeMsg{Width: 130, Height: 38})
+	enOut := ansi.Strip(enApp.View())
+	for _, want := range []string{"Assistant", "Fetch", "Pull", "Push", "Branches", "Remotes", "Tags", "Stashes", "Submodules"} {
+		if !strings.Contains(enOut, want) {
+			t.Fatalf("expected full English label %q at default sidebarWidth=%d:\n%s", want, enApp.sidebarWidth, enOut)
+		}
+	}
+	if enApp.sidebar.BotTabsIconOnly || enApp.sidebar.TopTabsIconOnly || enApp.sidebar.SyncIconOnly {
+		t.Fatalf("expected full labels (not icon-only) at default English sidebarWidth=%d (sync=%v top=%v bot=%v)",
+			enApp.sidebarWidth, enApp.sidebar.SyncIconOnly, enApp.sidebar.TopTabsIconOnly, enApp.sidebar.BotTabsIconOnly)
+	}
+
+	// 8. Welcome screen footer includes SparkleGit version and © 2026 Lawnect Inc.
+	enApp.welcome.Active = true
+	wOut := ansi.Strip(enApp.View())
+	if !strings.Contains(wOut, "SparkleGit "+AppVersion+" · © 2026 Lawnect Inc.") {
+		t.Fatalf("expected welcome footer copyright line:\n%s", wOut)
+	}
+}
+
+func TestSessionPersistOnDoubleCtrlCAndWelcomeInteractions(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+
+	cfg := &config.Config{
+		OpenRepos:          []string{repoA},
+		ActiveRepo:         0,
+		RestoreLastSession: true,
+		Theme:              "sparkle-light",
+		Language:           "ko",
+	}
+	app := NewApp(cfg, repoA)
+	app.Update(tea.WindowSizeMsg{Width: 130, Height: 40})
+
+	// Put repoA in Local Changes, then open repoB (tab 1) and switch to Files mode.
+	app.activeView = ViewLocalChanges
+	app.sidebar.NavCursor = 1
+	app.persistActiveViewState(true)
+
+	app.openRepository(repoB)
+	app.setSidebarMode(sidebarModeFiles)
+
+	// Double Ctrl+C opens confirm quit, then quits while synchronously saving session state.
+	app.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if app.modal.Kind != ModalConfirm || app.modal.Confirm.Action != "quit" {
+		t.Fatalf("expected first Ctrl+C to open quit confirm modal, got %v/%q", app.modal.Kind, app.modal.Confirm.Action)
+	}
+	_, cmd := app.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if cmd == nil {
+		t.Fatalf("expected second Ctrl+C to return tea.Quit cmd")
+	}
+
+	loaded, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	if loaded.ActiveRepo != 1 {
+		t.Fatalf("expected loaded.ActiveRepo=1, got %d", loaded.ActiveRepo)
+	}
+	if loaded.LastActiveView != "files" || loaded.LastSidebarMode != "files" {
+		t.Fatalf("expected LastActiveView='files' and LastSidebarMode='files', got %q / %q",
+			loaded.LastActiveView, loaded.LastSidebarMode)
+	}
+	if loaded.RepoViews[filepath.Clean(repoA)] != "changes" {
+		t.Fatalf("expected repoA RepoView='changes', got %q", loaded.RepoViews[filepath.Clean(repoA)])
+	}
+	if loaded.RepoViews[filepath.Clean(repoB)] != "files" {
+		t.Fatalf("expected repoB RepoView='files', got %q", loaded.RepoViews[filepath.Clean(repoB)])
+	}
+
+	// Welcome screen footer link hits + tooltips + repo list single-click vs double-click
+	app.closeModal()
+	app.welcome.Active = true
+	app.welcome.BrowseMode = false
+	app.welcome.WorkspaceRepos = []string{repoA, repoB}
+	_ = app.View()
+
+	var ghHit, compHit, repoHit *welcomeHit
+	for i := range app.welcome.Hits {
+		h := &app.welcome.Hits[i]
+		switch h.Kind {
+		case "welcome:footer_gh":
+			ghHit = h
+		case "welcome:footer_company":
+			compHit = h
+		case "repo":
+			if repoHit == nil {
+				repoHit = h
+			}
+		}
+	}
+	if ghHit == nil || compHit == nil {
+		t.Fatalf("expected welcome footer hits for GitHub and Lawnect Inc., got gh=%v comp=%v", ghHit, compHit)
+	}
+	if tip := app.tooltipForPos(ghHit.X1+1, ghHit.Y); !tip.Active || tip.Text != "SparkleGit GitHub ↗" {
+		t.Fatalf("expected GitHub footer tooltip, got %+v", tip)
+	}
+	if tip := app.tooltipForPos(compHit.X1+1, compHit.Y); !tip.Active || tip.Text != "Lawnect Inc. ↗" {
+		t.Fatalf("expected Lawnect Inc. footer tooltip, got %+v", tip)
+	}
+
+	if repoHit == nil {
+		t.Fatalf("expected at least one welcome repo hit")
+	}
+	// Single-click selects only (stays on Welcome).
+	app.Update(tea.MouseMsg{X: repoHit.X1 + 2, Y: repoHit.Y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !app.welcome.Active || app.welcome.RepoCursor != repoHit.Index {
+		t.Fatalf("expected single-click on Welcome repo row to only select (welcome=%v cursor=%d want=%d)",
+			app.welcome.Active, app.welcome.RepoCursor, repoHit.Index)
+	}
+	// Second click within 450ms opens the repo.
+	app.Update(tea.MouseMsg{X: repoHit.X1 + 2, Y: repoHit.Y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if app.welcome.Active {
+		t.Fatalf("expected double-click on Welcome repo row to open repository and exit Welcome")
+	}
+}

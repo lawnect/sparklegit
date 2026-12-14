@@ -1,0 +1,518 @@
+package config
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+)
+
+const (
+	appDirName      = "sparklegit"
+	configFileName  = "config.json"
+	themesDirName   = "themes"
+	defaultTheme    = "sparkle-dark"
+	defaultLayout   = "vertical"
+	defaultLanguage = "auto"
+	defaultAIAgent  = "auto"
+	maxRecentRepos  = 20
+)
+
+// GitHubAuth holds GitHub OAuth credentials and cached user profile metadata.
+type GitHubAuth struct {
+	AccessToken string `json:"access_token,omitempty"`
+	Username    string `json:"username,omitempty"`
+	Name        string `json:"name,omitempty"`
+	Email       string `json:"email,omitempty"`
+	AvatarURL   string `json:"avatar_url,omitempty"`
+	ClientID    string `json:"client_id,omitempty"`
+}
+
+// Config holds persistent application state and user settings.
+type Config struct {
+	RecentRepos         []string          `json:"recent_repos,omitempty"`
+	OpenRepos           []string          `json:"open_repos,omitempty"`
+	PinnedRepos         []string          `json:"pinned_repos,omitempty"`
+	ActiveRepo          int               `json:"active_repo"`
+	GitHub              GitHubAuth        `json:"github"`
+	WorkspaceDir        string            `json:"workspace_dir,omitempty"`
+	DefaultCloneDir     string            `json:"default_clone_dir,omitempty"`
+	Theme               string            `json:"theme,omitempty"`
+	Language            string            `json:"language,omitempty"`
+	Layout              string            `json:"layout,omitempty"`
+	TransparentBg       bool              `json:"transparent_bg"`
+	CompactTags         bool              `json:"compact_tags"`
+	WordWrap            bool              `json:"word_wrap"`
+	RestoreLastSession  bool              `json:"restore_last_session"`
+	LastActiveView      string            `json:"last_active_view,omitempty"`
+	LastSidebarMode     string            `json:"last_sidebar_mode,omitempty"`
+	RepoViews           map[string]string `json:"repo_views,omitempty"`
+	StarPromptDismissed bool              `json:"star_prompt_dismissed,omitempty"`
+	AIAgent             string            `json:"ai_agent,omitempty"`
+	AIModel             string            `json:"ai_model,omitempty"`
+	AIAutoMode          bool              `json:"ai_auto_mode,omitempty"`
+}
+
+// ConfigDir returns the directory where sparklegit stores its configuration.
+// It respects XDG_CONFIG_HOME if set to an absolute path, and otherwise uses ~/.config/sparklegit.
+func ConfigDir() (string, error) {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" && filepath.IsAbs(xdg) {
+		return filepath.Join(xdg, appDirName), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve user home directory: %w", err)
+	}
+	return filepath.Join(home, ".config", appDirName), nil
+}
+
+// ThemesDir returns the directory where users can drop custom JSON theme files.
+func ThemesDir() (string, error) {
+	dir, err := ConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, themesDirName), nil
+}
+
+// Load reads the configuration from disk, returning sensible defaults if the
+// config file does not yet exist.
+func Load() (*Config, error) {
+	dir, err := ConfigDir()
+	if err != nil {
+		return nil, err
+	}
+
+	path := filepath.Join(dir, configFileName)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			ws := defaultWorkspaceDir()
+			return &Config{
+				WorkspaceDir:    ws,
+				DefaultCloneDir: ws,
+				Theme:           defaultTheme,
+				Language:        defaultLanguage,
+				Layout:          defaultLayout,
+				TransparentBg:   true,
+				CompactTags:     true,
+				WordWrap:        true,
+				AIAgent:         defaultAIAgent,
+			}, nil
+		}
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+
+	cfg := Config{
+		TransparentBg: true,
+		CompactTags:   true,
+		WordWrap:      true,
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+
+	if cfg.WorkspaceDir == "" {
+		cfg.WorkspaceDir = defaultWorkspaceDir()
+	}
+	if cfg.DefaultCloneDir == "" {
+		cfg.DefaultCloneDir = cfg.WorkspaceDir
+	}
+	if cfg.Theme == "" {
+		cfg.Theme = defaultTheme
+	}
+	if cfg.Layout == "" {
+		cfg.Layout = defaultLayout
+	}
+	if cfg.Language == "" {
+		cfg.Language = defaultLanguage
+	}
+	if cfg.AIAgent == "" {
+		cfg.AIAgent = defaultAIAgent
+	}
+	cfg.clampActiveRepo()
+
+	return &cfg, nil
+}
+
+// Save atomically persists cfg to disk with restrictive permissions (0700 dir, 0600 file).
+func Save(cfg *Config) error {
+	if cfg == nil {
+		return errors.New("config is nil")
+	}
+
+	dir, err := ConfigDir()
+	if err != nil {
+		return err
+	}
+
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create config directory %s: %w", dir, err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("chmod config directory %s: %w", dir, err)
+	}
+
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+	data = append(data, '\n')
+
+	tmpFile, err := os.CreateTemp(dir, "config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp config file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("chmod temp config file: %w", err)
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("write temp config file: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("sync temp config file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp config file: %w", err)
+	}
+
+	targetPath := filepath.Join(dir, configFileName)
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return fmt.Errorf("replace config file: %w", err)
+	}
+	cleanup = false
+	return nil
+}
+
+// AddRepo cleans path, appends it to OpenRepos if not already present,
+// and prepends it to RecentRepos (deduplicated, capped at 20 entries).
+func (c *Config) AddRepo(path string) {
+	if strings.TrimSpace(path) == "" {
+		return
+	}
+	clean := filepath.Clean(path)
+
+	foundOpen := false
+	for _, r := range c.OpenRepos {
+		if filepath.Clean(r) == clean {
+			foundOpen = true
+			break
+		}
+	}
+	if !foundOpen {
+		c.OpenRepos = append(c.OpenRepos, clean)
+	}
+
+	recent := make([]string, 0, min(len(c.RecentRepos)+1, maxRecentRepos))
+	recent = append(recent, clean)
+	for _, r := range c.RecentRepos {
+		rc := filepath.Clean(r)
+		if rc == clean {
+			continue
+		}
+		recent = append(recent, rc)
+		if len(recent) >= maxRecentRepos {
+			break
+		}
+	}
+	c.RecentRepos = recent
+}
+
+// RemoveOpenRepo removes path from OpenRepos and clamps ActiveRepo to a valid index.
+func (c *Config) RemoveOpenRepo(path string) {
+	if strings.TrimSpace(path) == "" {
+		return
+	}
+	clean := filepath.Clean(path)
+
+	filtered := make([]string, 0, len(c.OpenRepos))
+	for _, r := range c.OpenRepos {
+		if filepath.Clean(r) == clean {
+			continue
+		}
+		filtered = append(filtered, r)
+	}
+	c.OpenRepos = filtered
+	c.clampActiveRepo()
+}
+
+// IsPinnedRepo reports whether path is pinned in PinnedRepos.
+func (c *Config) IsPinnedRepo(path string) bool {
+	if c == nil || strings.TrimSpace(path) == "" {
+		return false
+	}
+	clean := filepath.Clean(path)
+	for _, p := range c.PinnedRepos {
+		if filepath.Clean(p) == clean {
+			return true
+		}
+	}
+	return false
+}
+
+// TogglePinnedRepo adds or removes path from PinnedRepos and returns the new pinned state.
+func (c *Config) TogglePinnedRepo(path string) bool {
+	if c == nil || strings.TrimSpace(path) == "" {
+		return false
+	}
+	clean := filepath.Clean(path)
+	filtered := make([]string, 0, len(c.PinnedRepos))
+	found := false
+	for _, p := range c.PinnedRepos {
+		if filepath.Clean(p) == clean {
+			found = true
+			continue
+		}
+		filtered = append(filtered, p)
+	}
+	if found {
+		c.PinnedRepos = filtered
+		return false
+	}
+	c.PinnedRepos = append([]string{clean}, filtered...)
+	return true
+}
+
+// DefaultClientID returns the GitHub OAuth App Client ID from the
+// SPARKLEGIT_GITHUB_CLIENT_ID environment variable, or an empty string if unset.
+func DefaultClientID() string {
+	return strings.TrimSpace(os.Getenv("SPARKLEGIT_GITHUB_CLIENT_ID"))
+}
+
+var readMacOSLanguage = defaultReadMacOSLanguage
+
+// DetectDefaultLanguage inspects LC_ALL, LC_MESSAGES, LANG, and LANGUAGE
+// environment variables and, on macOS when env vars are unset or C/POSIX,
+// falls back to AppleLanguages via `defaults read -g AppleLanguages`.
+// It returns one of the 39 supported language codes, defaulting to "en".
+func DetectDefaultLanguage() string {
+	for _, key := range []string{"LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"} {
+		val := strings.TrimSpace(os.Getenv(key))
+		if val == "" {
+			continue
+		}
+		for _, part := range strings.Split(val, ":") {
+			part = strings.TrimSpace(part)
+			if part == "" || isPOSIXLocale(part) {
+				continue
+			}
+			if code, ok := normalizeLanguageTag(part); ok {
+				return code
+			}
+		}
+	}
+
+	if runtime.GOOS == "darwin" {
+		if tag := readMacOSLanguage(); tag != "" {
+			if code, ok := normalizeLanguageTag(tag); ok {
+				return code
+			}
+		}
+	}
+
+	return "en"
+}
+
+// ResolveLanguage resolves a configured language setting to one of the
+// 39 supported language codes (e.g. "en", "ko", "ja", "zh-CN", "zh-TW", ...).
+// Empty or "auto" delegates to DetectDefaultLanguage().
+func ResolveLanguage(setting string) string {
+	s := strings.TrimSpace(setting)
+	if s == "" || strings.EqualFold(s, "auto") {
+		return DetectDefaultLanguage()
+	}
+	if code, ok := normalizeLanguageTag(s); ok {
+		return code
+	}
+	return "en"
+}
+
+func isPOSIXLocale(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	return lower == "c" || lower == "posix" ||
+		strings.HasPrefix(lower, "c.") || strings.HasPrefix(lower, "posix.")
+}
+
+func normalizeLanguageTag(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	if idx := strings.IndexAny(s, ".@"); idx >= 0 {
+		s = s[:idx]
+	}
+	s = strings.ToLower(strings.ReplaceAll(s, "_", "-"))
+
+	parts := strings.Split(s, "-")
+	primary := parts[0]
+
+	switch primary {
+	case "en":
+		return "en", true
+	case "ko":
+		return "ko", true
+	case "ja":
+		return "ja", true
+	case "zh":
+		for _, sub := range parts[1:] {
+			if sub == "hans" {
+				return "zh-CN", true
+			}
+			if sub == "hant" || sub == "tw" || sub == "hk" || sub == "mo" {
+				return "zh-TW", true
+			}
+		}
+		return "zh-CN", true
+	case "hi":
+		return "hi", true
+	case "ar":
+		return "ar", true
+	case "sw":
+		return "sw", true
+	case "es":
+		return "es", true
+	case "pt":
+		return "pt", true
+	case "fr":
+		return "fr", true
+	case "de":
+		return "de", true
+	case "ru":
+		return "ru", true
+	case "id":
+		return "id", true
+	case "vi":
+		return "vi", true
+	case "th":
+		return "th", true
+	case "tr":
+		return "tr", true
+	case "it":
+		return "it", true
+	case "pl":
+		return "pl", true
+	case "nl":
+		return "nl", true
+	case "uk":
+		return "uk", true
+	case "bn":
+		return "bn", true
+	case "ur":
+		return "ur", true
+	case "fa":
+		return "fa", true
+	case "fil", "tl":
+		return "fil", true
+	case "ms":
+		return "ms", true
+	case "ro":
+		return "ro", true
+	case "el":
+		return "el", true
+	case "cs":
+		return "cs", true
+	case "sv":
+		return "sv", true
+	case "am":
+		return "am", true
+	case "ha":
+		return "ha", true
+	case "yo":
+		return "yo", true
+	case "ig":
+		return "ig", true
+	case "zu":
+		return "zu", true
+	case "so":
+		return "so", true
+	case "my":
+		return "my", true
+	case "km":
+		return "km", true
+	case "lo":
+		return "lo", true
+	default:
+		return "", false
+	}
+}
+
+func defaultReadMacOSLanguage() string {
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	out, err := exec.CommandContext(ctx, "defaults", "read", "-g", "AppleLanguages").Output()
+	if err != nil {
+		return ""
+	}
+	return parseAppleLanguages(string(out))
+}
+
+func parseAppleLanguages(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || line == "(" || line == ")" {
+			continue
+		}
+		line = strings.TrimSuffix(line, ",")
+		line = strings.TrimSpace(line)
+		line = strings.Trim(line, `"`)
+		line = strings.TrimSpace(line)
+		if line != "" {
+			return line
+		}
+	}
+	return ""
+}
+
+func (c *Config) clampActiveRepo() {
+	if len(c.OpenRepos) == 0 {
+		c.ActiveRepo = 0
+		return
+	}
+	if c.ActiveRepo < 0 {
+		c.ActiveRepo = 0
+	} else if c.ActiveRepo >= len(c.OpenRepos) {
+		c.ActiveRepo = len(c.OpenRepos) - 1
+	}
+}
+
+func defaultWorkspaceDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	candidates := []string{
+		"Developer.localized",
+		"Developer",
+		"Projects",
+		"Code",
+		"workspace",
+		"Workspace",
+		"src",
+	}
+	for _, candidate := range candidates {
+		p := filepath.Join(home, candidate)
+		if info, err := os.Stat(p); err == nil && info.IsDir() {
+			return p
+		}
+	}
+	return home
+}
