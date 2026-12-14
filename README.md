@@ -1,56 +1,208 @@
-# SparkleGit
+<div align="center">
 
-macOS / Linux용 모던 Git & GitHub TUI 클라이언트 ([Bubble Tea](https://github.com/charmbracelet/bubbletea) 기반).
+<h1>✦ SparkleGit</h1>
 
-## 주요 기능
+<p><em>A fast, modern Git &amp; GitHub TUI client with an integrated AI Assistant, TrueColor syntax highlighting, and full mouse + keyboard control.</em></p>
 
-- **모던 Git TUI 레이아웃 (키보드 + 마우스 완벽 지원)**
-  - **시작 화면 (Welcome Launcher)**: 대형 ANSI Shadow 아스키 로고, `↺ 마지막 창 복원`, 개발 기본 폴더(`~/Developer.localized`, `~/Developer`, `~/Projects` 등) 자동 스캔, `날짜순 ↓/↑` · `이름순 ↑/↓` 정렬 드롭다운, 우클릭 `★ 상단 고정(Pin)`, 직전 세션 열린 탭 `● 열림` 뱃지, 인터랙티브 폴더 브라우저
-  - **상단 툴바 & 연결형 레포 탭 바**: `◧` 사이드바 토글, `⌘ 열기`, `↓ Fetch │ ↙ Pull │ ↗ Push` 세그먼트 그룹, 가운데 저장소·브랜치(` main`)·GitHub 열기(`↗`), `⚙ 설정`, 연결형 둥근 탭 + 호버 `×` 닫기(Confirm)
-  - **사이드바 ` Git │  파일` 세그먼트**:
-    - `Git` 모드: `전체 커밋`, `로컬 변경사항`, `Pull Requests`, `이슈` + 실선 3구획 분할(`브랜치 │ 원격` + `+` 버튼, `태그 │ 스태시 │ 서브모듈`, 높이 드래그 조절, 독립 스크롤) + 하단 고정 커밋 검색창
-    - `파일` 모드: 트리뷰 파일 탐색기(``/``, 연결 가이드선, 확장자 컬러 아이콘) + 우측 전체 영역 줄번호 코드/인라인 이미지 미리보기
-  - **커밋 그래프 & 상세 패널**:
-    - 연속 컬러 라인 그래프 + 미푸시 커밋 `↑` 표시 + 원격 전용 커밋 연한 표시 + 스마트 인라인/2줄 태그(`+N ▾` 드롭다운) + 20,000+ 커밋 O(1) 고속 스크롤
-    - 커밋 더블클릭 → 체크아웃 Confirm 모달, 우클릭 플로팅 컨텍스트 메뉴
-    - 우측(또는 하단) 상세 패널: `커밋` · `변경된 파일` (계층형 트리) · `파일 트리` + 더블클릭 **대형 Side-by-Side Diff 다이얼로그**
-  - **로컬 변경사항 & AI 커밋 자동작성**:
-    - 상단 `변경됨 │ 스테이지됨` 세그먼트 + `작업 Diff` (수직 드래그 리사이즈), 하단 풀폭 커밋 메시지 작성창 (`☐ 직전 커밋 수정` 자동 불러오기, `◫ 스태시`, `[✕ 비우기][✦ 자동작성][✓ 커밋]`)
-    - **로컬 AI 에이전트 연동**: `claude` (`-p --tools ""`), `codex` (`exec`), `agy` (`-p`), `opencode` (`run`) 자동 감지 + 에이전트별 모델 목록 자동 조회(`--model`) — 버튼을 눌렀을 때만 실행
-  - **안전장치 (Confirm 모달)**: 체크아웃, Discard, 브랜치/스태시 삭제, Stash Pop, Pull, Push(일반/태그만/포스 `--force-with-lease` 옵션 모달), Amend, 탭 닫기, `Ctrl+C` 종료까지 모든 침습적 작업 보호
-- **GitHub 연동 (1클릭 로그인 + API)**
-  - **빠른 로그인**: `⚡ GitHub CLI (gh)` 1클릭 토큰 가져오기 / `🔑 Personal Access Token` 바로 붙여넣기 / `OAuth Device Flow` 탭
-  - `github.com` 호스트 스코핑 `GIT_ASKPASS` HTTPS 자동 인증, 내 저장소 검색·클론, Pull Requests & Issues 조회/생성, 마크다운 이미지 링크 & 터미널 TrueColor Half-Block(`▀`) 인라인 이미지 렌더링, 커밋 CI Check 상태 표시
-- **테마 · 레이아웃 · 39개 언어 i18n**
-  - 내장 7종 테마(`sparkle-dark`, `sparkle-light`, `catppuccin-mocha`, `tokyo-night`, `dracula`, `nord`, `gruvbox-dark`) + `~/.config/sparklegit/themes/*.json` 커스텀 테마 + 투명 배경 모드(`--transparent`/`--opaque`)
-  - **세로 분할(기본) / 가로 분할** 실시간 전환 (`⚙ 설정`)
-  - **39개 주요 언어** (중국어 간체/번체, 한국어, 일본어, 힌디어, 아랍어, 스와힐리어·암하라어·하우사어 등 아프리카 언어, 인도네시아어·베트남어·태국어·미얀마어·크메르어 등 동남아 언어, 유럽/아메리카 주요 언어) + OS 로케일 자동 감지
+<p><strong>English</strong> · <a href="README.ko.md">한국어</a></p>
 
-## 빌드 및 실행
+<p>
+  <img src="https://img.shields.io/badge/Go-1.24%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.24+" />
+  <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License: MIT" />
+  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-lightgrey?style=flat-square&logo=apple&logoColor=white" alt="Platform: macOS | Linux" />
+  <img src="https://img.shields.io/badge/Themes-10%20Built--in-a855f7?style=flat-square" alt="Themes: 10 Built-in" />
+  <img src="https://img.shields.io/badge/Languages-39-22c55e?style=flat-square" alt="Languages: 39" />
+  <img src="https://img.shields.io/badge/Zero%20CGo-Pure%20Go-06b6d4?style=flat-square" alt="Zero CGo" />
+</p>
+
+<br />
+
+<img src="docs/screenshots/hero-dark.png" alt="SparkleGit Main Workspace" width="100%" />
+
+</div>
+
+---
+
+## ✨ Highlights
+
+- **⚡ Blazing-Fast Commit Graph**
+  - **O(1) cached scrolling** engineered and tested on **20,000+ commits** with zero lag.
+  - Continuous multi-branch color graph, unpushed (`↑`) and remote-only (`↓`) indicators, smart inline/collapsible tags, and dereferenced tag **CI badges**.
+  - 4-tab Commit Detail panel (`Commit`, hierarchical `Changed Files` tree, `File Tree` preview modal, and `CI` Check Runs with `/status` fallback) plus a large **Side-by-Side Diff** modal.
+
+- **🤖 Integrated AI Assistant**
+  - Real-time **NDJSON streaming** across **Claude Code**, **Codex**, **Antigravity (`agy`)**, and **OpenCode** with native CLI session resumption (`--resume`, `--conversation`, `exec resume`, `--session`).
+  - Automatic **live screen & open-file context injection** so your assistant sees the commit, diff, issue, PR, or file you are looking at.
+  - **Safe Approval Mode** with unified batch approval cards (`[Reject All] [Run All]`), an `Auto-run` toggle, and **per-repo background execution** — plus 1-click AI commit message generation (`✦ Auto-write`) in Local Changes.
+
+- **🐙 GitHub Built Right In**
+  - 1-click **`gh` CLI token import**, **Personal Access Token**, or **OAuth Device Flow** sign-in.
+  - Browse, filter, create, and update **Issues** and **Pull Requests** with GitHub-Flavored Markdown (GFM) pipe tables, inline thread comment composer, state switching, label filters, and CI status.
+  - Terminal **TrueColor half-block (`▀`) inline image previews** for Markdown images and repository assets.
+
+- **🎨 Pure-Go Syntax Highlighting & File Explorer**
+  - **250+ languages** highlighted in pure Go via [`chroma/v2`](https://github.com/alecthomas/chroma) across the File Explorer, Commit File Tree preview, and Markdown code blocks.
+  - Instant content and filename search powered by **`rg`** (with automatic **`git grep`** fallback), supporting **Regex**, **Case-sensitive**, and **Hidden file** toggles.
+
+- **🌍 Themes, 39 Languages & Security**
+  - **10 built-in themes** (`Sparkle Dark`, `Sparkle Light`, `Sparkle Mist`, `Sparkle Dusk`, `Sparkle Moss`, `Catppuccin Mocha`, `Tokyo Night`, `Dracula`, `Nord`, `Gruvbox Dark`), custom JSON themes, and live **transparent / opaque** switching.
+  - **39 built-in languages** with automatic OS locale detection, split-direction toggle (vertical / horizontal), and confirm modals protecting every destructive Git action.
+  - **Machine-bound AES-256-GCM encrypted local cache** and **host-scoped `GIT_ASKPASS`** so credentials never leak outside `github.com`.
+
+---
+
+## 📸 Visual Gallery
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/assistant-issues.png" alt="AI Assistant &amp; GitHub Issues" width="100%" />
+      <p align="center"><strong>AI Assistant &amp; GitHub Issues</strong><br /><sub>Real-time NDJSON streaming, unified Safe Approval batch cards (<code>[Reject All] [Run All]</code>), and full GFM Issue threads side by side.</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/changes-mist.png" alt="Local Changes in Sparkle Mist" width="100%" />
+      <p align="center"><strong>Local Changes (Sparkle Mist)</strong><br /><sub>Staged &amp; unstaged folder tree, resizable Working Diff, Amend auto-load, and AI commit message composer.</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="docs/screenshots/welcome.png" alt="SparkleGit Welcome Launcher" width="88%" />
+      <p align="center"><strong>Welcome Launcher</strong><br /><sub>ANSI Shadow logo, session restore, quick clone/open actions, pinned repositories, and automatic local repo scanner.</sub></p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 🚀 Installation & Quick Start
+
+### Build from Source
+
+Requires **Go 1.24+** and **Git**. No C compiler or CGo dependencies are needed.
 
 ```bash
-# 빌드
+git clone https://github.com/lawnect/sparklegit.git
+cd sparklegit
 make build
-
-# 실행
 ./bin/sparklegit
-./bin/sparklegit /path/to/repo
-./bin/sparklegit --welcome
-
-# 테마 / 투명도 / 언어 지정
-./bin/sparklegit --theme catppuccin-mocha
-./bin/sparklegit --opaque --theme sparkle-light
-./bin/sparklegit --lang ko
-./bin/sparklegit --list-themes
 ```
 
-## 테스트
+Or install the primary `skg` CLI to `~/.local/bin/skg` (along with a `sparklegit` symlink):
+
+```bash
+make install
+# or install to $GOBIN via Go: go install ./cmd/sparklegit
+```
+
+### Usage & CLI Flags
+
+```bash
+# Open the current directory (or a specific repository path)
+skg
+skg /path/to/repo
+
+# Start on the Welcome Launcher screen
+skg --welcome
+
+# Override theme, background opacity, or UI language for the session
+skg --theme sparkle-mist
+skg --opaque --theme sparkle-mist
+skg --transparent --theme tokyo-night
+skg --lang ko
+
+# List all built-in and custom themes
+skg --list-themes
+```
+
+> [!TIP]
+> **Recommended Fonts:** For crisp branch icons, file-type glyphs, and box-drawing borders, use a **Nerd Font** in your terminal such as **JetBrainsMono Nerd Font** or **D2Coding Nerd Font**.
+
+---
+
+## 🤖 AI Assistant Configuration
+
+SparkleGit automatically detects supported AI CLIs installed on your `PATH` and only runs them when you send a prompt or click `✦ Auto-write`.
+
+| Agent | CLI Binary | Commit Generation | Chat Streaming &amp; Resume Flag |
+| :--- | :--- | :--- | :--- |
+| **Claude Code** | `claude` | `claude -p --tools ""` | NDJSON streaming · `--resume <session>` |
+| **Codex** | `codex` | `codex exec` | JSONL streaming · `exec resume <thread>` |
+| **Antigravity** | `agy` | `agy -p` | NDJSON streaming · `--conversation <id>` |
+| **OpenCode** | `opencode` | `opencode run` | JSON streaming · `--session <id>` |
+
+### Safe Approval Mode vs. Auto-run
+
+- **Safe Approval Mode (Default):** Tools execute in read-only / plan mode. When the assistant proposes shell commands or edits, SparkleGit collects them into a unified inline batch card (`[Reject All] [Run All]`) so you can review and approve every action before execution.
+- **Auto-run Toggle:** Switch `Auto-run` on inside the AI Assistant header when you want trusted workflows to run edits and tools automatically without confirmation cards.
+- **Per-Repo Background Execution:** Switching repository tabs never interrupts an active stream — each repository keeps its own running session and unread indicator.
+
+---
+
+## 🎨 Themes & 39 Languages
+
+### Built-in Themes
+
+| Theme ID | Display Name | Tone |
+| :--- | :--- | :--- |
+| `sparkle-dark` | **Sparkle Dark** | Dark *(Default)* |
+| `sparkle-light` | **Sparkle Light** | Light |
+| `sparkle-mist` | **Sparkle Mist** | Light *(Cool Slate)* |
+| `sparkle-dusk` | **Sparkle Dusk** | Slate Dark |
+| `sparkle-moss` | **Sparkle Moss** | Light *(Soft Sage)* |
+| `catppuccin-mocha` | **Catppuccin Mocha** | Dark |
+| `tokyo-night` | **Tokyo Night** | Dark |
+| `dracula` | **Dracula** | Dark |
+| `nord` | **Nord** | Dark |
+| `gruvbox-dark` | **Gruvbox Dark** | Dark |
+
+Custom themes can be added as JSON files in `~/.config/sparklegit/themes/*.json`, and transparent terminal background mode can be toggled at any time with `B` or `--transparent` / `--opaque`.
+
+### 39 Languages (Auto-Detected)
+
+Set `--lang auto` (default) to match your OS locale automatically, or press `G` in the UI to switch live between **39 languages** — including English, Korean (`ko`), Japanese (`ja`), Simplified & Traditional Chinese (`zh-CN`, `zh-TW`), Spanish, Portuguese, French, German, Russian, Hindi, Arabic, Indonesian, Vietnamese, Thai, Burmese, Khmer, Lao, Turkish, Italian, Polish, Dutch, Ukrainian, Bengali, Urdu, Persian, Filipino, Malay, Romanian, Greek, Czech, Swedish, Swahili, Amharic, Hausa, Yoruba, Igbo, Zulu, and Somali.
+
+---
+
+## ⌨️ Keyboard & Mouse Reference
+
+SparkleGit supports **full mouse interaction** — click tabs, drag pane dividers, scroll commit graphs and diffs independently, double-click commits or files, and right-click for floating context menus — alongside complete keyboard navigation:
+
+<details>
+<summary><strong>View all shortcuts</strong></summary>
+
+| Key | Action |
+| :--- | :--- |
+| `W` | Open / return to the Welcome Launcher |
+| `Ctrl+K` / `[+]` | Quick Launch / Folder Explorer / Clone from GitHub |
+| `Ctrl+B` / `\` | Toggle Sidebar visibility |
+| `[` / `]` | Resize Sidebar width (or drag the border with mouse) |
+| `e` | Toggle Sidebar between `Git` and `Files` Explorer |
+| `A` | Toggle integrated AI Assistant panel |
+| `,` / `T` / `B` / `G` | Open Settings / Theme Picker / Toggle Transparent BG / Language Picker |
+| `L` | GitHub Login (`gh` CLI, PAT, or OAuth Device Flow) / Account |
+| `Tab` / `Shift+Tab` | Cycle panel focus (`Sidebar` → `Main` → `Detail`) |
+| `1` / `2` / `3` / `4` | Switch Commit Detail tab (`Commit` / `Changed Files` / `File Tree` / `CI`) |
+| `/` | Focus Commit search filter (or File Search in `Files` mode) |
+| `f` / `p` / `U` | Fetch / Pull / Push |
+| `b` / `S` / `P` | Create Branch / Save Stash / Create Pull Request |
+| `o` / `r` | Open repository on GitHub in browser / Refresh |
+| `Space` / `a` / `u` / `d` | Local Changes: Stage or Unstage / Stage All / Unstage All / Discard |
+| `Ctrl+S` / `Alt+A` / `Alt+G` | Commit / Toggle Amend / Generate AI Commit Message |
+| `?` / `q` / `Ctrl+C` | Help modal / Quit |
+
+</details>
+
+---
+
+## 🛠️ Development & Testing
 
 ```bash
 go vet ./...
 go test -race ./...
 ```
 
-## 라이선스
+---
 
-[MIT License](./LICENSE) © Lawnect Inc.
+## 📄 License
+
+[MIT License](LICENSE) © 2026 [Lawnect Inc.](https://inc.lawnect.com)
