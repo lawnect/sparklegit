@@ -1316,7 +1316,9 @@ func (m *App) buildAIHelperLiveContext() string {
 	if m.sidebar.Mode == sidebarModeFiles {
 		sidebarMode = "files"
 	}
-	if m.cfg != nil && len(m.cfg.OpenRepos) > 0 {
+	if m.singleRepoMode && m.singleRepoPath != "" {
+		fmt.Fprintf(&b, "open_tabs: *%s (%s)\n", filepath.Base(m.singleRepoPath), m.singleRepoPath)
+	} else if m.cfg != nil && len(m.cfg.OpenRepos) > 0 {
 		tabs := make([]string, 0, len(m.cfg.OpenRepos))
 		for i, p := range m.cfg.OpenRepos {
 			name := filepath.Base(p)
@@ -1734,6 +1736,7 @@ func (m *App) renderAIHistoryDropdownOverlay(bgView string) string {
 
 func (m *App) aiDrawerRect() (x, y, boxW, boxH int) {
 	sidebarW, mainW, middleH, _, _ := m.layout()
+	topY := m.contentTopY()
 	rightStartX := 1
 	if m.sidebarVisible && sidebarW > 0 {
 		rightStartX = 1 + sidebarW + 1
@@ -1745,11 +1748,11 @@ func (m *App) aiDrawerRect() (x, y, boxW, boxH int) {
 			boxH = middleH
 		}
 		x = rightStartX
-		y = 6 + (middleH - boxH)
+		y = topY + (middleH - boxH)
 		return x, y, boxW, boxH
 	}
 	boxH = max(8, middleH)
-	y = 6
+	y = topY
 	if !m.isHorizontalLayout() {
 		switch m.activeView {
 		case ViewCommits:

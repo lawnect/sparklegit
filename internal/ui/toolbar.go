@@ -319,6 +319,47 @@ func repoVisibilityIcon(vis repoVisibility) (string, lipgloss.Color) {
 	}
 }
 
+// renderCollapsedToolbarDivider renders the single hairline divider row directly
+// beneath the toolbar when the 3-row repo tab bar is hidden in single-repo mode,
+// cleanly closing the centered repo pill (┴) and joining the sidebar divider (┬ / ┼).
+func (m *App) renderCollapsedToolbarDivider(width, sidebarW int, sidebarVisible bool, pillX1, pillX2 int, hasPill bool) string {
+	if width <= 0 {
+		return ""
+	}
+	type cell struct {
+		ch string
+		fg lipgloss.Color
+	}
+	cells := make([]cell, width)
+	for i := range cells {
+		cells[i] = cell{ch: "─", fg: ColorBorder}
+	}
+	if hasPill {
+		if pillX1 >= 0 && pillX1 < width {
+			cells[pillX1] = cell{ch: "┴", fg: ColorBorder}
+		}
+		if pillX2 >= 0 && pillX2 < width {
+			cells[pillX2] = cell{ch: "┴", fg: ColorBorder}
+		}
+	}
+	if sidebarVisible && sidebarW > 0 && sidebarW < width {
+		divFg := ColorBorder
+		if m.resizingSidebar {
+			divFg = ColorBorderActive
+		}
+		if cells[sidebarW].ch == "┴" {
+			cells[sidebarW] = cell{ch: "┼", fg: divFg}
+		} else {
+			cells[sidebarW] = cell{ch: "┬", fg: divFg}
+		}
+	}
+	var b strings.Builder
+	for _, c := range cells {
+		b.WriteString(surfaceStyle(c.fg, ColorBg).Render(c.ch))
+	}
+	return b.String()
+}
+
 // renderTabBar renders 3-row connected repo tabs whose bottom row forms the
 // workspace hairline divider (with T-junctions to the sidebar divider below).
 func (m *App) renderTabBar(width, sidebarW int, sidebarVisible bool) [3]string {

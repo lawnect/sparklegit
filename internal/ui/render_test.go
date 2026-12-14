@@ -39,6 +39,8 @@ func makeTestApp() *App {
 		WorkspaceDir:  "/tmp",
 	}
 	app := NewApp(cfg, "/tmp/demo-repo")
+	app.singleRepoMode = false
+	app.singleRepoPath = ""
 	app.gitClient = git.NewClient("/tmp/demo-repo", "")
 	app.repoInfo = &git.RepoInfo{
 		Name:          "demo-repo",
@@ -3512,5 +3514,115 @@ func TestSessionPersistOnDoubleCtrlCAndWelcomeInteractions(t *testing.T) {
 	app.Update(tea.MouseMsg{X: repoHit.X1 + 2, Y: repoHit.Y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 	if app.welcome.Active {
 		t.Fatalf("expected double-click on Welcome repo row to open repository and exit Welcome")
+	}
+}
+
+func TestSingleRepoFocusedLaunchMode(t *testing.T) {
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prevProfile)
+	prevMode := TransparentMode
+	defer func() { TransparentMode = prevMode }()
+
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	repo1 := t.TempDir()
+	repo2 := t.TempDir()
+	repo3 := t.TempDir()
+	focused := t.TempDir()
+
+	cfg := &config.Config{
+		OpenRepos:          []string{repo1, repo2, repo3},
+		ActiveRepo:         1,
+		RestoreLastSession: true,
+		Theme:              "sparkle-light",
+		Language:           "ko",
+		TransparentBg:      false,
+	}
+
+	app := NewApp(cfg, focused)
+	app.SetTransparent(false)
+	app.SetTheme("sparkle-light")
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 36})
+
+	// 1. Starts in singleRepoMode with hidden 3-row tab bar and +3 reclaimed workspace rows
+	if !app.singleRepoMode || app.isTabBarVisible() {
+		t.Fatalf("expected singleRepoMode=true and tab bar hidden, got single=%v tabBar=%v", app.singleRepoMode, app.isTabBarVisible())
+	}
+	if app.contentTopY() != 3 {
+		t.Fatalf("expected contentTopY()=3 in singleRepoMode, got %d", app.contentTopY())
+	}
+	_, _, middleH, _, _ := app.layout()
+	if middleH != 36-5 {
+		t.Fatalf("expected middleH=%d (reclaiming +3 rows), got %d", 36-5, middleH)
+	}
+	if app.activeRepoPath() != filepath.Clean(focused) {
+		t.Fatalf("expected activeRepoPath=%q, got %q", focused, app.activeRepoPath())
+	}
+
+	// Saved multi-tab workspace OpenRepos/ActiveRepo remain untouched
+	if len(cfg.OpenRepos) != 3 || cfg.OpenRepos[0] != repo1 || cfg.ActiveRepo != 1 {
+		t.Fatalf("expected cfg.OpenRepos/ActiveRepo untouched, got open=%v active=%d", cfg.OpenRepos, cfg.ActiveRepo)
+	}
+
+	// Render in opaque Sparkle Light (including AI drawer and mouse coordinate checks at Y=3+)
+	out := app.View()
+	assertNoMissingBg(t, "SingleRepoFocusedLightOpaque", out)
+	stripped := ansi.Strip(out)
+	if strings.Contains(stripped, filepath.Base(repo1)) || strings.Contains(stripped, filepath.Base(repo2)) {
+		t.Fatalf("did not expect multi-tab repo names rendered in singleRepoMode:\n%s", stripped)
+	}
+	if !strings.Contains(stripped, filepath.Base(focused)) {
+		t.Fatalf("expected focused repo name in centered toolbar pill:\n%s", stripped)
+	}
+	if len(app.toolbar.TabHits) != 0 {
+		t.Fatalf("expected no TabHits when tab bar is hidden, got %+v", app.toolbar.TabHits)
+	}
+
+	// Clicking sidebar Push at collapsed Y = contentTopY() + SyncTopY + 1 works accurately
+	app.Update(tea.MouseMsg{X: 30, Y: app.contentTopY() + 1, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if app.modal.Kind != ModalPush {
+		t.Fatalf("expected clicking collapsed sidebar Push at Y=%d to open ModalPush, got %v", app.contentTopY()+1, app.modal.Kind)
+	}
+	app.closeModal()
+
+	// AI Drawer anchors cleanly at contentTopY() == 3 with zero missing bg
+	app.openAIHelperPanel()
+	aiOut := app.View()
+	assertNoMissingBg(t, "SingleRepoFocusedAIDrawer", aiOut)
+	if app.aiChat.BoxY1 != 3 || app.aiChat.ScreenY != 4 {
+		t.Fatalf("expected AI drawer BoxY1=3 ScreenY=4 in singleRepoMode, got BoxY1=%d ScreenY=%d", app.aiChat.BoxY1, app.aiChat.ScreenY)
+	}
+	app.closeAIHelperPanel()
+
+	// 2. persistSessionBeforeQuit() preserves the 3 saved multi-tab OpenRepos & ActiveRepo
+	app.activeView = ViewIssues
+	app.persistSessionBeforeQuit()
+	loaded, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	if len(loaded.OpenRepos) != 3 || loaded.OpenRepos[1] != repo2 || loaded.ActiveRepo != 1 {
+		t.Fatalf("expected persisted OpenRepos/ActiveRepo preserved in singleRepoMode, got open=%v active=%d", loaded.OpenRepos, loaded.ActiveRepo)
+	}
+	if loaded.RepoViews[filepath.Clean(focused)] != "issues" {
+		t.Fatalf("expected focused repo's RepoViews entry saved, got %+v", loaded.RepoViews)
+	}
+
+	// 3. Opening Welcome -> Restore Last Window exits singleRepoMode and restores the 3 saved tabs + tab bar
+	app.welcome.Active = true
+	app.runWelcomeAction("restore_session")
+	if app.singleRepoMode || !app.isTabBarVisible() {
+		t.Fatalf("expected restore_session to exit singleRepoMode and show tab bar, got single=%v tabBar=%v",
+			app.singleRepoMode, app.isTabBarVisible())
+	}
+	if app.contentTopY() != 6 {
+		t.Fatalf("expected contentTopY()=6 after exiting singleRepoMode, got %d", app.contentTopY())
+	}
+	restoredOut := ansi.Strip(app.View())
+	if !strings.Contains(restoredOut, filepath.Base(repo1)) || !strings.Contains(restoredOut, filepath.Base(repo2)) || !strings.Contains(restoredOut, filepath.Base(repo3)) {
+		t.Fatalf("expected all 3 restored tabs visible after restore_session:\n%s", restoredOut)
+	}
+	if len(app.toolbar.TabHits) == 0 {
+		t.Fatalf("expected TabHits populated after exiting singleRepoMode")
 	}
 }

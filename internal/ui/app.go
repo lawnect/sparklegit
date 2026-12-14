@@ -91,6 +91,8 @@ type App struct {
 	aiPanelOpen          bool
 	draggingScrollbar    string
 	hoveredTabIdx        int
+	singleRepoMode       bool
+	singleRepoPath       string
 
 	// Repository data
 	repoInfo                  *git.RepoInfo
@@ -489,7 +491,13 @@ func NewApp(cfg *config.Config, initialRepoPath string) *App {
 		}
 	}
 	restoredFromSession := false
-	if initialRepoPath == "" && cfg.RestoreLastSession && len(cfg.OpenRepos) > 0 {
+	singleRepoMode := false
+	singleRepoPath := ""
+	if initialRepoPath != "" {
+		singleRepoMode = true
+		singleRepoPath = filepath.Clean(initialRepoPath)
+		cfg.AddRecentRepo(singleRepoPath)
+	} else if cfg.RestoreLastSession && len(cfg.OpenRepos) > 0 {
 		var prevActiveClean string
 		if cfg.ActiveRepo >= 0 && cfg.ActiveRepo < len(cfg.OpenRepos) {
 			prevActiveClean = filepath.Clean(cfg.OpenRepos[cfg.ActiveRepo])
@@ -523,16 +531,6 @@ func NewApp(cfg *config.Config, initialRepoPath string) *App {
 			restoredFromSession = true
 		}
 	}
-	if initialRepoPath != "" && !restoredFromSession {
-		cfg.AddRepo(initialRepoPath)
-		for i, p := range cfg.OpenRepos {
-			if filepath.Clean(p) == filepath.Clean(initialRepoPath) {
-				cfg.ActiveRepo = i
-				break
-			}
-		}
-		_ = config.Save(cfg)
-	}
 
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
@@ -555,6 +553,8 @@ func NewApp(cfg *config.Config, initialRepoPath string) *App {
 		focus:                  FocusMain,
 		layoutMode:             layoutMode,
 		hoveredTabIdx:          -1,
+		singleRepoMode:         singleRepoMode,
+		singleRepoPath:         singleRepoPath,
 		sidebarVisible:         true,
 		sidebarWidth:           34,
 		detailPct:              42,
@@ -609,6 +609,8 @@ func NewApp(cfg *config.Config, initialRepoPath string) *App {
 		app.gitClient = git.NewClient(initialRepoPath, cfg.GitHub.AccessToken)
 		if restoredFromSession {
 			app.applySavedViewAndSidebarMode()
+		} else if singleRepoMode {
+			app.restoreRepoTabState(initialRepoPath)
 		}
 	} else {
 		app.welcome.Active = true
@@ -784,9 +786,23 @@ func (m *App) applyTheme(t Theme) {
 	}
 }
 
+func (m *App) isTabBarVisible() bool {
+	return !m.singleRepoMode
+}
+
+func (m *App) contentTopY() int {
+	if m.isTabBarVisible() {
+		return 6
+	}
+	return 3
+}
+
 func (m *App) activeRepoPath() string {
 	if m.gitClient != nil && m.gitClient.RepoPath != "" {
 		return m.gitClient.RepoPath
+	}
+	if m.singleRepoMode && m.singleRepoPath != "" {
+		return m.singleRepoPath
 	}
 	if m.cfg == nil || len(m.cfg.OpenRepos) == 0 {
 		return ""
@@ -870,7 +886,11 @@ func (m *App) layout() (sidebarW, mainW, middleH, topH, detailH int) {
 		mainW = 14
 	}
 
-	middleH = h - 8 // top border + toolbar + gap + 3 tab rows + bottom border + footer
+	chromeH := 8 // top border + toolbar + gap + 3 tab rows + bottom border + footer
+	if !m.isTabBarVisible() {
+		chromeH = 5 // top border + toolbar + divider + bottom border + footer (3 tab rows hidden)
+	}
+	middleH = h - chromeH
 	if middleH < 9 {
 		middleH = 9
 	}
@@ -2518,10 +2538,12 @@ func (m *App) persistSessionBeforeQuit() {
 	if m.cfg == nil {
 		return
 	}
-	if len(m.cfg.OpenRepos) == 0 {
-		m.cfg.ActiveRepo = 0
-	} else {
-		m.cfg.ActiveRepo = clamp(m.cfg.ActiveRepo, 0, len(m.cfg.OpenRepos)-1)
+	if !m.singleRepoMode {
+		if len(m.cfg.OpenRepos) == 0 {
+			m.cfg.ActiveRepo = 0
+		} else {
+			m.cfg.ActiveRepo = clamp(m.cfg.ActiveRepo, 0, len(m.cfg.OpenRepos)-1)
+		}
 	}
 	m.persistActiveViewState(true)
 }
@@ -5195,7 +5217,7 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.resizingSidebarSplit && m.sidebarVisible && m.sidebar.Mode == sidebarModeGit && m.sidebar.PanesAvailH >= 6 {
-			relY := msg.Y - 6
+			relY := msg.Y - m.contentTopY()
 			m.sidebar.MidHeight = clamp(relY-m.sidebar.TopTabY, 3, max(3, m.sidebar.PanesAvailH-3))
 			return m, nil
 		}
@@ -5212,14 +5234,14 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.resizingDetail && middleH > 0 {
-			relY := msg.Y - 6
+			relY := msg.Y - m.contentTopY()
 			newDetailH := middleH - 1 - relY
 			pct := (newDetailH * 100) / middleH
 			m.detailPct = clamp(pct, 20, 70)
 			return m, nil
 		}
 		newHover := -1
-		if msg.Y == 3 || msg.Y == 4 {
+		if m.isTabBarVisible() && (msg.Y == 3 || msg.Y == 4) {
 			if id := m.toolbar.hitTab(msg.X - 1); id != "" && id != "tab:add" {
 				if strings.HasPrefix(id, "tab_close:") {
 					if idx, err := strconv.Atoi(strings.TrimPrefix(id, "tab_close:")); err == nil {
@@ -5309,7 +5331,8 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		if msg.Y >= 6 && msg.Y <= m.height-3 && msg.X >= 1 && msg.X < m.width-1 {
+		contentTop := m.contentTopY()
+		if msg.Y >= contentTop && msg.Y <= m.height-3 && msg.X >= 1 && msg.X < m.width-1 {
 			if m.sidebarVisible && msg.X < 1+sidebarW {
 				if m.sidebar.Mode == sidebarModeFiles {
 					topY := max(4, m.filesView.ListTopY)
@@ -5324,7 +5347,7 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 						m.filesView.Offset = clamp(m.filesView.Offset+delta, 0, maxOff)
 					}
 				} else {
-					row := msg.Y - 6
+					row := msg.Y - contentTop
 					if m.sidebar.TopTabY >= 0 && row >= m.sidebar.TopTabY && row < m.sidebar.SplitDivY {
 						maxOff := max(0, len(m.sidebar.TopItems)-max(1, m.sidebar.TopListH))
 						m.sidebar.TopOffset = clamp(m.sidebar.TopOffset+delta, 0, maxOff)
@@ -5340,7 +5363,7 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				}
 				return m, nil
 			}
-			mainRelY := msg.Y - 6
+			mainRelY := msg.Y - contentTop
 			innerX := msg.X - rightStartX
 			effMainW := mainW
 			if m.activeView == ViewFiles {
@@ -5466,7 +5489,7 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if msg.Y == 3 || msg.Y == 4 {
+	if m.isTabBarVisible() && (msg.Y == 3 || msg.Y == 4) {
 		if id := m.toolbar.hitTab(msg.X - 1); id != "" {
 			if id == "tab:add" {
 				return m, m.openQuickLaunchModal()
@@ -5487,7 +5510,8 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if msg.Y < 6 || msg.Y > m.height-3 || msg.X < 1 || msg.X >= m.width-1 {
+	contentTop := m.contentTopY()
+	if msg.Y < contentTop || msg.Y > m.height-3 || msg.X < 1 || msg.X >= m.width-1 {
 		return m, nil
 	}
 
@@ -5537,7 +5561,7 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if m.sidebarVisible && msg.X < 1+sidebarW {
 		m.focus = FocusSidebar
 		m.aiChat.Input.Blur()
-		row := msg.Y - 6
+		row := msg.Y - contentTop
 		syncTop := m.sidebar.SyncTopY
 		syncBot := m.sidebar.SyncBotY
 		if syncTop < 0 {
@@ -5773,7 +5797,7 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	// Right Area (inside outer frame)
 	m.sidebar.Filter.Blur()
 	innerX := msg.X - rightStartX
-	relY := msg.Y - 6
+	relY := msg.Y - contentTop
 	effMainW := mainW
 
 	if m.activeView == ViewFiles {
@@ -6642,7 +6666,7 @@ func (m *App) handleCommitsDetailClick(detailInnerX, detailInnerY, paneW, mouseY
 }
 
 func (m *App) applyScrollbarDrag(target string, mouseY, middleH, topH, detailH int) {
-	relY := mouseY - 6
+	relY := mouseY - m.contentTopY()
 	switch target {
 	case "sidebar_files":
 		topY := max(4, m.filesView.ListTopY)
@@ -6788,7 +6812,7 @@ func (m *App) handleRightClick(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	}
 
 	// Repo Tab right-click
-	if msg.Y == 3 || msg.Y == 4 {
+	if m.isTabBarVisible() && (msg.Y == 3 || msg.Y == 4) {
 		if id := m.toolbar.hitTab(msg.X - 1); strings.HasPrefix(id, "tab:") && id != "tab:add" {
 			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "tab:")); err == nil {
 				items := []contextMenuItem{
@@ -6803,7 +6827,8 @@ func (m *App) handleRightClick(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if msg.Y < 6 || msg.Y > m.height-3 || msg.X < 1 || msg.X >= m.width-1 {
+	contentTop := m.contentTopY()
+	if msg.Y < contentTop || msg.Y > m.height-3 || msg.X < 1 || msg.X >= m.width-1 {
 		return m, nil
 	}
 
@@ -6811,7 +6836,7 @@ func (m *App) handleRightClick(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if m.sidebarVisible && msg.X < 1+sidebarW {
 		m.focus = FocusSidebar
 		if m.sidebar.Mode == sidebarModeFiles {
-			row := msg.Y - 6
+			row := msg.Y - contentTop
 			topY := max(4, m.filesView.ListTopY)
 			if row >= topY {
 				bodyRow := row - topY
@@ -6838,7 +6863,7 @@ func (m *App) handleRightClick(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.rebuildSidebarItems()
-		row := msg.Y - 6
+		row := msg.Y - contentTop
 		var item *sidebarItem
 		if m.sidebar.TopListY >= 0 && row >= m.sidebar.TopListY && row < m.sidebar.TopListY+m.sidebar.TopListH {
 			idx := m.sidebar.TopOffset + (row - m.sidebar.TopListY)
@@ -6923,7 +6948,7 @@ func (m *App) handleRightClick(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 	// Right main pane right-click
 	innerX := msg.X - rightStartX
-	relY := msg.Y - 6
+	relY := msg.Y - contentTop
 	switch m.activeView {
 	case ViewCommits:
 		inCommitsRegion := false
@@ -7814,10 +7839,24 @@ func (m *App) openRepository(repoPath string) tea.Cmd {
 		m.saveCurrentRepoTabState()
 		m.saveCurrentRepoAIState()
 	}
-	if m.cfg != nil {
-		m.cfg.AddRepo(repoPath)
+	cleanTarget := filepath.Clean(repoPath)
+	staySingle := m.singleRepoMode && m.singleRepoPath != "" && cleanTarget == filepath.Clean(m.singleRepoPath)
+	if m.singleRepoMode && !staySingle {
+		if m.cfg != nil && m.singleRepoPath != "" {
+			m.cfg.AddRepo(m.singleRepoPath)
+		}
+		m.singleRepoMode = false
+		m.singleRepoPath = ""
+	}
+	if staySingle {
+		m.singleRepoPath = cleanTarget
+		if m.cfg != nil {
+			m.cfg.AddRecentRepo(cleanTarget)
+		}
+	} else if m.cfg != nil {
+		m.cfg.AddRepo(cleanTarget)
 		for i, p := range m.cfg.OpenRepos {
-			if filepath.Clean(p) == filepath.Clean(repoPath) {
+			if filepath.Clean(p) == cleanTarget {
 				m.cfg.ActiveRepo = i
 				break
 			}
@@ -9357,18 +9396,32 @@ func (m *App) View() (out string) {
 	toolbarStr := vFrame + m.renderToolbar(innerW) + vFrame
 
 	topBorder := borderSt.Render("╭" + strings.Repeat("─", max(0, innerW)) + "╮")
-	gapRow := vFrame + padSurface("", innerW, ColorBg) + vFrame
-	if x1, x2 := m.toolbar.CenterPillX1, m.toolbar.CenterPillX2; x1 >= 0 && x2 > x1+1 && x2 < innerW {
+	x1, x2 := m.toolbar.CenterPillX1, m.toolbar.CenterPillX2
+	hasPill := x1 >= 0 && x2 > x1+1 && x2 < innerW
+	if hasPill {
 		midSpan := x2 - x1 - 1
 		rightSpan := max(0, innerW-x2-1)
 		topBorder = borderSt.Render("╭" + strings.Repeat("─", x1) + "┬" + strings.Repeat("─", midSpan) + "┬" + strings.Repeat("─", rightSpan) + "╮")
-		gapRow = vFrame + padSurface("", x1, ColorBg) + borderSt.Render("╰"+strings.Repeat("─", midSpan)+"╯") + padSurface("", rightSpan, ColorBg) + vFrame
 	}
 
-	tabs := m.renderTabBar(innerW, sidebarW, m.sidebarVisible)
-	tabRow0 := vFrame + tabs[0] + vFrame
-	tabRow1 := vFrame + tabs[1] + vFrame
-	tabRow2 := borderSt.Render("├") + tabs[2] + borderSt.Render("┤")
+	var chromeHeader []string
+	if m.isTabBarVisible() {
+		gapRow := vFrame + padSurface("", innerW, ColorBg) + vFrame
+		if hasPill {
+			midSpan := x2 - x1 - 1
+			rightSpan := max(0, innerW-x2-1)
+			gapRow = vFrame + padSurface("", x1, ColorBg) + borderSt.Render("╰"+strings.Repeat("─", midSpan)+"╯") + padSurface("", rightSpan, ColorBg) + vFrame
+		}
+		tabs := m.renderTabBar(innerW, sidebarW, m.sidebarVisible)
+		tabRow0 := vFrame + tabs[0] + vFrame
+		tabRow1 := vFrame + tabs[1] + vFrame
+		tabRow2 := borderSt.Render("├") + tabs[2] + borderSt.Render("┤")
+		chromeHeader = []string{topBorder, toolbarStr, gapRow, tabRow0, tabRow1, tabRow2}
+	} else {
+		m.toolbar.TabHits = m.toolbar.TabHits[:0]
+		divRow := m.renderCollapsedToolbarDivider(innerW, sidebarW, m.sidebarVisible, x1, x2, hasPill)
+		chromeHeader = []string{topBorder, toolbarStr, borderSt.Render("├") + divRow + borderSt.Render("┤")}
+	}
 
 	effMainW := mainW
 	hasLeftHorizSplit := m.activeView == ViewLocalChanges || (m.isHorizontalLayout() && (m.activeView == ViewCommits || m.activeView == ViewIssues || m.activeView == ViewPullRequests))
@@ -9562,17 +9615,14 @@ func (m *App) View() (out string) {
 	}
 
 	statusBar := m.renderStatusBar(w)
-	full := strings.Join([]string{
-		topBorder,
-		toolbarStr,
-		gapRow,
-		tabRow0,
-		tabRow1,
-		tabRow2,
+	frameParts := make([]string, 0, len(chromeHeader)+3)
+	frameParts = append(frameParts, chromeHeader...)
+	frameParts = append(frameParts,
 		strings.Join(wrappedMid, "\n"),
 		bottomBorder,
 		statusBar,
-	}, "\n")
+	)
+	full := strings.Join(frameParts, "\n")
 
 	if m.isAIDrawerVisible() {
 		full = m.renderAIDrawerOverlay(full)
@@ -9813,11 +9863,12 @@ func (m *App) maybeOpenHoverLabelDropdown(mouseX, mouseY, mainW, rightStartX, to
 	if m.activeView != ViewIssues && m.activeView != ViewPullRequests {
 		return
 	}
-	if mouseY < 6 || mouseY > m.height-3 || mouseX < rightStartX || mouseX >= m.width-1 {
+	topY := m.contentTopY()
+	if mouseY < topY || mouseY > m.height-3 || mouseX < rightStartX || mouseX >= m.width-1 {
 		return
 	}
 	innerX := mouseX - rightStartX
-	relY := mouseY - 6
+	relY := mouseY - topY
 	effMainW := mainW
 	if m.isHorizontalLayout() {
 		if relY < 2 || relY >= topH || innerX < 0 || innerX >= effMainW {
@@ -9848,7 +9899,7 @@ func (m *App) maybeOpenHoverLabelDropdown(mouseX, mouseY, mainW, rightStartX, to
 			if len(items) > 0 {
 				trigX1 := rightStartX + h.X1
 				trigX2 := rightStartX + h.X2
-				trigY := 6 + h.Y
+				trigY := topY + h.Y
 				m.openHoverTagDropdown(trigX1, trigY+1, trigX1, trigX2, trigY, items)
 				m.contextMenu.BorderColor = ColorBlue
 			}
@@ -9877,11 +9928,12 @@ func (m *App) maybeOpenHoverTagDropdown(mouseX, mouseY, mainW, rightStartX, topH
 	if m.contextMenu.Open || m.activeView != ViewCommits || m.isWelcomeVisible() || m.modal.Kind != ModalNone {
 		return
 	}
-	if mouseY < 6 || mouseY > m.height-3 || mouseX < rightStartX || mouseX >= m.width-1 {
+	topY := m.contentTopY()
+	if mouseY < topY || mouseY > m.height-3 || mouseX < rightStartX || mouseX >= m.width-1 {
 		return
 	}
 	innerX := mouseX - rightStartX
-	relY := mouseY - 6
+	relY := mouseY - topY
 	if m.isHorizontalLayout() {
 		if relY < 0 || relY >= topH || innerX < 0 || innerX >= mainW {
 			return
@@ -9905,7 +9957,7 @@ func (m *App) maybeOpenHoverTagDropdown(mouseX, mouseY, mainW, rightStartX, topH
 			if len(items) > 0 {
 				trigX1 := rightStartX + h.X1
 				trigX2 := rightStartX + h.X2
-				trigY := 6 + h.Y
+				trigY := topY + h.Y
 				m.openHoverTagDropdown(trigX1, trigY+1, trigX1, trigX2, trigY, items)
 			}
 			return
@@ -10147,11 +10199,12 @@ func (m *App) dwellRowAtScreenPos(mouseX, mouseY, mainW, rightStartX, topH int) 
 			return fmt.Sprintf("c:%d", cIdx), cIdx, m.commits[cIdx].Subject
 		}
 	case ViewIssues, ViewPullRequests:
-		if mouseY < 6 || mouseY > m.height-3 || mouseX < rightStartX || mouseX >= m.width-1 {
+		topY := m.contentTopY()
+		if mouseY < topY || mouseY > m.height-3 || mouseX < rightStartX || mouseX >= m.width-1 {
 			return "", -1, ""
 		}
 		innerX := mouseX - rightStartX
-		relY := mouseY - 6
+		relY := mouseY - topY
 		if m.isHorizontalLayout() {
 			if relY < 2 || relY >= topH || innerX < 0 || innerX >= mainW-2 {
 				return "", -1, ""
@@ -10184,11 +10237,12 @@ func (m *App) commitIdxAtScreenPos(mouseX, mouseY, mainW, rightStartX, topH int)
 	if m.activeView != ViewCommits || m.isWelcomeVisible() || m.modal.Kind != ModalNone || m.contextMenu.Open {
 		return -1
 	}
-	if mouseY < 6 || mouseY > m.height-3 || mouseX < rightStartX || mouseX >= m.width-1 {
+	topY := m.contentTopY()
+	if mouseY < topY || mouseY > m.height-3 || mouseX < rightStartX || mouseX >= m.width-1 {
 		return -1
 	}
 	innerX := mouseX - rightStartX
-	relY := mouseY - 6
+	relY := mouseY - topY
 	effMainW := mainW
 	if m.isHorizontalLayout() {
 		if relY < 0 || relY >= topH || innerX < 0 || innerX >= effMainW-2 {
@@ -10257,13 +10311,14 @@ func (m *App) computeImmediateHoverTooltip(mouseX, mouseY, sidebarW, mainW, righ
 		}
 		return tooltipState{}
 	}
-	if mouseY == 3 || mouseY == 4 {
+	if m.isTabBarVisible() && (mouseY == 3 || mouseY == 4) {
 		if id := m.toolbar.hitTab(mouseX - 1); id == "tab:add" || strings.HasPrefix(id, "tab_close:") {
 			return makeTip(m.tooltipTextForAction(id))
 		}
 		return tooltipState{}
 	}
-	if mouseY < 6 || mouseY > m.height-3 || mouseX < 1 || mouseX >= m.width-1 {
+	topY := m.contentTopY()
+	if mouseY < topY || mouseY > m.height-3 || mouseX < 1 || mouseX >= m.width-1 {
 		return tooltipState{}
 	}
 	if m.isAIDrawerVisible() && mouseX >= m.aiChat.BoxX1 && mouseX < m.aiChat.BoxX2 && mouseY >= m.aiChat.BoxY1 && mouseY < m.aiChat.BoxY2 {
@@ -10300,7 +10355,7 @@ func (m *App) computeImmediateHoverTooltip(mouseX, mouseY, sidebarW, mainW, righ
 		return tooltipState{}
 	}
 	if m.sidebarVisible && mouseX < 1+sidebarW {
-		row := mouseY - 6
+		row := mouseY - topY
 		sbX := mouseX - 1
 		syncTop := m.sidebar.SyncTopY
 		syncBot := m.sidebar.SyncBotY
@@ -10346,7 +10401,7 @@ func (m *App) computeImmediateHoverTooltip(mouseX, mouseY, sidebarW, mainW, righ
 	}
 
 	innerX := mouseX - rightStartX
-	relY := mouseY - 6
+	relY := mouseY - topY
 	effMainW := mainW
 
 	switch m.activeView {

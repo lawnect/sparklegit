@@ -202,6 +202,28 @@ func Save(cfg *Config) error {
 	return nil
 }
 
+// AddRecentRepo cleans path and prepends it to RecentRepos (deduplicated, capped at 20 entries)
+// without modifying OpenRepos or ActiveRepo.
+func (c *Config) AddRecentRepo(path string) {
+	if strings.TrimSpace(path) == "" {
+		return
+	}
+	clean := filepath.Clean(path)
+	recent := make([]string, 0, min(len(c.RecentRepos)+1, maxRecentRepos))
+	recent = append(recent, clean)
+	for _, r := range c.RecentRepos {
+		rc := filepath.Clean(r)
+		if rc == clean {
+			continue
+		}
+		recent = append(recent, rc)
+		if len(recent) >= maxRecentRepos {
+			break
+		}
+	}
+	c.RecentRepos = recent
+}
+
 // AddRepo cleans path, appends it to OpenRepos if not already present,
 // and prepends it to RecentRepos (deduplicated, capped at 20 entries).
 func (c *Config) AddRepo(path string) {
@@ -220,20 +242,7 @@ func (c *Config) AddRepo(path string) {
 	if !foundOpen {
 		c.OpenRepos = append(c.OpenRepos, clean)
 	}
-
-	recent := make([]string, 0, min(len(c.RecentRepos)+1, maxRecentRepos))
-	recent = append(recent, clean)
-	for _, r := range c.RecentRepos {
-		rc := filepath.Clean(r)
-		if rc == clean {
-			continue
-		}
-		recent = append(recent, rc)
-		if len(recent) >= maxRecentRepos {
-			break
-		}
-	}
-	c.RecentRepos = recent
+	c.AddRecentRepo(clean)
 }
 
 // RemoveOpenRepo removes path from OpenRepos and clamps ActiveRepo to a valid index.

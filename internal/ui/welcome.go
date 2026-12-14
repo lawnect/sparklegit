@@ -956,6 +956,8 @@ func (m *App) runWelcomeAction(id string) tea.Cmd {
 		if target == "" {
 			return nil
 		}
+		m.singleRepoMode = false
+		m.singleRepoPath = ""
 		if m.cfg != nil && len(validOpen) > 0 {
 			m.cfg.OpenRepos = validOpen
 			for i, p := range m.cfg.OpenRepos {
