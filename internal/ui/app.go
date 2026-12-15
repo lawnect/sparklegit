@@ -19,6 +19,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/mattn/go-runewidth"
 	"github.com/papership/sparklegit/internal/ai"
+	"github.com/papership/sparklegit/internal/analytics"
 	"github.com/papership/sparklegit/internal/config"
 	"github.com/papership/sparklegit/internal/git"
 	"github.com/papership/sparklegit/internal/github"
@@ -70,12 +71,15 @@ type App struct {
 	cache     *config.CacheStore
 	gitClient *git.Client
 	ghClient  *github.Client
+	analytics       *analytics.Client
+	lastTrackedView string
 
 	activeView MainViewKind
 	focus      FocusPane
 
 	// Dynamic layout state (toggle & drag resize)
 	layoutMode           string // "vertical" (default) or "horizontal"
+	detailHidden         bool
 	sidebarVisible       bool
 	sidebarWidth         int
 	detailPct            int
@@ -544,15 +548,27 @@ func NewApp(cfg *config.Config, initialRepoPath string) *App {
 		layoutMode = "horizontal"
 	}
 
+	clientID := ""
+	if cfg != nil {
+		clientID = cfg.EnsureTelemetryClientID()
+	}
+
 	app := &App{
 		width:                  120,
 		height:                 36,
 		cfg:                    cfg,
 		cache:                  config.NewCacheStore(""),
+		analytics:              analytics.NewClient(clientID, AppVersion, cfg.IsTelemetryEnabled()),
 		activeView:             ViewCommits,
 		focus:                  FocusMain,
 		layoutMode:             layoutMode,
 		hoveredTabIdx:          -1,
+		toolbar: toolbarState{
+			CenterPillX1:  -1,
+			CenterPillX2:  -1,
+			StatusBrandX1: -1,
+			StatusBrandX2: -1,
+		},
 		singleRepoMode:         singleRepoMode,
 		singleRepoPath:         singleRepoPath,
 		sidebarVisible:         true,
@@ -615,8 +631,15 @@ func NewApp(cfg *config.Config, initialRepoPath string) *App {
 	} else {
 		app.welcome.Active = true
 	}
+	app.lastTrackedView = app.activeViewCode()
 
 	return app
+}
+
+func (m *App) trackEvent(eventName string, params map[string]any) {
+	if m != nil && m.analytics != nil {
+		m.analytics.Track(eventName, params)
+	}
 }
 
 // SetShowWelcome explicitly toggles whether the Welcome / Intro launch screen is displayed.
@@ -646,6 +669,49 @@ func (m *App) mainAreaWidth() int {
 
 func (m *App) isHorizontalLayout() bool {
 	return m.layoutMode == "horizontal" || m.mainAreaWidth() < 96
+}
+
+func (m *App) isDetailPaneVisible() bool {
+	switch m.activeView {
+	case ViewCommits, ViewIssues, ViewPullRequests:
+		return !m.detailHidden
+	case ViewLocalChanges:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *App) setDetailHidden(hidden bool) {
+	m.detailHidden = hidden
+	if hidden {
+		if m.focus == FocusDetail || m.focus == FocusGHComment {
+			m.focus = FocusMain
+			m.ghInlineCommentInput.Blur()
+		}
+		m.resizingDetail = false
+		m.resizingCommitsSplit = false
+		m.resizingGHSplit = false
+	}
+}
+
+func (m *App) handleDetailHeaderControlAction(id string) bool {
+	switch id {
+	case "detail:toggle_layout":
+		m.toggleLayoutMode(true)
+		if m.layoutMode == "vertical" && m.mainAreaWidth() < 96 {
+			if m.lang == "ko" {
+				m.statusMsg = "터미널 폭이 좁아 가로 레이아웃을 유지합니다"
+			} else {
+				m.statusMsg = "Terminal too narrow for vertical split; keeping horizontal layout"
+			}
+		}
+		return true
+	case "detail:close":
+		m.setDetailHidden(true)
+		return true
+	}
+	return false
 }
 
 func (m *App) isAIDisabled() bool {
@@ -688,7 +754,7 @@ func (m *App) currentDiffWidth() int {
 		_, rightW := m.changesSplitWidths(mainW)
 		diffW = rightW - 2
 	case ViewCommits:
-		if !m.isHorizontalLayout() {
+		if !m.detailHidden && !m.isHorizontalLayout() {
 			_, rightW := m.commitsSplitWidths(mainW)
 			diffW = rightW - 2
 		}
@@ -813,6 +879,11 @@ func (m *App) activeRepoPath() string {
 
 // Init kicks off initial repository load, workspace repo discovery, and spinner tick.
 func (m *App) Init() tea.Cmd {
+	m.trackEvent("app_open", map[string]any{
+		"lang":        m.lang,
+		"theme":       m.theme.Name,
+		"single_repo": m.singleRepoMode,
+	})
 	cmds := []tea.Cmd{
 		m.spinner.Tick,
 		m.loadNearbyReposCmd(),
@@ -2519,6 +2590,15 @@ func (m *App) restoreRepoTabState(repoPath string) {
 }
 
 func (m *App) persistActiveViewState(save bool) {
+	viewName := m.activeViewCode()
+	if m.lastTrackedView != "" && m.lastTrackedView != viewName {
+		m.lastTrackedView = viewName
+		m.trackEvent("view_switch", map[string]any{
+			"view": viewName,
+		})
+	} else {
+		m.lastTrackedView = viewName
+	}
 	if m.cfg == nil {
 		return
 	}
@@ -2527,7 +2607,7 @@ func (m *App) persistActiveViewState(save bool) {
 	} else {
 		m.cfg.LastSidebarMode = "git"
 	}
-	m.cfg.LastActiveView = m.activeViewCode()
+	m.cfg.LastActiveView = viewName
 	m.saveCurrentRepoTabState()
 	if save {
 		_ = config.Save(m.cfg)
@@ -2668,7 +2748,7 @@ func (m *App) scrollToCommitHash(hash, refName string) tea.Cmd {
 	m.rebuildCommitVisualRows()
 	_, _, middleH, topH, _ := m.layout()
 	paneH := middleH
-	if m.isHorizontalLayout() {
+	if !m.detailHidden && m.isHorizontalLayout() {
 		paneH = topH
 	}
 	vis := m.visibleCommitsCount(paneH)
@@ -2927,7 +3007,9 @@ func (m *App) handleMainKey(key string) (tea.Model, tea.Cmd) {
 			m.commitsView.Cursor = len(m.commits) - 1
 			m.commitsView.SnapToCursor = true
 		case "enter":
-			m.focus = FocusDetail
+			if m.isDetailPaneVisible() {
+				m.focus = FocusDetail
+			}
 			return m, nil
 		}
 		if m.commitsView.Cursor != prev {
@@ -3308,9 +3390,9 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case ModalSettings:
 		switch key {
 		case "up", "k":
-			m.modal.SettingsCursor = clamp(m.modal.SettingsCursor-1, 0, 9)
+			m.modal.SettingsCursor = clamp(m.modal.SettingsCursor-1, 0, 10)
 		case "down", "j":
-			m.modal.SettingsCursor = clamp(m.modal.SettingsCursor+1, 0, 9)
+			m.modal.SettingsCursor = clamp(m.modal.SettingsCursor+1, 0, 10)
 		case "enter", " ":
 			return m, m.activateSettingsRow(m.modal.SettingsCursor)
 		}
@@ -3914,11 +3996,17 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // --- Modal shared submit helpers & mouse handling ---
 
 func (m *App) applyLangPicker(chosen LangOption) tea.Cmd {
+	prevLang := m.lang
 	if m.cfg != nil {
 		m.cfg.Language = chosen.Code
 		_ = config.Save(m.cfg)
 	}
 	m.SetLanguage(chosen.Code)
+	if m.lang != prevLang {
+		m.trackEvent("lang_change", map[string]any{
+			"lang": m.lang,
+		})
+	}
 	m.statusMsg = m.tr.WelcomeLanguage + ": " + LangNativeName(chosen.Code)
 	m.finishModalOrReturn()
 	return nil
@@ -3951,6 +4039,11 @@ func (m *App) applyThemePicker() tea.Cmd {
 	if m.cfg != nil {
 		m.cfg.Theme = chosen.Name
 		_ = config.Save(m.cfg)
+	}
+	if m.theme.Name != "" && (m.modal.ThemePrevName == "" || !strings.EqualFold(m.theme.Name, m.modal.ThemePrevName)) {
+		m.trackEvent("theme_change", map[string]any{
+			"theme": m.theme.Name,
+		})
 	}
 	m.finishModalOrReturn()
 	return nil
@@ -4713,10 +4806,10 @@ func (m *App) cycleWorkspaceFocus(dir int) tea.Cmd {
 		order = append(order, FocusSidebar)
 	}
 	order = append(order, FocusMain)
-	if m.activeView != ViewFiles {
+	if m.isDetailPaneVisible() {
 		order = append(order, FocusDetail)
 	}
-	if m.ghInlineCommentOpen && (m.activeView == ViewIssues || m.activeView == ViewPullRequests) {
+	if m.ghInlineCommentOpen && m.isDetailPaneVisible() && (m.activeView == ViewIssues || m.activeView == ViewPullRequests) {
 		order = append(order, FocusGHComment)
 	}
 	if m.isAIDrawerVisible() {
@@ -4903,7 +4996,7 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 	default:
 		if strings.HasPrefix(id, "settings:item:") {
 			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "settings:item:")); err == nil {
-				m.modal.SettingsCursor = clamp(idx, 0, 9)
+				m.modal.SettingsCursor = clamp(idx, 0, 10)
 				return m.activateSettingsRow(idx)
 			}
 		} else if strings.HasPrefix(id, "agent:pick:") {
@@ -5225,15 +5318,15 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			m.changesLeftWidth = clamp(msg.X-rightStartX, 18, max(18, mainW-25))
 			return m, nil
 		}
-		if m.resizingCommitsSplit && m.activeView == ViewCommits && !m.isHorizontalLayout() {
+		if m.resizingCommitsSplit && m.activeView == ViewCommits && !m.detailHidden && !m.isHorizontalLayout() {
 			m.commitsLeftWidth = clamp(msg.X-rightStartX, 24, max(24, mainW-25))
 			return m, nil
 		}
-		if m.resizingGHSplit && (m.activeView == ViewIssues || m.activeView == ViewPullRequests) && !m.isHorizontalLayout() {
+		if m.resizingGHSplit && (m.activeView == ViewIssues || m.activeView == ViewPullRequests) && !m.detailHidden && !m.isHorizontalLayout() {
 			m.ghListWidth = clamp(msg.X-rightStartX, 24, max(24, mainW-27))
 			return m, nil
 		}
-		if m.resizingDetail && middleH > 0 {
+		if m.resizingDetail && middleH > 0 && (m.activeView == ViewLocalChanges || !m.detailHidden) {
 			relY := msg.Y - m.contentTopY()
 			newDetailH := middleH - 1 - relY
 			pct := (newDetailH * 100) / middleH
@@ -5375,6 +5468,12 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if m.activeView == ViewCommits {
+				if m.detailHidden {
+					m.rebuildCommitVisualRows()
+					maxOff := max(0, len(m.commitsView.VisualRows)-middleH)
+					m.commitsView.Offset = clamp(m.commitsView.Offset+delta, 0, maxOff)
+					return m, nil
+				}
 				if m.isHorizontalLayout() {
 					if mainRelY < topH {
 						m.rebuildCommitVisualRows()
@@ -5396,6 +5495,15 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if m.activeView == ViewIssues || m.activeView == ViewPullRequests {
+				if m.detailHidden {
+					listH := max(1, middleH-2)
+					if m.activeView == ViewIssues {
+						m.issuesView.Offset = clamp(m.issuesView.Offset+delta, 0, max(0, len(m.filteredIssues())-listH))
+					} else {
+						m.prsView.Offset = clamp(m.prsView.Offset+delta, 0, max(0, len(m.filteredPRs())-listH))
+					}
+					return m, nil
+				}
 				if m.isHorizontalLayout() {
 					listH := max(1, topH-2)
 					if mainRelY < topH {
@@ -5487,6 +5595,11 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			return m, m.runToolbarAction(id)
 		}
 		return m, nil
+	}
+
+	if msg.Y == m.height-1 && m.toolbar.StatusBrandX1 >= 0 &&
+		msg.X >= m.toolbar.StatusBrandX1 && msg.X < m.toolbar.StatusBrandX2 {
+		return m, m.runToolbarAction("open_sparklegit_gh")
 	}
 
 	if m.isTabBarVisible() && (msg.Y == 3 || msg.Y == 4) {
@@ -5810,6 +5923,14 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	if m.detailHidden && (m.activeView == ViewCommits || m.activeView == ViewIssues || m.activeView == ViewPullRequests) {
+		m.focus = FocusMain
+		if m.activeView == ViewCommits {
+			return m, m.handleCommitsListClick(innerX, relY, effMainW, middleH, msg.X, msg.Y, middleH, topH, detailH)
+		}
+		return m, m.handleGHListClick(innerX, relY, effMainW, msg.X, msg.Y, middleH, topH, detailH)
+	}
+
 	if m.activeView == ViewCommits && !m.isHorizontalLayout() {
 		leftW, rightW := m.commitsSplitWidths(mainW)
 		if innerX == leftW {
@@ -5818,26 +5939,7 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		}
 		if innerX < leftW {
 			m.focus = FocusMain
-			if innerX == leftW-2 && middleH > 0 {
-				m.draggingScrollbar = "commits"
-				m.applyScrollbarDrag("commits", msg.Y, middleH, topH, detailH)
-				return m, nil
-			}
-			if innerX == leftW-1 {
-				return m, nil
-			}
-			if cmd, ok := m.hitTagOverflowDropdown(innerX, relY, msg.X, msg.Y); ok {
-				return m, cmd
-			}
-			m.rebuildCommitVisualRows()
-			vIdx := m.commitsView.Offset + relY
-			if vIdx >= 0 && vIdx < len(m.commitsView.VisualRows) {
-				cIdx := m.commitsView.VisualRows[vIdx].CommitIdx
-				if cIdx >= 0 && cIdx < len(m.commits) {
-					return m, m.handleCommitRowClick(cIdx)
-				}
-			}
-			return m, nil
+			return m, m.handleCommitsListClick(innerX, relY, leftW, middleH, msg.X, msg.Y, middleH, topH, detailH)
 		}
 		// Right Detail pane inside ViewCommits vertical split
 		m.focus = FocusDetail
@@ -5853,49 +5955,7 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		}
 		if innerX < leftW {
 			m.focus = FocusMain
-			if relY == 0 {
-				if cmd, ok := m.handleGHListHeaderClick(innerX, msg.X, msg.Y); ok {
-					return m, cmd
-				}
-				return m, nil
-			}
-			innerY := relY - 2
-			if innerY < 0 {
-				return m, nil
-			}
-			if innerX == leftW-2 {
-				if m.activeView == ViewIssues {
-					m.draggingScrollbar = "issues"
-					m.applyScrollbarDrag("issues", msg.Y, middleH, topH, detailH)
-				} else {
-					m.draggingScrollbar = "prs"
-					m.applyScrollbarDrag("prs", msg.Y, middleH, topH, detailH)
-				}
-				return m, nil
-			}
-			if innerX == leftW-1 {
-				return m, nil
-			}
-			if m.activeView == ViewIssues {
-				if cmd, ok := m.hitGHLabelBadge(false, innerX, relY, msg.X, msg.Y); ok {
-					return m, cmd
-				}
-				items := m.filteredIssues()
-				idx := m.issuesView.Offset + innerY
-				if idx >= 0 && idx < len(items) {
-					return m, m.handleIssueRowClick(idx, relY, innerX)
-				}
-			} else {
-				if cmd, ok := m.hitGHLabelBadge(true, innerX, relY, msg.X, msg.Y); ok {
-					return m, cmd
-				}
-				items := m.filteredPRs()
-				idx := m.prsView.Offset + innerY
-				if idx >= 0 && idx < len(items) {
-					return m, m.handlePRRowClick(idx, relY, innerX)
-				}
-			}
-			return m, nil
+			return m, m.handleGHListClick(innerX, relY, leftW, msg.X, msg.Y, middleH, topH, detailH)
 		}
 		m.focus = FocusDetail
 		detailInnerX := innerX - (leftW + 1)
@@ -5912,79 +5972,9 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		m.focus = FocusMain
 		switch m.activeView {
 		case ViewCommits:
-			if innerX == effMainW-2 && topH > 0 {
-				m.draggingScrollbar = "commits"
-				m.applyScrollbarDrag("commits", msg.Y, middleH, topH, detailH)
-				return m, nil
-			}
-			if innerX == effMainW-1 {
-				return m, nil
-			}
-			if cmd, ok := m.hitTagOverflowDropdown(innerX, relY, msg.X, msg.Y); ok {
-				return m, cmd
-			}
-			m.rebuildCommitVisualRows()
-			vIdx := m.commitsView.Offset + relY
-			if vIdx >= 0 && vIdx < len(m.commitsView.VisualRows) {
-				cIdx := m.commitsView.VisualRows[vIdx].CommitIdx
-				if cIdx >= 0 && cIdx < len(m.commits) {
-					return m, m.handleCommitRowClick(cIdx)
-				}
-			}
-		case ViewIssues:
-			if relY == 0 {
-				if cmd, ok := m.handleGHListHeaderClick(innerX, msg.X, msg.Y); ok {
-					return m, cmd
-				}
-				return m, nil
-			}
-			innerY := relY - 2
-			if innerY < 0 {
-				return m, nil
-			}
-			if innerX == effMainW-2 {
-				m.draggingScrollbar = "issues"
-				m.applyScrollbarDrag("issues", msg.Y, middleH, topH, detailH)
-				return m, nil
-			}
-			if innerX == effMainW-1 {
-				return m, nil
-			}
-			if cmd, ok := m.hitGHLabelBadge(false, innerX, relY, msg.X, msg.Y); ok {
-				return m, cmd
-			}
-			items := m.filteredIssues()
-			idx := m.issuesView.Offset + innerY
-			if idx >= 0 && idx < len(items) {
-				return m, m.handleIssueRowClick(idx, relY, innerX)
-			}
-		case ViewPullRequests:
-			if relY == 0 {
-				if cmd, ok := m.handleGHListHeaderClick(innerX, msg.X, msg.Y); ok {
-					return m, cmd
-				}
-				return m, nil
-			}
-			innerY := relY - 2
-			if innerY < 0 {
-				return m, nil
-			}
-			if innerX == effMainW-2 {
-				m.draggingScrollbar = "prs"
-				m.applyScrollbarDrag("prs", msg.Y, middleH, topH, detailH)
-				return m, nil
-			}
-			if innerX == effMainW-1 {
-				return m, nil
-			}
-			if cmd, ok := m.hitGHLabelBadge(true, innerX, relY, msg.X, msg.Y); ok {
-				return m, cmd
-			}
-			items := m.filteredPRs()
-			idx := m.prsView.Offset + innerY
-			if idx >= 0 && idx < len(items) {
-				return m, m.handlePRRowClick(idx, relY, innerX)
-			}
+			return m, m.handleCommitsListClick(innerX, relY, effMainW, topH, msg.X, msg.Y, middleH, topH, detailH)
+		case ViewIssues, ViewPullRequests:
+			return m, m.handleGHListClick(innerX, relY, effMainW, msg.X, msg.Y, middleH, topH, detailH)
 		case ViewLocalChanges:
 			leftW, _ := m.changesSplitWidths(effMainW)
 			// Vertical divider drag between Changed Files and Working Diff
@@ -6125,6 +6115,75 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *App) handleCommitsListClick(innerX, relY, paneW, paneH, screenX, mouseY, middleH, topH, detailH int) tea.Cmd {
+	if innerX == paneW-2 && paneH > 0 {
+		m.draggingScrollbar = "commits"
+		m.applyScrollbarDrag("commits", mouseY, middleH, topH, detailH)
+		return nil
+	}
+	if innerX == paneW-1 {
+		return nil
+	}
+	if cmd, ok := m.hitTagOverflowDropdown(innerX, relY, screenX, mouseY); ok {
+		return cmd
+	}
+	m.rebuildCommitVisualRows()
+	vIdx := m.commitsView.Offset + relY
+	if vIdx >= 0 && vIdx < len(m.commitsView.VisualRows) {
+		cIdx := m.commitsView.VisualRows[vIdx].CommitIdx
+		if cIdx >= 0 && cIdx < len(m.commits) {
+			return m.handleCommitRowClick(cIdx)
+		}
+	}
+	return nil
+}
+
+func (m *App) handleGHListClick(innerX, relY, paneW, screenX, mouseY, middleH, topH, detailH int) tea.Cmd {
+	if relY == 0 {
+		if cmd, ok := m.handleGHListHeaderClick(innerX, screenX, mouseY); ok {
+			return cmd
+		}
+		return nil
+	}
+	innerY := relY - 2
+	if innerY < 0 {
+		return nil
+	}
+	if innerX == paneW-2 {
+		if m.activeView == ViewIssues {
+			m.draggingScrollbar = "issues"
+			m.applyScrollbarDrag("issues", mouseY, middleH, topH, detailH)
+		} else {
+			m.draggingScrollbar = "prs"
+			m.applyScrollbarDrag("prs", mouseY, middleH, topH, detailH)
+		}
+		return nil
+	}
+	if innerX == paneW-1 {
+		return nil
+	}
+	if m.activeView == ViewIssues {
+		if cmd, ok := m.hitGHLabelBadge(false, innerX, relY, screenX, mouseY); ok {
+			return cmd
+		}
+		items := m.filteredIssues()
+		idx := m.issuesView.Offset + innerY
+		if idx >= 0 && idx < len(items) {
+			return m.handleIssueRowClick(idx, relY, innerX)
+		}
+		return nil
+	}
+	if cmd, ok := m.hitGHLabelBadge(true, innerX, relY, screenX, mouseY); ok {
+		return cmd
+	}
+	items := m.filteredPRs()
+	idx := m.prsView.Offset + innerY
+	if idx >= 0 && idx < len(items) {
+		return m.handlePRRowClick(idx, relY, innerX)
+	}
+	return nil
+}
+
 func (m *App) copyGHNumber(numStr string) tea.Cmd {
 	if numStr == "" {
 		return nil
@@ -6203,6 +6262,9 @@ func (m *App) handleGHDetailClick(detailInnerX, detailInnerY, paneW, screenX, mo
 		id := hitFromRegions(m.detail.GHHeaderHits, detailInnerX)
 		if strings.HasPrefix(id, "gh:copy_number:") {
 			return m.copyGHNumber(strings.TrimPrefix(id, "gh:copy_number:"))
+		}
+		if m.handleDetailHeaderControlAction(id) {
+			return nil
 		}
 		switch id {
 		case "gh:change_state":
@@ -6548,6 +6610,8 @@ func (m *App) handleCommitsDetailClick(detailInnerX, detailInnerY, paneW, mouseY
 			case "detail:ci":
 				m.detail.ActiveTab = DetailTabCI
 				return m.ensureSelectedCommitCheckRunsCmd()
+			case "detail:toggle_layout", "detail:close":
+				m.handleDetailHeaderControlAction(id)
 			}
 		}
 		return nil
@@ -6696,7 +6760,7 @@ func (m *App) applyScrollbarDrag(target string, mouseY, middleH, topH, detailH i
 		m.detail.DiffVP.SetYOffset((y * maxOff) / max(1, bodyH-1))
 	case "commits":
 		paneH := middleH
-		if m.isHorizontalLayout() {
+		if !m.detailHidden && m.isHorizontalLayout() {
 			paneH = topH
 		}
 		m.rebuildCommitVisualRows()
@@ -6730,7 +6794,7 @@ func (m *App) applyScrollbarDrag(target string, mouseY, middleH, topH, detailH i
 		}
 	case "prs":
 		paneH := middleH
-		if m.isHorizontalLayout() {
+		if !m.detailHidden && m.isHorizontalLayout() {
 			paneH = topH
 		}
 		listH := max(1, paneH-2)
@@ -6739,7 +6803,7 @@ func (m *App) applyScrollbarDrag(target string, mouseY, middleH, topH, detailH i
 		m.prsView.Offset = (y * maxOff) / max(1, listH-1)
 	case "issues":
 		paneH := middleH
-		if m.isHorizontalLayout() {
+		if !m.detailHidden && m.isHorizontalLayout() {
 			paneH = topH
 		}
 		listH := max(1, paneH-2)
@@ -6803,11 +6867,10 @@ func (m *App) handleRightClick(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		rightStartX = 1 + sidebarW + 1
 	}
 
-	// Toolbar SparkleGit badge right-click
-	if msg.Y == 1 {
-		if m.toolbar.hitToolbar(msg.X-1) == "open_sparklegit_gh" {
-			m.openBrandMenu()
-		}
+	// Status bar SparkleGit badge right-click
+	if msg.Y == m.height-1 && m.toolbar.StatusBrandX1 >= 0 &&
+		msg.X >= m.toolbar.StatusBrandX1 && msg.X < m.toolbar.StatusBrandX2 {
+		m.openBrandMenu()
 		return m, nil
 	}
 
@@ -6952,7 +7015,9 @@ func (m *App) handleRightClick(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	switch m.activeView {
 	case ViewCommits:
 		inCommitsRegion := false
-		if m.isHorizontalLayout() {
+		if m.detailHidden {
+			inCommitsRegion = true
+		} else if m.isHorizontalLayout() {
 			inCommitsRegion = relY < topH
 		} else {
 			leftW, _ := m.commitsSplitWidths(mainW)
@@ -7027,6 +7092,9 @@ func (m *App) runToolbarAction(id string) tea.Cmd {
 		if !m.sidebarVisible && m.focus == FocusSidebar {
 			m.focus = FocusMain
 		}
+		return nil
+	case "toolbar:show_detail":
+		m.setDetailHidden(false)
 		return nil
 	case "quick_launch":
 		return m.openQuickLaunchModal()
@@ -7177,8 +7245,41 @@ func (m *App) activateSettingsRow(idx int) tea.Cmd {
 		return m.toggleCompactTags()
 	case 9:
 		return m.toggleWordWrap()
+	case 10:
+		m.toggleTelemetry()
+		return nil
 	}
 	return nil
+}
+
+func (m *App) saveConfig() {
+	if m.cfg != nil {
+		_ = config.Save(m.cfg)
+	}
+}
+
+func (m *App) toggleTelemetry() {
+	next := !m.cfg.IsTelemetryEnabled()
+	if m.cfg != nil {
+		m.cfg.SetTelemetryEnabled(next)
+		m.saveConfig()
+	}
+	if m.analytics != nil {
+		m.analytics.SetEnabled(next)
+	}
+	if m.lang == "ko" {
+		if next {
+			m.statusMsg = "익명 사용 통계 수집이 켜졌습니다"
+		} else {
+			m.statusMsg = "익명 사용 통계 수집이 꺼졌습니다"
+		}
+		return
+	}
+	if next {
+		m.statusMsg = "Anonymous telemetry enabled"
+	} else {
+		m.statusMsg = "Anonymous telemetry disabled"
+	}
 }
 
 func (m *App) wordWrapLabel() string {
@@ -7544,7 +7645,11 @@ func (m *App) closeInlineGHComment(clear bool) {
 		m.ghInlineCommentTarget = 0
 	}
 	if m.focus == FocusGHComment {
-		m.focus = FocusDetail
+		if m.isDetailPaneVisible() {
+			m.focus = FocusDetail
+		} else {
+			m.focus = FocusMain
+		}
 	}
 }
 
@@ -7864,6 +7969,7 @@ func (m *App) openRepository(repoPath string) tea.Cmd {
 	}
 	m.resetRepoState()
 	m.restoreRepoTabState(repoPath)
+	m.lastTrackedView = m.activeViewCode()
 	m.restoreRepoAIState(repoPath)
 	token := ""
 	if m.cfg != nil {
@@ -7871,6 +7977,9 @@ func (m *App) openRepository(repoPath string) tea.Cmd {
 	}
 	m.gitClient = git.NewClient(repoPath, token)
 	m.persistActiveViewState(true)
+	m.trackEvent("repo_open", map[string]any{
+		"single_repo": m.singleRepoMode,
+	})
 	m.welcome.Active = false
 	m.focus = FocusMain
 	m.busy = true
@@ -8169,14 +8278,9 @@ func (m *App) loadCommitFileDiffCmd(hash, path string) tea.Cmd {
 }
 
 func (m *App) openBrandMenu() {
-	menuX := 14
-	for _, h := range m.toolbar.ToolbarHits {
-		if h.ID == "open_sparklegit_gh" {
-			menuX = 1 + h.X1
-			break
-		}
-	}
-	m.openContextMenu(menuX, 2, []contextMenuItem{
+	menuX := max(1, m.toolbar.StatusBrandX1)
+	menuY := max(2, m.height-5)
+	m.openContextMenu(menuX, menuY, []contextMenuItem{
 		{Label: "SparkleGit GitHub ↗", Action: "open_url", Payload: AppRepoURL},
 		{Label: "Lawnect Inc. ↗", Action: "open_url", Payload: AppCompanyURL},
 	})
@@ -9424,7 +9528,7 @@ func (m *App) View() (out string) {
 	}
 
 	effMainW := mainW
-	hasLeftHorizSplit := m.activeView == ViewLocalChanges || (m.isHorizontalLayout() && (m.activeView == ViewCommits || m.activeView == ViewIssues || m.activeView == ViewPullRequests))
+	hasLeftHorizSplit := m.activeView == ViewLocalChanges || (!m.detailHidden && m.isHorizontalLayout() && (m.activeView == ViewCommits || m.activeView == ViewIssues || m.activeView == ViewPullRequests))
 	hasOuterRightHorizSplit := hasLeftHorizSplit
 
 	var rightPane string
@@ -9442,7 +9546,9 @@ func (m *App) View() (out string) {
 			leftArea = strings.Join(rows, "\n")
 		}
 	case ViewCommits:
-		if m.isHorizontalLayout() {
+		if m.detailHidden {
+			leftArea = m.renderCommitsPane(effMainW, middleH)
+		} else if m.isHorizontalLayout() {
 			topMainStr := m.renderCommitsPane(effMainW, topH)
 			detailStr := m.renderDetailPane(effMainW, detailH)
 			hDivSt := borderSt
@@ -9464,7 +9570,13 @@ func (m *App) View() (out string) {
 			rightPane = lipgloss.JoinHorizontal(lipgloss.Top, leftStr, vSep, detailStr)
 		}
 	case ViewIssues, ViewPullRequests:
-		if m.isHorizontalLayout() {
+		if m.detailHidden {
+			if m.activeView == ViewIssues {
+				leftArea = m.renderIssuesPane(effMainW, middleH)
+			} else {
+				leftArea = m.renderPRsPane(effMainW, middleH)
+			}
+		} else if m.isHorizontalLayout() {
 			var topMainStr, detailStr string
 			if m.activeView == ViewIssues {
 				topMainStr = m.renderIssuesPane(effMainW, topH)
@@ -9870,7 +9982,11 @@ func (m *App) maybeOpenHoverLabelDropdown(mouseX, mouseY, mainW, rightStartX, to
 	innerX := mouseX - rightStartX
 	relY := mouseY - topY
 	effMainW := mainW
-	if m.isHorizontalLayout() {
+	if m.detailHidden {
+		if relY < 2 || innerX < 0 || innerX >= effMainW {
+			return
+		}
+	} else if m.isHorizontalLayout() {
 		if relY < 2 || relY >= topH || innerX < 0 || innerX >= effMainW {
 			return
 		}
@@ -9934,7 +10050,11 @@ func (m *App) maybeOpenHoverTagDropdown(mouseX, mouseY, mainW, rightStartX, topH
 	}
 	innerX := mouseX - rightStartX
 	relY := mouseY - topY
-	if m.isHorizontalLayout() {
+	if m.detailHidden {
+		if relY < 0 || innerX < 0 || innerX >= mainW {
+			return
+		}
+	} else if m.isHorizontalLayout() {
 		if relY < 0 || relY >= topH || innerX < 0 || innerX >= mainW {
 			return
 		}
@@ -9980,6 +10100,21 @@ func (m *App) tooltipTextForAction(id string) string {
 		return "Welcome"
 	case "open_sparklegit_gh":
 		return "SparkleGit · Lawnect Inc."
+	case "detail:toggle_layout":
+		if ko {
+			return "가로/세로 레이아웃 전환"
+		}
+		return "Toggle Horizontal/Vertical Layout"
+	case "detail:close":
+		if ko {
+			return "상세 패널 닫기"
+		}
+		return "Close Detail Panel"
+	case "toolbar:show_detail":
+		if ko {
+			return "상세 패널 열기"
+		}
+		return "Show Detail Panel"
 	case "ai_helper:close":
 		if ko {
 			return "닫기 [Esc]"
@@ -10205,7 +10340,11 @@ func (m *App) dwellRowAtScreenPos(mouseX, mouseY, mainW, rightStartX, topH int) 
 		}
 		innerX := mouseX - rightStartX
 		relY := mouseY - topY
-		if m.isHorizontalLayout() {
+		if m.detailHidden {
+			if relY < 2 || innerX < 0 || innerX >= mainW-2 {
+				return "", -1, ""
+			}
+		} else if m.isHorizontalLayout() {
 			if relY < 2 || relY >= topH || innerX < 0 || innerX >= mainW-2 {
 				return "", -1, ""
 			}
@@ -10244,7 +10383,11 @@ func (m *App) commitIdxAtScreenPos(mouseX, mouseY, mainW, rightStartX, topH int)
 	innerX := mouseX - rightStartX
 	relY := mouseY - topY
 	effMainW := mainW
-	if m.isHorizontalLayout() {
+	if m.detailHidden {
+		if relY < 0 || innerX < 0 || innerX >= effMainW-2 {
+			return -1
+		}
+	} else if m.isHorizontalLayout() {
 		if relY < 0 || relY >= topH || innerX < 0 || innerX >= effMainW-2 {
 			return -1
 		}
@@ -10310,6 +10453,15 @@ func (m *App) computeImmediateHoverTooltip(mouseX, mouseY, sidebarW, mainW, righ
 			return makeTip(m.tooltipTextForAction(id))
 		}
 		return tooltipState{}
+	}
+	if mouseY == m.height-1 && m.toolbar.StatusBrandX1 >= 0 &&
+		mouseX >= m.toolbar.StatusBrandX1 && mouseX < m.toolbar.StatusBrandX2 {
+		return tooltipState{
+			Active: true,
+			X:      mouseX,
+			Y:      max(0, mouseY-1),
+			Text:   m.tooltipTextForAction("open_sparklegit_gh"),
+		}
 	}
 	if m.isTabBarVisible() && (mouseY == 3 || mouseY == 4) {
 		if id := m.toolbar.hitTab(mouseX - 1); id == "tab:add" || strings.HasPrefix(id, "tab_close:") {
@@ -10408,7 +10560,11 @@ func (m *App) computeImmediateHoverTooltip(mouseX, mouseY, sidebarW, mainW, righ
 	case ViewCommits:
 		inDetail := false
 		detailInnerX, detailInnerY := -1, -1
-		if m.isHorizontalLayout() {
+		if m.detailHidden {
+			if relY < 0 || innerX < 0 || innerX >= effMainW {
+				return tooltipState{}
+			}
+		} else if m.isHorizontalLayout() {
 			if relY > topH && innerX >= 0 && innerX < effMainW {
 				inDetail = true
 				detailInnerX = innerX
@@ -10427,6 +10583,12 @@ func (m *App) computeImmediateHoverTooltip(mouseX, mouseY, sidebarW, mainW, righ
 			}
 		}
 		if inDetail {
+			if detailInnerY == 0 {
+				if id := m.detail.hitTab(detailInnerX); id != "" {
+					return makeTip(m.tooltipTextForAction(id))
+				}
+				return tooltipState{}
+			}
 			if m.detail.ActiveTab == DetailTabCI && detailInnerY >= 2 {
 				bodyRelY := detailInnerY - 2
 				if bodyRelY >= 0 && bodyRelY < len(m.detail.CIRowHits) {
@@ -10518,7 +10680,20 @@ func (m *App) computeImmediateHoverTooltip(mouseX, mouseY, sidebarW, mainW, righ
 			return tooltipState{}
 		}
 		detailInnerX, detailInnerY, detailPaneW := -1, -1, 0
-		if m.isHorizontalLayout() {
+		if m.detailHidden {
+			if relY == 0 {
+				hits := m.issuesView.HeaderHits
+				if m.activeView == ViewPullRequests {
+					hits = m.prsView.HeaderHits
+				}
+				return headerTipFor(hits, innerX)
+			}
+			if relY >= 2 {
+				if tip := listMetaTipFor(relY); tip.Active {
+					return tip
+				}
+			}
+		} else if m.isHorizontalLayout() {
 			if relY == 0 {
 				hits := m.issuesView.HeaderHits
 				if m.activeView == ViewPullRequests {
@@ -10800,11 +10975,31 @@ func (m *App) renderStatusBar(width int) string {
 }
 
 func (m *App) renderStatusBarLeft(width int, okPrefix string) string {
+	m.toolbar.StatusBrandX1 = -1
+	m.toolbar.StatusBrandX2 = -1
 	maxLeft := max(1, width-2)
+
+	brandPrefix := ""
+	brandW := 0
+	if width >= 48 {
+		candidate := surfaceStyle(ColorText, ColorBg).Render(" ") +
+			surfaceStyle(ColorBlue, ColorBg).Bold(true).Render("✦") +
+			surfaceStyle(ColorTextBright, ColorBg).Bold(true).Render(" SparkleGit") +
+			surfaceStyle(ColorTextMuted, ColorBg).Render(" "+AppVersion)
+		cw := lipgloss.Width(candidate)
+		if maxLeft-cw >= 8 {
+			brandPrefix = candidate
+			brandW = cw
+			m.toolbar.StatusBrandX1 = 1
+			m.toolbar.StatusBrandX2 = brandW
+		}
+	}
+
+	availLeft := max(0, maxLeft-brandW)
 	if m.statusErr != "" {
 		cleanErr := strings.Join(strings.Fields(m.statusErr), " ")
-		msg := truncateText(" ✗ "+cleanErr, maxLeft)
-		return surfaceStyle(ColorRed, ColorBg).Bold(true).Render(msg)
+		msg := truncateText(" ✗ "+cleanErr, availLeft)
+		return brandPrefix + surfaceStyle(ColorRed, ColorBg).Bold(true).Render(msg)
 	}
 	cleanMsg := strings.Join(strings.Fields(m.statusMsg), " ")
 	prefix := okPrefix
@@ -10812,8 +11007,12 @@ func (m *App) renderStatusBarLeft(width int, okPrefix string) string {
 		prefix = " " + m.spinner.View() + " "
 	}
 	prefixW := lipgloss.Width(prefix)
-	availMsg := max(0, maxLeft-prefixW)
-	return surfaceStyle(ColorGreen, ColorBg).Bold(true).Render(prefix) +
+	availMsg := max(0, availLeft-prefixW)
+	prefixRendered := surfaceStyle(ColorGreen, ColorBg).Bold(true).Render(prefix)
+	if m.busy {
+		prefixRendered = paintSolidBg(prefixRendered, ColorBg)
+	}
+	return brandPrefix + prefixRendered +
 		surfaceStyle(ColorTextMuted, ColorBg).Render(truncateText(cleanMsg, availMsg))
 }
 

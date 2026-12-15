@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -57,6 +58,8 @@ type Config struct {
 	AIAgent             string            `json:"ai_agent,omitempty"`
 	AIModel             string            `json:"ai_model,omitempty"`
 	AIAutoMode          bool              `json:"ai_auto_mode,omitempty"`
+	TelemetryEnabled    *bool             `json:"telemetry_enabled,omitempty"`
+	TelemetryClientID   string            `json:"telemetry_client_id,omitempty"`
 }
 
 // ConfigDir returns the directory where sparklegit stores its configuration.
@@ -304,6 +307,51 @@ func (c *Config) TogglePinnedRepo(path string) bool {
 // SPARKLEGIT_GITHUB_CLIENT_ID environment variable, or an empty string if unset.
 func DefaultClientID() string {
 	return strings.TrimSpace(os.Getenv("SPARKLEGIT_GITHUB_CLIENT_ID"))
+}
+
+// IsTelemetryEnabled reports whether anonymous telemetry is enabled.
+// Env vars DO_NOT_TRACK and SPARKLEGIT_NO_TELEMETRY ("1" or "true") take
+// precedence; otherwise telemetry defaults to true when unset (nil).
+func (c *Config) IsTelemetryEnabled() bool {
+	if isEnvOptOut("DO_NOT_TRACK") || isEnvOptOut("SPARKLEGIT_NO_TELEMETRY") {
+		return false
+	}
+	if c == nil || c.TelemetryEnabled == nil {
+		return true
+	}
+	return *c.TelemetryEnabled
+}
+
+// SetTelemetryEnabled explicitly enables or disables telemetry in the config.
+func (c *Config) SetTelemetryEnabled(enabled bool) {
+	if c == nil {
+		return
+	}
+	c.TelemetryEnabled = &enabled
+}
+
+// EnsureTelemetryClientID returns the persisted anonymous UUID v4 client ID,
+// generating and storing a new RFC 4122 UUID v4 if none is set.
+func (c *Config) EnsureTelemetryClientID() string {
+	if c == nil {
+		return ""
+	}
+	if c.TelemetryClientID != "" {
+		return c.TelemetryClientID
+	}
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return ""
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	c.TelemetryClientID = fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	return c.TelemetryClientID
+}
+
+func isEnvOptOut(key string) bool {
+	val := strings.TrimSpace(os.Getenv(key))
+	return val == "1" || strings.EqualFold(val, "true")
 }
 
 var readMacOSLanguage = defaultReadMacOSLanguage

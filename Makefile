@@ -2,11 +2,24 @@ BINARY := skg
 BUILD_DIR := bin
 INSTALL_DIR ?= $(HOME)/.local/bin
 
+-include .env
+
+GA_MEASUREMENT_ID ?=
+GA_API_SECRET ?=
+LDFLAGS ?=
+
+ifneq ($(GA_MEASUREMENT_ID),)
+override LDFLAGS += -X github.com/papership/sparklegit/internal/analytics.DefaultMeasurementID=$(GA_MEASUREMENT_ID)
+endif
+ifneq ($(GA_API_SECRET),)
+override LDFLAGS += -X github.com/papership/sparklegit/internal/analytics.DefaultAPISecret=$(GA_API_SECRET)
+endif
+
 .PHONY: build run test vet clean install
 
 build:
 	@mkdir -p $(BUILD_DIR)
-	go build -o $(BUILD_DIR)/$(BINARY) ./cmd/sparklegit
+	go build $(if $(strip $(LDFLAGS)),-ldflags "$(strip $(LDFLAGS))",) -o $(BUILD_DIR)/$(BINARY) ./cmd/sparklegit
 	@ln -sf $(BINARY) $(BUILD_DIR)/sparklegit
 
 run: build

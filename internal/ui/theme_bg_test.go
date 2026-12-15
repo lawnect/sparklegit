@@ -513,6 +513,14 @@ func TestAllComponentsOpaqueLightNoBlackHoles(t *testing.T) {
 	check("ViewIssues(no_remote)")
 	app.activeView = ViewPullRequests
 	check("ViewPullRequests(no_remote)")
+	app.detailHidden = true
+	app.activeView = ViewCommits
+	check("ViewCommits(detail_hidden)")
+	app.activeView = ViewIssues
+	check("ViewIssues(detail_hidden)")
+	app.activeView = ViewPullRequests
+	check("ViewPullRequests(detail_hidden)")
+	app.detailHidden = false
 	app.activeView = ViewCommits
 
 	// Star Banner overlay
@@ -820,6 +828,10 @@ func TestConfirmModalButtonOrderAndKeys(t *testing.T) {
 }
 
 func TestSBSDiffNavigationAndStageAndBrandMenu(t *testing.T) {
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prevProfile)
+
 	app := makeTestApp()
 	app.SetTransparent(false)
 	app.SetTheme("sparkle-light")
@@ -833,32 +845,40 @@ func TestSBSDiffNavigationAndStageAndBrandMenu(t *testing.T) {
 		t.Fatalf("expected sidebar sync bar to display 페치 in Korean")
 	}
 
-	// 2. SparkleGit brand pill left-click, right-click, and hover tooltip
-	var brandHit hitRegion
+	// 2. SparkleGit brand badge in bottom-left status bar: rendering, hover tooltip, left-click, right-click, and solid bg
+	brandView := app.View()
+	assertNoMissingBg(t, "StatusBrandBadge", brandView)
 	for _, h := range app.toolbar.ToolbarHits {
 		if h.ID == "open_sparklegit_gh" {
-			brandHit = h
-			break
+			t.Fatalf("did not expect open_sparklegit_gh hit region in top toolbar")
 		}
 	}
-	if brandHit.ID == "" {
-		t.Fatalf("expected open_sparklegit_gh hit region in toolbar")
+	if app.toolbar.StatusBrandX1 != 1 || app.toolbar.StatusBrandX2 <= app.toolbar.StatusBrandX1 {
+		t.Fatalf("expected valid StatusBrandX1/X2 on status bar, got %d..%d", app.toolbar.StatusBrandX1, app.toolbar.StatusBrandX2)
 	}
-	tip := app.tooltipForPos(1+brandHit.X1, 1)
-	if !tip.Active || tip.Text != "SparkleGit · Lawnect Inc." {
-		t.Fatalf("unexpected brand hover tooltip: %+v", tip)
+	statusY := app.height - 1
+	tip := app.tooltipForPos(app.toolbar.StatusBrandX1, statusY)
+	if !tip.Active || tip.Text != "SparkleGit · Lawnect Inc." || tip.Y != statusY-1 {
+		t.Fatalf("unexpected status brand hover tooltip: %+v (want Y=%d)", tip, statusY-1)
 	}
-	app.Update(tea.MouseMsg{X: 1 + brandHit.X1, Y: 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	app.Update(tea.MouseMsg{X: app.toolbar.StatusBrandX1, Y: statusY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	if !app.contextMenu.Open || len(app.contextMenu.Items) != 2 {
-		t.Fatalf("expected 2-item context menu on brand left-click, got open=%v items=%+v", app.contextMenu.Open, app.contextMenu.Items)
+		t.Fatalf("expected 2-item context menu on status brand left-click, got open=%v items=%+v", app.contextMenu.Open, app.contextMenu.Items)
+	}
+	if app.contextMenu.Y != max(2, app.height-5) || app.contextMenu.X != max(1, app.toolbar.StatusBrandX1) {
+		t.Fatalf("expected brand menu positioned above status bar at (%d,%d), got (%d,%d)", max(1, app.toolbar.StatusBrandX1), max(2, app.height-5), app.contextMenu.X, app.contextMenu.Y)
 	}
 	if app.contextMenu.Items[0].Payload != AppRepoURL || app.contextMenu.Items[1].Payload != AppCompanyURL {
 		t.Fatalf("unexpected brand context menu items: %+v", app.contextMenu.Items)
 	}
+	assertNoMissingBg(t, "StatusBrandMenuOpen", app.View())
 	app.closeContextMenu()
-	app.Update(tea.MouseMsg{X: 1 + brandHit.X1, Y: 1, Action: tea.MouseActionPress, Button: tea.MouseButtonRight})
+	app.Update(tea.MouseMsg{X: app.toolbar.StatusBrandX1, Y: statusY, Action: tea.MouseActionPress, Button: tea.MouseButtonRight})
 	if !app.contextMenu.Open || len(app.contextMenu.Items) != 2 {
-		t.Fatalf("expected 2-item context menu on brand right-click, got open=%v items=%+v", app.contextMenu.Open, app.contextMenu.Items)
+		t.Fatalf("expected 2-item context menu on status brand right-click, got open=%v items=%+v", app.contextMenu.Open, app.contextMenu.Items)
+	}
+	if app.contextMenu.Y != max(2, app.height-5) {
+		t.Fatalf("expected right-click brand menu above status bar at Y=%d, got %d", max(2, app.height-5), app.contextMenu.Y)
 	}
 	app.closeContextMenu()
 
@@ -1442,17 +1462,22 @@ func TestAIChatHistoryDropdownPersistenceProviderBadgeAndStationarySidebar(t *te
 	// 2. Empty history dropdown renders cleanly with zero black holes
 	app.openAIHelperPanel()
 	_ = app.View()
-	var histHit, provHit modalHit
+	var histHit, provHit, toggleHit modalHit
 	for _, h := range app.aiChat.PaneRelHits {
 		switch h.ID {
 		case "ai_helper:history":
 			histHit = h
 		case "ai_helper:provider":
 			provHit = h
+		case "ai_helper:toggle_auto":
+			toggleHit = h
 		}
 	}
-	if histHit.ID == "" || provHit.ID == "" {
-		t.Fatalf("expected ai_helper:history and ai_helper:provider hit regions, got %+v", app.aiChat.PaneRelHits)
+	if histHit.ID == "" || provHit.ID == "" || toggleHit.ID == "" {
+		t.Fatalf("expected ai_helper:history, ai_helper:provider, and ai_helper:toggle_auto hit regions, got %+v", app.aiChat.PaneRelHits)
+	}
+	if provHit.Y != toggleHit.Y || provHit.Y <= 0 || provHit.X2 > toggleHit.X1 {
+		t.Fatalf("expected ai_helper:provider on footer row left of ai_helper:toggle_auto: prov=%+v toggle=%+v", provHit, toggleHit)
 	}
 	if tip := app.tooltipForPos(app.aiChat.ScreenX+histHit.X1, app.aiChat.ScreenY+histHit.Y); !tip.Active || tip.Text != "대화 기록" {
 		t.Fatalf("unexpected history tooltip: %+v", tip)
@@ -1531,12 +1556,17 @@ func TestAIChatHistoryDropdownPersistenceProviderBadgeAndStationarySidebar(t *te
 
 	// Clicking provider badge opens ModalAgentPicker
 	_ = app2.View()
-	var provHit2 modalHit
+	var provHit2, toggleHit2 modalHit
 	for _, h := range app2.aiChat.PaneRelHits {
-		if h.ID == "ai_helper:provider" {
+		switch h.ID {
+		case "ai_helper:provider":
 			provHit2 = h
-			break
+		case "ai_helper:toggle_auto":
+			toggleHit2 = h
 		}
+	}
+	if provHit2.ID == "" || toggleHit2.ID == "" || provHit2.Y != toggleHit2.Y || provHit2.X2 > toggleHit2.X1 {
+		t.Fatalf("expected ai_helper:provider on same row left of ai_helper:toggle_auto: prov=%+v toggle=%+v", provHit2, toggleHit2)
 	}
 	app2.Update(tea.MouseMsg{X: app2.aiChat.ScreenX + provHit2.X1, Y: app2.aiChat.ScreenY + provHit2.Y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	if app2.modal.Kind != ModalAgentPicker {

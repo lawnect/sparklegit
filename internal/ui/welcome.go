@@ -1133,6 +1133,9 @@ func (m *App) handleWelcomeMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			case "welcome:footer_company":
 				m.openExternalURL(AppCompanyURL)
 				return m, nil
+			case "welcome:toggle_telemetry":
+				m.toggleTelemetry()
+				return m, nil
 			case "browse":
 				m.welcome.BrowseCursor = h.Index
 				return m, m.activateBrowseEntry(h.Index)
@@ -1242,9 +1245,9 @@ func (m *App) renderWelcomeScreen() string {
 		)
 	}
 
-	frameH := clamp(h-1-len(headerLines)-2, 13, 24)
+	frameH := clamp(h-1-len(headerLines)-3, 13, 24)
 	if useBigLogo {
-		frameH = clamp(h-1-len(headerLines)-2, 13, 22)
+		frameH = clamp(h-1-len(headerLines)-3, 13, 22)
 	}
 	innerH := frameH - 2
 	totalContentH := len(headerLines) + frameH
@@ -1320,18 +1323,65 @@ func (m *App) renderWelcomeScreen() string {
 		)
 	}
 	canvasH := max(1, h-1)
+	var telFullTxt string
+	telemetryEnabled := m.cfg.IsTelemetryEnabled()
+	if m.lang == "ko" {
+		if telemetryEnabled {
+			telFullTxt = "익명 이용 통계 ☑"
+		} else {
+			telFullTxt = "익명 이용 통계 ☐"
+		}
+	} else {
+		if telemetryEnabled {
+			telFullTxt = "Anonymous usage stats ☑"
+		} else {
+			telFullTxt = "Anonymous usage stats ☐"
+		}
+	}
+	telAvailW := max(12, min(containerW-4, w-2))
+	telemetryLine := ""
+	telActionX1, telActionX2 := -1, -1
+	if w >= 24 && lipgloss.Width(telFullTxt) <= telAvailW {
+		telW := lipgloss.Width(telFullTxt)
+		padL := max(0, (containerW-telW)/2)
+		padR := max(0, containerW-telW-padL)
+		dimSt := surfaceStyle(ColorTextDim, ColorBg)
+		telemetryLine = dimSt.Render(strings.Repeat(" ", padL)) +
+			dimSt.Render(telFullTxt) +
+			dimSt.Render(strings.Repeat(" ", padR))
+		telActionX1 = padX + padL
+		telActionX2 = telActionX1 + telW
+	} else if w >= 24 && telAvailW >= 12 {
+		telemetryLine = placeCenter(
+			surfaceStyle(ColorTextDim, ColorBg).Render(truncateText(telFullTxt, telAvailW)),
+			containerW,
+		)
+	}
+
+	baseRows := padTop + len(headerLines) + len(frameRows)
 	footerY := -1
-	if padTop+len(headerLines)+len(frameRows)+2 <= canvasH {
-		footerY = padTop + len(headerLines) + len(frameRows) + 1
-		body += "\n" + padSurface("", containerW, ColorBg) + "\n" + footerLine
-	} else if padTop+len(headerLines)+len(frameRows)+1 <= canvasH {
-		footerY = padTop + len(headerLines) + len(frameRows)
+	telemetryY := -1
+	if telemetryLine != "" && baseRows+3 <= canvasH {
+		footerY = baseRows + 1
+		telemetryY = baseRows + 2
+		body += "\n" + padSurface("", containerW, ColorBg) + "\n" + footerLine + "\n" + telemetryLine
+	} else if telemetryLine != "" && baseRows+2 <= canvasH {
+		footerY = baseRows
+		telemetryY = baseRows + 1
+		body += "\n" + footerLine + "\n" + telemetryLine
+	} else if baseRows+1 <= canvasH {
+		footerY = baseRows
 		body += "\n" + footerLine
 	}
 	if footerY >= 0 && footerY < canvasH && footerGHX1 >= 0 {
 		m.welcome.Hits = append(m.welcome.Hits,
 			welcomeHit{X1: footerGHX1, X2: footerGHX2, Y: footerY, Kind: "welcome:footer_gh"},
 			welcomeHit{X1: footerCompX1, X2: footerCompX2, Y: footerY, Kind: "welcome:footer_company"},
+		)
+	}
+	if telemetryY >= 0 && telemetryY < canvasH && telActionX1 >= 0 {
+		m.welcome.Hits = append(m.welcome.Hits,
+			welcomeHit{X1: telActionX1, X2: telActionX2, Y: telemetryY, Kind: "welcome:toggle_telemetry"},
 		)
 	}
 

@@ -152,7 +152,7 @@ func (m *App) currentCommitsPaneWidth() int {
 		return m.commitsView.LastPaneW
 	}
 	_, mainW, _, _, _ := m.layout()
-	if m.isHorizontalLayout() {
+	if m.detailHidden || m.isHorizontalLayout() {
 		return mainW
 	}
 	leftW, _ := m.commitsSplitWidths(mainW)

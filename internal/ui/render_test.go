@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1727,21 +1729,43 @@ func TestWordWrapSettingToolbarBrandAndGHHeaders(t *testing.T) {
 		t.Fatalf("expected wordWrap=true by default")
 	}
 
-	// 1. Toolbar brand+version pill
+	// 1. Bottom-left status bar brand+version badge (removed from top toolbar)
 	out := ansi.Strip(app.View())
-	if !strings.Contains(out, "✦ SparkleGit "+AppVersion) {
-		t.Fatalf("expected brand+version pill in toolbar")
+	lines := strings.Split(out, "\n")
+	if len(lines) < 3 {
+		t.Fatalf("expected rendered view lines, got %d", len(lines))
 	}
-	foundBrandHit := false
+	if strings.Contains(lines[1], "✦ SparkleGit "+AppVersion) {
+		t.Fatalf("did not expect brand+version badge in top toolbar row: %q", lines[1])
+	}
 	for _, h := range app.toolbar.ToolbarHits {
 		if h.ID == "open_sparklegit_gh" {
-			foundBrandHit = true
-			break
+			t.Fatalf("did not expect open_sparklegit_gh hit region in ToolbarHits")
 		}
 	}
-	if !foundBrandHit {
-		t.Fatalf("expected open_sparklegit_gh hit region in ToolbarHits")
+	statusLine := lines[len(lines)-1]
+	brandText := "✦ SparkleGit " + AppVersion
+	brandIdx := strings.Index(statusLine, brandText)
+	dotIdx := strings.Index(statusLine, "●")
+	if brandIdx < 0 || dotIdx < 0 || brandIdx >= dotIdx {
+		t.Fatalf("expected %q before '●' in bottom status bar, got %q", brandText, statusLine)
 	}
+	if app.toolbar.StatusBrandX1 != 1 || app.toolbar.StatusBrandX2 <= app.toolbar.StatusBrandX1 {
+		t.Fatalf("unexpected StatusBrandX1/X2: %d..%d", app.toolbar.StatusBrandX1, app.toolbar.StatusBrandX2)
+	}
+	if got := ansi.Cut(statusLine, app.toolbar.StatusBrandX1, app.toolbar.StatusBrandX2); got != brandText {
+		t.Fatalf("expected status brand slice %q, got %q", brandText, got)
+	}
+	// Narrow width (< 48) omits brand prefix and resets StatusBrandX1/X2
+	app.Update(tea.WindowSizeMsg{Width: 44, Height: 32})
+	narrowOut := ansi.Strip(app.View())
+	if strings.Contains(narrowOut, brandText) {
+		t.Fatalf("did not expect brand prefix at narrow width 44")
+	}
+	if app.toolbar.StatusBrandX1 != -1 || app.toolbar.StatusBrandX2 != -1 {
+		t.Fatalf("expected StatusBrandX1/X2 reset to -1 at narrow width, got %d..%d", app.toolbar.StatusBrandX1, app.toolbar.StatusBrandX2)
+	}
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 32})
 
 	// 2. colorizeDiff + file preview + SideBySideDiff wrap vs truncate
 	longDiff := "diff --git a/a.go b/a.go\n@@ -1,1 +1,1 @@\n-아주 긴 한글 삭제 라인이 여러 줄로 줄바꿈되어야 합니다 OLDEND\n+아주 긴 한글 추가 라인이 여러 줄로 줄바꿈되어야 합니다 NEWEND\n"
@@ -3182,15 +3206,20 @@ func TestAIHelperInlineApprovalCardsAndAutoRunToggle(t *testing.T) {
 	}
 
 	// Click toggle_auto hit region -> switches to ☑ 자동 실행
-	var toggleHit modalHit
+	var toggleHit, provHit modalHit
 	for _, h := range app.aiChat.PaneRelHits {
-		if h.ID == "ai_helper:toggle_auto" {
+		switch h.ID {
+		case "ai_helper:toggle_auto":
 			toggleHit = h
-			break
+		case "ai_helper:provider":
+			provHit = h
 		}
 	}
-	if toggleHit.ID == "" {
-		t.Fatalf("expected ai_helper:toggle_auto hit region")
+	if toggleHit.ID == "" || provHit.ID == "" {
+		t.Fatalf("expected ai_helper:toggle_auto and ai_helper:provider hit regions, got %+v", app.aiChat.PaneRelHits)
+	}
+	if provHit.Y != toggleHit.Y || provHit.Y <= 0 || provHit.X2 > toggleHit.X1 {
+		t.Fatalf("expected ai_helper:provider on same row left of ai_helper:toggle_auto: prov=%+v toggle=%+v", provHit, toggleHit)
 	}
 	app.handleAIPanelClick(toggleHit.X1, toggleHit.Y, app.aiChat.PaneW, app.aiChat.ScreenY+toggleHit.Y, 30)
 	if !app.cfg.AIAutoMode {
@@ -3572,10 +3601,41 @@ func TestSingleRepoFocusedLaunchMode(t *testing.T) {
 		t.Fatalf("did not expect multi-tab repo names rendered in singleRepoMode:\n%s", stripped)
 	}
 	if !strings.Contains(stripped, filepath.Base(focused)) {
-		t.Fatalf("expected focused repo name in centered toolbar pill:\n%s", stripped)
+		t.Fatalf("expected focused repo name in left-aligned toolbar pill:\n%s", stripped)
 	}
 	if len(app.toolbar.TabHits) != 0 {
 		t.Fatalf("expected no TabHits when tab bar is hidden, got %+v", app.toolbar.TabHits)
+	}
+
+	var leftMaxX2 int
+	for _, h := range app.toolbar.ToolbarHits {
+		if h.ID == "toggle_sidebar" || h.ID == "toolbar:home" || h.ID == "quick_launch" {
+			if h.X2 > leftMaxX2 {
+				leftMaxX2 = h.X2
+			}
+		}
+	}
+	if leftMaxX2 <= 0 {
+		t.Fatalf("expected left toolbar button hits, got %+v", app.toolbar.ToolbarHits)
+	}
+	singlePillX1, singlePillX2 := app.toolbar.CenterPillX1, app.toolbar.CenterPillX2
+	if singlePillX1 != leftMaxX2+1 {
+		t.Fatalf("expected singleRepoMode repo pill left-aligned right after left buttons (%d), got CenterPillX1=%d", leftMaxX2+1, singlePillX1)
+	}
+	if singlePillX1 >= (app.width-2)/3 {
+		t.Fatalf("expected singleRepoMode CenterPillX1=%d significantly left of center (width=%d)", singlePillX1, app.width)
+	}
+	singleLines := strings.Split(stripped, "\n")
+	if ansi.Cut(singleLines[0], 1+singlePillX1, 2+singlePillX1) != "┬" || ansi.Cut(singleLines[0], 1+singlePillX2, 2+singlePillX2) != "┬" {
+		t.Fatalf("expected top border '┬' junctions aligned with singleRepoMode pill at %d,%d: %q", 1+singlePillX1, 1+singlePillX2, singleLines[0])
+	}
+	if ansi.Cut(singleLines[1], 1+singlePillX1, 2+singlePillX1) != "│" || ansi.Cut(singleLines[1], 1+singlePillX2, 2+singlePillX2) != "│" {
+		t.Fatalf("expected toolbar '│' walls aligned with singleRepoMode pill at %d,%d: %q", 1+singlePillX1, 1+singlePillX2, singleLines[1])
+	}
+	divCh1 := ansi.Cut(singleLines[2], 1+singlePillX1, 2+singlePillX1)
+	divCh2 := ansi.Cut(singleLines[2], 1+singlePillX2, 2+singlePillX2)
+	if (divCh1 != "┴" && divCh1 != "┼") || (divCh2 != "┴" && divCh2 != "┼") {
+		t.Fatalf("expected collapsed divider '┴'/'┼' aligned with singleRepoMode pill at %d,%d: %q", 1+singlePillX1, 1+singlePillX2, singleLines[2])
 	}
 
 	// Clicking sidebar Push at collapsed Y = contentTopY() + SyncTopY + 1 works accurately
@@ -3624,5 +3684,541 @@ func TestSingleRepoFocusedLaunchMode(t *testing.T) {
 	}
 	if len(app.toolbar.TabHits) == 0 {
 		t.Fatalf("expected TabHits populated after exiting singleRepoMode")
+	}
+	multiPillX1, multiPillX2 := app.toolbar.CenterPillX1, app.toolbar.CenterPillX2
+	if multiPillX1 <= singlePillX1+15 {
+		t.Fatalf("expected multi-tab CenterPillX1 (%d) to be centered well to the right of singleRepoMode CenterPillX1 (%d)", multiPillX1, singlePillX1)
+	}
+	multiMid := (multiPillX1 + multiPillX2) / 2
+	innerCenter := (app.width - 2) / 2
+	if multiMid < innerCenter-20 || multiMid > innerCenter+20 {
+		t.Fatalf("expected multi-tab repo pill centered near col %d, got mid=%d (%d..%d)", innerCenter, multiMid, multiPillX1, multiPillX2)
+	}
+}
+
+func TestDetailPaneLayoutToggleAndClose(t *testing.T) {
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prevProfile)
+
+	app := makeTestApp()
+	app.SetTransparent(false)
+	app.SetTheme("sparkle-light")
+	app.SetLanguage("ko")
+	app.width = 160
+	app.height = 42
+	app.activeView = ViewCommits
+	app.layoutMode = "vertical"
+
+	// 1. Commit Detail header includes detail:toggle_layout and detail:close at right edge with solid background
+	out := app.View()
+	assertNoMissingBg(t, "CommitDetailHeaderButtonsVertical", out)
+
+	findTabHit := func(id string) (hitRegion, bool) {
+		for _, h := range app.detail.TabHits {
+			if h.ID == id {
+				return h, true
+			}
+		}
+		return hitRegion{}, false
+	}
+	toggleHit, okToggle := findTabHit("detail:toggle_layout")
+	closeHit, okClose := findTabHit("detail:close")
+	if !okToggle || !okClose {
+		t.Fatalf("expected detail:toggle_layout and detail:close in TabHits, got %+v", app.detail.TabHits)
+	}
+	if toggleHit.X2 >= closeHit.X1 {
+		t.Fatalf("expected detail:toggle_layout left of detail:close, got toggle=%+v close=%+v", toggleHit, closeHit)
+	}
+
+	sidebarW, mainW, _, topH, _ := app.layout()
+	leftW, rightW := app.commitsSplitWidths(mainW)
+	detailBaseX := 1 + sidebarW + 1 + leftW + 1
+	if closeHit.X2 > rightW {
+		t.Fatalf("expected detail:close within rightW=%d, got %+v", rightW, closeHit)
+	}
+
+	// Hover tooltips on Commit Detail header buttons
+	if tip := app.tooltipForPos(detailBaseX+toggleHit.X1, 6); !tip.Active || tip.Text != "가로/세로 레이아웃 전환" {
+		t.Fatalf("expected Korean toggle layout tooltip, got %+v", tip)
+	}
+	if tip := app.tooltipForPos(detailBaseX+closeHit.X1, 6); !tip.Active || tip.Text != "상세 패널 닫기" {
+		t.Fatalf("expected Korean close detail tooltip, got %+v", tip)
+	}
+
+	// 2. Clicking detail:toggle_layout switches vertical -> horizontal -> vertical
+	app.Update(tea.MouseMsg{X: detailBaseX + toggleHit.X1, Y: 6, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.layoutMode != "horizontal" || !app.isHorizontalLayout() {
+		t.Fatalf("expected clicking detail:toggle_layout to switch to horizontal, got layoutMode=%q", app.layoutMode)
+	}
+	horizOut := app.View()
+	assertNoMissingBg(t, "CommitDetailHeaderButtonsHorizontal", horizOut)
+	toggleHoriz, okToggleH := findTabHit("detail:toggle_layout")
+	closeHoriz, okCloseH := findTabHit("detail:close")
+	if !okToggleH || !okCloseH {
+		t.Fatalf("expected detail:toggle_layout and detail:close in horizontal TabHits, got %+v", app.detail.TabHits)
+	}
+	// Click toggle again in horizontal layout (detail starts at Y = 6 + topH + 1)
+	horizDetailX := 1 + sidebarW + 1
+	horizDetailY := 6 + topH + 1
+	app.Update(tea.MouseMsg{X: horizDetailX + toggleHoriz.X1, Y: horizDetailY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.layoutMode != "vertical" || app.isHorizontalLayout() {
+		t.Fatalf("expected clicking detail:toggle_layout again to switch back to vertical, got layoutMode=%q", app.layoutMode)
+	}
+	_ = app.View()
+
+	// Switch back to horizontal and click close to test closing from horizontal split too
+	toggleHit, _ = findTabHit("detail:toggle_layout")
+	app.Update(tea.MouseMsg{X: detailBaseX + toggleHit.X1, Y: 6, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	_ = app.View()
+	closeHoriz, _ = findTabHit("detail:close")
+	app.focus = FocusDetail
+	app.resizingDetail = true
+	app.Update(tea.MouseMsg{X: horizDetailX + closeHoriz.X1, Y: horizDetailY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if !app.detailHidden || app.isDetailPaneVisible() {
+		t.Fatalf("expected detailHidden=true after clicking detail:close, got detailHidden=%v", app.detailHidden)
+	}
+	if app.focus != FocusMain {
+		t.Fatalf("expected focus reset to FocusMain when closing detail pane, got %v", app.focus)
+	}
+	if app.resizingDetail || app.resizingCommitsSplit || app.resizingGHSplit {
+		t.Fatalf("expected resize flags reset when closing detail pane")
+	}
+
+	// 3. When detailHidden is true: commits list expands full width, toolbar:show_detail appears, Tab skips FocusDetail
+	hiddenOut := app.View()
+	assertNoMissingBg(t, "CommitDetailHiddenFullWidth", hiddenOut)
+	if app.currentCommitsPaneWidth() != mainW {
+		t.Fatalf("expected commits pane width=%d when detailHidden=true, got %d", mainW, app.currentCommitsPaneWidth())
+	}
+	if strings.Contains(ansi.Strip(hiddenOut), "변경된 파일") {
+		t.Fatalf("expected detail pane tabs hidden when detailHidden=true")
+	}
+
+	// Tab cycling skips FocusDetail when detailHidden=true
+	app.focus = FocusMain
+	app.cycleWorkspaceFocus(1)
+	if app.focus == FocusDetail {
+		t.Fatalf("expected Tab focus cycle to skip FocusDetail when detailHidden=true")
+	}
+	app.focus = FocusMain
+
+	var showHit hitRegion
+	for _, h := range app.toolbar.ToolbarHits {
+		if h.ID == "toolbar:show_detail" {
+			showHit = h
+			break
+		}
+	}
+	if showHit.ID == "" {
+		t.Fatalf("expected toolbar:show_detail hit in toolbar when detailHidden=true, got %+v", app.toolbar.ToolbarHits)
+	}
+	if tip := app.tooltipForPos(1+showHit.X1, 1); !tip.Active || tip.Text != "상세 패널 열기" {
+		t.Fatalf("expected Korean show detail tooltip, got %+v", tip)
+	}
+
+	// Clicking toolbar:show_detail restores detailHidden=false
+	app.Update(tea.MouseMsg{X: 1 + showHit.X1, Y: 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.detailHidden || !app.isDetailPaneVisible() {
+		t.Fatalf("expected clicking toolbar:show_detail to restore detailHidden=false")
+	}
+	restoredOut := app.View()
+	assertNoMissingBg(t, "CommitDetailRestored", restoredOut)
+	for _, h := range app.toolbar.ToolbarHits {
+		if h.ID == "toolbar:show_detail" {
+			t.Fatalf("did not expect toolbar:show_detail after restoring detail pane")
+		}
+	}
+
+	// 4. Issue and PR Detail headers also include detail:toggle_layout and detail:close
+	app.SetLanguage("en")
+	app.repoInfo.GitHubOwner = "lawnect"
+	app.repoInfo.GitHubRepo = "sparklegit"
+	app.ghClient = github.NewClient("tok")
+	app.issues = []github.Issue{{Number: 42, Title: "Issue header controls test", State: "open", Author: "papership"}}
+	app.prs = []github.PullRequest{{Number: 77, Title: "PR header controls test", State: "open", Author: "papership", HeadRef: "feat", BaseRef: "main"}}
+	app.layoutMode = "vertical"
+
+	for _, tc := range []struct {
+		name string
+		view MainViewKind
+	}{
+		{"Issues", ViewIssues},
+		{"PullRequests", ViewPullRequests},
+	} {
+		app.activeView = tc.view
+		app.detailHidden = false
+		ghOut := app.View()
+		assertNoMissingBg(t, tc.name+"DetailHeaderControls", ghOut)
+
+		var ghToggle, ghClose hitRegion
+		for _, h := range app.detail.GHHeaderHits {
+			switch h.ID {
+			case "detail:toggle_layout":
+				ghToggle = h
+			case "detail:close":
+				ghClose = h
+			}
+		}
+		if ghToggle.ID == "" || ghClose.ID == "" {
+			t.Fatalf("%s: expected detail:toggle_layout and detail:close in GHHeaderHits, got %+v", tc.name, app.detail.GHHeaderHits)
+		}
+		_, curMainW, _, _, _ := app.layout()
+		ghLeftW, _ := app.ghSplitWidths(curMainW)
+		ghDetailBaseX := 1 + sidebarW + 1 + ghLeftW + 1
+		if tip := app.tooltipForPos(ghDetailBaseX+ghToggle.X1, 6); !tip.Active || tip.Text != "Toggle Horizontal/Vertical Layout" {
+			t.Fatalf("%s: expected English toggle layout tooltip, got %+v", tc.name, tip)
+		}
+		if tip := app.tooltipForPos(ghDetailBaseX+ghClose.X1, 6); !tip.Active || tip.Text != "Close Detail Panel" {
+			t.Fatalf("%s: expected English close detail tooltip, got %+v", tc.name, tip)
+		}
+
+		// Click close in GH detail header -> hides detail pane and renders full-width list
+		app.Update(tea.MouseMsg{X: ghDetailBaseX + ghClose.X1, Y: 6, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if !app.detailHidden {
+			t.Fatalf("%s: expected detailHidden=true after clicking detail:close", tc.name)
+		}
+		ghHiddenOut := app.View()
+		assertNoMissingBg(t, tc.name+"DetailHidden", ghHiddenOut)
+		var reopenHit hitRegion
+		for _, h := range app.toolbar.ToolbarHits {
+			if h.ID == "toolbar:show_detail" {
+				reopenHit = h
+				break
+			}
+		}
+		if reopenHit.ID == "" {
+			t.Fatalf("%s: expected toolbar:show_detail when detailHidden=true", tc.name)
+		}
+		if tip := app.tooltipForPos(1+reopenHit.X1, 1); !tip.Active || tip.Text != "Show Detail Panel" {
+			t.Fatalf("%s: expected English show detail tooltip, got %+v", tc.name, tip)
+		}
+		app.Update(tea.MouseMsg{X: 1 + reopenHit.X1, Y: 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if app.detailHidden {
+			t.Fatalf("%s: expected detailHidden=false after clicking toolbar:show_detail", tc.name)
+		}
+	}
+
+	// 5. Narrow terminal (<96 mainW) still toggles layoutMode and shows informative status message
+	app.activeView = ViewCommits
+	app.layoutMode = "horizontal"
+	app.Update(tea.WindowSizeMsg{Width: 110, Height: 36})
+	_ = app.View()
+	toggleNarrow, ok := findTabHit("detail:toggle_layout")
+	if !ok {
+		t.Fatalf("expected detail:toggle_layout in narrow horizontal layout")
+	}
+	_, _, _, narrowTopH, _ := app.layout()
+	app.Update(tea.MouseMsg{X: 1 + sidebarW + 1 + toggleNarrow.X1, Y: 6 + narrowTopH + 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.layoutMode != "vertical" || app.statusMsg == "" {
+		t.Fatalf("expected narrow terminal toggle to update layoutMode='vertical' with statusMsg, got layoutMode=%q statusMsg=%q", app.layoutMode, app.statusMsg)
+	}
+}
+
+func TestWelcomeAndSettingsTelemetryOptOut(t *testing.T) {
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prevProfile)
+	prevMode := TransparentMode
+	defer func() { TransparentMode = prevMode }()
+
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("DO_NOT_TRACK", "")
+	t.Setenv("SPARKLEGIT_NO_TELEMETRY", "")
+
+	app := makeTestApp()
+	app.SetTransparent(false)
+	if !app.SetTheme("sparkle-light") {
+		t.Fatalf("failed to apply sparkle-light theme")
+	}
+	app.welcome.Active = true
+	app.welcome.BrowseMode = false
+
+	// 1. Default enabled state + Init safety (no network calls when credentials are empty)
+	if !app.cfg.IsTelemetryEnabled() || app.analytics == nil || !app.analytics.Enabled() {
+		t.Fatalf("expected telemetry enabled by default, cfg=%v analytics=%v", app.cfg.IsTelemetryEnabled(), app.analytics.Enabled())
+	}
+	if app.cfg.TelemetryClientID == "" {
+		t.Fatalf("expected TelemetryClientID initialized by NewApp")
+	}
+	if initCmd := app.Init(); initCmd == nil {
+		t.Fatalf("expected Init() to return batched startup commands")
+	}
+
+	// 2. Welcome screen renders Korean telemetry checkbox + hit region, and clicking toggles OFF -> ON
+	koWelcome := app.View()
+	assertNoMissingBg(t, "WelcomeTelemetryEnabledKO", koWelcome)
+	koStripped := ansi.Strip(koWelcome)
+	if !strings.Contains(koStripped, "익명 이용 통계 ☑") {
+		t.Fatalf("expected Korean enabled telemetry checkbox on welcome screen:\n%s", koStripped)
+	}
+
+	findTelemetryHit := func() *welcomeHit {
+		for i := range app.welcome.Hits {
+			if app.welcome.Hits[i].Kind == "welcome:toggle_telemetry" {
+				return &app.welcome.Hits[i]
+			}
+		}
+		return nil
+	}
+
+	telHit := findTelemetryHit()
+	if telHit == nil {
+		t.Fatalf("expected welcome:toggle_telemetry hit region on welcome screen")
+	}
+	app.Update(tea.MouseMsg{X: telHit.X1, Y: telHit.Y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.cfg.IsTelemetryEnabled() || app.analytics.Enabled() {
+		t.Fatalf("expected clicking welcome:toggle_telemetry to disable telemetry, cfg=%v analytics=%v",
+			app.cfg.IsTelemetryEnabled(), app.analytics.Enabled())
+	}
+	if app.statusMsg != "익명 사용 통계 수집이 꺼졌습니다" {
+		t.Fatalf("unexpected Korean disable statusMsg: %q", app.statusMsg)
+	}
+
+	koDisabledWelcome := app.View()
+	assertNoMissingBg(t, "WelcomeTelemetryDisabledKO", koDisabledWelcome)
+	koDisabledStripped := ansi.Strip(koDisabledWelcome)
+	if !strings.Contains(koDisabledStripped, "익명 이용 통계 ☐") {
+		t.Fatalf("expected Korean disabled telemetry checkbox on welcome screen:\n%s", koDisabledStripped)
+	}
+
+	telHit = findTelemetryHit()
+	if telHit == nil {
+		t.Fatalf("expected welcome:toggle_telemetry hit region when disabled")
+	}
+	app.Update(tea.MouseMsg{X: telHit.X1, Y: telHit.Y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if !app.cfg.IsTelemetryEnabled() || !app.analytics.Enabled() {
+		t.Fatalf("expected second click on welcome:toggle_telemetry to re-enable telemetry, cfg=%v analytics=%v",
+			app.cfg.IsTelemetryEnabled(), app.analytics.Enabled())
+	}
+	if app.statusMsg != "익명 사용 통계 수집이 켜졌습니다" {
+		t.Fatalf("unexpected Korean enable statusMsg: %q", app.statusMsg)
+	}
+
+	// 3. English welcome checkbox + toggle
+	app.SetLanguage("en")
+	enWelcome := app.View()
+	assertNoMissingBg(t, "WelcomeTelemetryEnabledEN", enWelcome)
+	enStripped := ansi.Strip(enWelcome)
+	if !strings.Contains(enStripped, "Anonymous usage stats ☑") {
+		t.Fatalf("expected English enabled telemetry checkbox on welcome screen:\n%s", enStripped)
+	}
+	telHit = findTelemetryHit()
+	if telHit == nil {
+		t.Fatalf("expected welcome:toggle_telemetry hit region in English view")
+	}
+	app.Update(tea.MouseMsg{X: telHit.X1, Y: telHit.Y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.cfg.IsTelemetryEnabled() || app.analytics.Enabled() {
+		t.Fatalf("expected English telemetry toggle off")
+	}
+	if app.statusMsg != "Anonymous telemetry disabled" {
+		t.Fatalf("unexpected English disable statusMsg: %q", app.statusMsg)
+	}
+	enDisabledStripped := ansi.Strip(app.View())
+	if !strings.Contains(enDisabledStripped, "Anonymous usage stats ☐") {
+		t.Fatalf("expected English disabled telemetry checkbox on welcome screen:\n%s", enDisabledStripped)
+	}
+	telHit = findTelemetryHit()
+	if telHit == nil {
+		t.Fatalf("expected welcome:toggle_telemetry hit region when disabled in English")
+	}
+	app.Update(tea.MouseMsg{X: telHit.X1, Y: telHit.Y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if !app.cfg.IsTelemetryEnabled() || !app.analytics.Enabled() || app.statusMsg != "Anonymous telemetry enabled" {
+		t.Fatalf("expected English telemetry toggle back on, enabled=%v status=%q", app.cfg.IsTelemetryEnabled(), app.statusMsg)
+	}
+
+	// 4. Small terminal size never overflows m.height
+	app.Update(tea.WindowSizeMsg{Width: 40, Height: 16})
+	smallWelcome := ansi.Strip(app.View())
+	if gotH := len(strings.Split(smallWelcome, "\n")); gotH > app.height {
+		t.Fatalf("small welcome screen overflowed height %d: got %d lines", app.height, gotH)
+	}
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 32})
+
+	// 5. ModalSettings renders telemetry row and toggles via click + keyboard Enter/Space
+	app.welcome.Active = false
+	app.openSettingsModal()
+	settingsView := app.View()
+	assertNoMissingBg(t, "ModalSettingsTelemetryEN", settingsView)
+	if !strings.Contains(ansi.Strip(settingsView), "Anonymous Usage Stats") {
+		t.Fatalf("expected Anonymous Usage Stats row in ModalSettings:\n%s", ansi.Strip(settingsView))
+	}
+
+	var telSettingHit *modalHit
+	for i := range app.modal.RelHits {
+		if app.modal.RelHits[i].ID == "settings:item:10" {
+			telSettingHit = &app.modal.RelHits[i]
+			break
+		}
+	}
+	if telSettingHit == nil {
+		t.Fatalf("expected settings:item:10 hit in ModalSettings, got %+v", app.modal.RelHits)
+	}
+	app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + telSettingHit.X1 + 1,
+		Y:      app.modal.ContentY + telSettingHit.Y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	if app.cfg.IsTelemetryEnabled() || app.analytics.Enabled() {
+		t.Fatalf("expected clicking settings:item:10 to disable telemetry")
+	}
+	assertNoMissingBg(t, "ModalSettingsTelemetryOFF", app.View())
+
+	// Keyboard Space toggles back ON
+	app.Update(tea.KeyMsg{Type: tea.KeySpace})
+	if !app.cfg.IsTelemetryEnabled() || !app.analytics.Enabled() {
+		t.Fatalf("expected Space key on settings row 10 to re-enable telemetry")
+	}
+
+	// Keyboard Enter toggles OFF, and Korean label renders cleanly
+	app.SetLanguage("ko")
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if app.cfg.IsTelemetryEnabled() || app.analytics.Enabled() {
+		t.Fatalf("expected Enter key on settings row 10 to disable telemetry")
+	}
+	koSettings := app.View()
+	assertNoMissingBg(t, "ModalSettingsTelemetryKO", koSettings)
+	if !strings.Contains(ansi.Strip(koSettings), "익명 사용 통계") {
+		t.Fatalf("expected Korean '익명 사용 통계' row in ModalSettings:\n%s", ansi.Strip(koSettings))
+	}
+}
+
+type telemetryRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f telemetryRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestEventDrivenTelemetryPayloads(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("DO_NOT_TRACK", "")
+	t.Setenv("SPARKLEGIT_NO_TELEMETRY", "")
+
+	type capturedEvent struct {
+		Name   string
+		Params map[string]any
+	}
+	var mu sync.Mutex
+	var events []capturedEvent
+	ch := make(chan capturedEvent, 16)
+
+	app := makeTestApp()
+	app.analytics.MeasurementID = "G-TEST12345"
+	app.analytics.APISecret = "secret-xyz"
+	app.analytics.HTTPClient = &http.Client{
+		Transport: telemetryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			raw, err := io.ReadAll(req.Body)
+			if err == nil {
+				var payload struct {
+					Events []struct {
+						Name   string         `json:"name"`
+						Params map[string]any `json:"params"`
+					} `json:"events"`
+				}
+				if json.Unmarshal(raw, &payload) == nil {
+					for _, ev := range payload.Events {
+						ce := capturedEvent{Name: ev.Name, Params: ev.Params}
+						mu.Lock()
+						events = append(events, ce)
+						mu.Unlock()
+						ch <- ce
+					}
+				}
+			}
+			return &http.Response{
+				StatusCode: http.StatusNoContent,
+				Body:       io.NopCloser(bytes.NewReader(nil)),
+			}, nil
+		}),
+	}
+
+	waitForEvent := func(wantName string) capturedEvent {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case ev := <-ch:
+				if ev.Name == wantName {
+					return ev
+				}
+			case <-deadline:
+				mu.Lock()
+				defer mu.Unlock()
+				t.Fatalf("timed out waiting for event %q; got %+v", wantName, events)
+				return capturedEvent{}
+			}
+		}
+	}
+
+	// 1. app_open in Init()
+	app.Init()
+	ev := waitForEvent("app_open")
+	if sid, ok := ev.Params["session_id"].(float64); !ok || sid <= 0 {
+		t.Fatalf("app_open session_id = %v, want > 0", ev.Params["session_id"])
+	}
+
+	// 2. view_switch
+	app.activateSidebarItemValue(sidebarItem{Kind: sbLocalChanges}, false, false)
+	ev = waitForEvent("view_switch")
+	if ev.Params["view"] != "changes" {
+		t.Fatalf("view_switch view = %v, want changes", ev.Params["view"])
+	}
+	app.setSidebarMode(sidebarModeFiles)
+	ev = waitForEvent("view_switch")
+	if ev.Params["view"] != "files" {
+		t.Fatalf("view_switch view = %v, want files", ev.Params["view"])
+	}
+
+	// 3. repo_open (without leaking repo path/name)
+	secretRepo := filepath.Join(t.TempDir(), "secret-private-repo")
+	app.openRepository(secretRepo)
+	ev = waitForEvent("repo_open")
+	if ev.Params["single_repo"] != false {
+		t.Fatalf("repo_open single_repo = %v, want false", ev.Params["single_repo"])
+	}
+
+	// 4. ai_chat (without leaking prompt or repo path)
+	app.cfg.AIAgent = "claude"
+	app.submitAIHelperText("super-secret-prompt-text")
+	if app.aiChat.Cancel != nil {
+		app.aiChat.Cancel()
+	}
+	ev = waitForEvent("ai_chat")
+	if ev.Params["agent"] != "claude" {
+		t.Fatalf("ai_chat agent = %v, want claude", ev.Params["agent"])
+	}
+
+	// 5. theme_change
+	app.modal.Kind = ModalThemePicker
+	app.modal.ThemePrevName = "sparkle-dark"
+	for i, th := range app.themes {
+		if th.Name == "sparkle-light" {
+			app.modal.ThemeCursor = i
+			break
+		}
+	}
+	app.applyThemePicker()
+	ev = waitForEvent("theme_change")
+	if ev.Params["theme"] != "sparkle-light" {
+		t.Fatalf("theme_change theme = %v, want sparkle-light", ev.Params["theme"])
+	}
+
+	// 6. lang_change
+	app.applyLangPicker(LangOption{Code: "en"})
+	ev = waitForEvent("lang_change")
+	if ev.Params["lang"] != "en" {
+		t.Fatalf("lang_change lang = %v, want en", ev.Params["lang"])
+	}
+
+	// Verify no sensitive data leaked in any event
+	mu.Lock()
+	defer mu.Unlock()
+	rawAll, _ := json.Marshal(events)
+	sAll := string(rawAll)
+	for _, forbidden := range []string{"secret-private-repo", "super-secret-prompt-text", "demo-repo"} {
+		if strings.Contains(sAll, forbidden) {
+			t.Fatalf("telemetry payload leaked sensitive string %q: %s", forbidden, sAll)
+		}
 	}
 }

@@ -2251,6 +2251,12 @@ func (m *App) renderSettingsModal(innerW int) string {
 		wrapVal = "ON"
 		wrapColor = ColorGreen
 	}
+	telemetryVal := "OFF"
+	telemetryColor := ColorTextMuted
+	if m.cfg.IsTelemetryEnabled() {
+		telemetryVal = "ON"
+		telemetryColor = ColorGreen
+	}
 
 	type settingRow struct {
 		icon   string
@@ -2270,6 +2276,7 @@ func (m *App) renderSettingsModal(innerW int) string {
 		{icon: "↺", label: m.restoreSessionLabel(), value: restoreVal, valFg: restoreColor, action: "settings:item:7"},
 		{icon: "◇", label: m.compactTagsLabel(), value: compactVal, valFg: compactColor, action: "settings:item:8"},
 		{icon: "↩", label: m.wordWrapLabel(), value: wrapVal, valFg: wrapColor, action: "settings:item:9"},
+		{icon: "◔", label: m.telemetryLabel(), value: telemetryVal, valFg: telemetryColor, action: "settings:item:10"},
 	}
 
 	m.modal.SettingsCursor = clamp(m.modal.SettingsCursor, 0, len(rows)-1)
@@ -2316,6 +2323,25 @@ func (m *App) renderSettingsModal(innerW int) string {
 	gap := lipgloss.NewStyle().Background(ColorSidebarBg).Render(strings.Repeat(" ", gapW))
 	lines = append(lines, padStyledRight(gap+closeBtn, innerW, ColorSidebarBg))
 	return strings.Join(lines, "\n")
+}
+
+func (m *App) telemetryLabel() string {
+	switch m.tr.Lang {
+	case "ko":
+		return "익명 사용 통계"
+	case "ja":
+		return "匿名利用統計"
+	case "zh-CN", "zh-TW":
+		return "匿名使用统计"
+	case "es":
+		return "Estadísticas anónimas"
+	case "fr":
+		return "Statistiques anonymes"
+	case "de":
+		return "Anonyme Nutzungsstatistik"
+	default:
+		return "Anonymous Usage Stats"
+	}
 }
 
 func (m *App) defaultFolderLabel() string {

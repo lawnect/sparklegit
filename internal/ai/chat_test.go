@@ -431,10 +431,10 @@ func TestSendChatSessionResumeAndFallbackAllProviders(t *testing.T) {
 			turn2Output:    `{"conversationId":"agy-conv-456","result":"Follow-up Agy reply"}`,
 			fallbackOutput: `{"text":"Fresh Agy stateless reply","session_id":"agy-fresh-999"}`,
 			turn1ExpectArgs: []string{
-				"--mode", "accept-edits", "-p", "--output-format", "json", "--model", "gemini-2.5-pro",
+				"--mode", "accept-edits", "--dangerously-skip-permissions", "-p", "--output-format", "json", "--model", "gemini-2.5-pro",
 			},
 			turn2ExpectArgs: []string{
-				"--mode", "accept-edits", "-p", "--output-format", "json", "--conversation", "agy-conv-456", "--model", "gemini-2.5-pro",
+				"--mode", "accept-edits", "--dangerously-skip-permissions", "-p", "--output-format", "json", "--conversation", "agy-conv-456", "--model", "gemini-2.5-pro",
 			},
 		},
 		{
@@ -773,6 +773,17 @@ func TestParseAgentChatOutputVariants(t *testing.T) {
 			wantSess: "agy_2",
 		},
 		{
+			name:  "agy event result envelope and nested conversation_id",
+			agent: "agy",
+			raw: strings.Join([]string{
+				`{"event":"init","conversation_id":"agy-uuid-42","init":{}}`,
+				`{"event":"step_update","step_update":{"conversation_id":"agy-uuid-42","step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command"}}`,
+				`{"event":"result","result":{"conversation_id":"agy-uuid-42","status":"SUCCESS","response":"Final agy json reply"}}`,
+			}, "\n"),
+			wantText: "Final agy json reply",
+			wantSess: "agy-uuid-42",
+		},
+		{
 			name:  "codex ignores user message and reasoning, takes final agent_message",
 			agent: "codex",
 			raw: strings.Join([]string{
@@ -1104,11 +1115,11 @@ printf '%s\n' '{"conversation_id":"agy-new-1","delta":"from agy"}'
 
 		raw1, _ := os.ReadFile(argsPrefix + "1.bin")
 		args1 := strings.Split(strings.TrimSuffix(string(raw1), "\x00"), "\x00")
-		assertArgsContainSequence(t, args1, []string{"--mode", "accept-edits", "-p", "--output-format", "stream-json", "--conversation", "agy-expired-0", "--model", "gemini-2.5-pro"})
+		assertArgsContainSequence(t, args1, []string{"--mode", "accept-edits", "--dangerously-skip-permissions", "-p", "--output-format", "stream-json", "--conversation", "agy-expired-0", "--model", "gemini-2.5-pro"})
 
 		raw2, _ := os.ReadFile(argsPrefix + "2.bin")
 		args2 := strings.Split(strings.TrimSuffix(string(raw2), "\x00"), "\x00")
-		assertArgsContainSequence(t, args2, []string{"--mode", "accept-edits", "-p", "--output-format", "stream-json", "--model", "gemini-2.5-pro"})
+		assertArgsContainSequence(t, args2, []string{"--mode", "accept-edits", "--dangerously-skip-permissions", "-p", "--output-format", "stream-json", "--model", "gemini-2.5-pro"})
 		for _, a := range args2 {
 			if a == "--conversation" {
 				t.Fatalf("fallback args unexpectedly contained --conversation: %#v", args2)
@@ -1197,6 +1208,117 @@ func TestParseStreamLineEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("agy real stream-json NDJSON transcript", func(t *testing.T) {
+		st := &streamState{}
+		lines := []string{
+			`{"event":"init","conversation_id":"conv-uuid-123","init":{"model":"gemini-2.5-pro"}}`,
+			`{"event":"step_update","step_update":{"conversation_id":"conv-uuid-123","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git log -n 2 --oneline"}}}}`,
+			`{"event":"step_update","step_update":{"conversation_id":"conv-uuid-123","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git log -n 2 --oneline"}}}}`,
+			`{"event":"step_update","step_update":{"conversation_id":"conv-uuid-123","step_index":5,"state":"ACTIVE","step_type":"agent_response","text_delta":"Recent "}}`,
+			`{"event":"step_update","step_update":{"conversation_id":"conv-uuid-123","step_index":5,"state":"ACTIVE","step_type":"agent_response","text_delta":"commits look clean."}}`,
+			`{"event":"step_update","step_update":{"conversation_id":"conv-uuid-123","step_index":5,"state":"DONE","step_type":"agent_response"}}`,
+			`{"event":"result","result":{"conversation_id":"conv-uuid-123","status":"SUCCESS","response":"Recent commits look clean.","denied_actions":[]}}`,
+		}
+
+		var allEvents []ChatStreamEvent
+		var streamed strings.Builder
+		var textChunks []string
+		for _, ln := range lines {
+			evs := parseStreamLine("agy", st, ln)
+			allEvents = append(allEvents, evs...)
+			for _, ev := range evs {
+				if ev.DeltaText != "" {
+					streamed.WriteString(ev.DeltaText)
+					if !strings.Contains(ev.DeltaText, "⚙ ") {
+						textChunks = append(textChunks, ev.DeltaText)
+					}
+				}
+			}
+		}
+
+		if st.sessionID != "conv-uuid-123" {
+			t.Fatalf("sessionID = %q, want conv-uuid-123", st.sessionID)
+		}
+		if len(allEvents) == 0 || allEvents[0].SessionID != "conv-uuid-123" {
+			t.Fatalf("expected init event with SessionID=conv-uuid-123, got %#v", allEvents)
+		}
+		if count := strings.Count(streamed.String(), "⚙ Bash: git log -n 2 --oneline"); count != 1 {
+			t.Fatalf("expected tool pill once in streamed output, got %d in %q", count, streamed.String())
+		}
+		if !reflect.DeepEqual(textChunks, []string{"Recent ", "commits look clean."}) {
+			t.Fatalf("textChunks = %#v, want [Recent , commits look clean.]", textChunks)
+		}
+		wantFull := "\n\n⚙ Bash: git log -n 2 --oneline\n\nRecent commits look clean."
+		if streamed.String() != wantFull {
+			t.Fatalf("streamed = %q, want %q", streamed.String(), wantFull)
+		}
+		if st.finalText() != wantFull {
+			t.Fatalf("finalText() = %q, want %q", st.finalText(), wantFull)
+		}
+
+		// Verify extractAgyJSON on non-streaming result envelope
+		gotText, gotSess := extractAgyJSON([]map[string]any{{
+			"event": "result",
+			"result": map[string]any{
+				"conversation_id": "conv-uuid-999",
+				"status":          "SUCCESS",
+				"response":        "JSON mode response",
+			},
+		}})
+		if gotText != "JSON mode response" || gotSess != "conv-uuid-999" {
+			t.Fatalf("extractAgyJSON() = (%q, %q), want (%q, %q)", gotText, gotSess, "JSON mode response", "conv-uuid-999")
+		}
+	})
+
+	t.Run("formatToolSummary supports agy tool names and PascalCase parameters", func(t *testing.T) {
+		cases := []struct {
+			tool  string
+			input map[string]any
+			want  string
+		}{
+			{
+				tool:  "run_command",
+				input: map[string]any{"CommandLine": "git status --short"},
+				want:  "Bash: git status --short",
+			},
+			{
+				tool:  "view_file",
+				input: map[string]any{"AbsolutePath": "/repo/internal/ai/chat.go"},
+				want:  "Read: /repo/internal/ai/chat.go",
+			},
+			{
+				tool:  "write_to_file",
+				input: map[string]any{"TargetFile": "notes.md"},
+				want:  "Write: notes.md",
+			},
+			{
+				tool:  "replace_file_content",
+				input: map[string]any{"TargetFile": "internal/ai/chat.go"},
+				want:  "Edit: internal/ai/chat.go",
+			},
+			{
+				tool:  "grep_search",
+				input: map[string]any{"Query": "parseAgyStreamObj", "SearchPath": "internal/ai"},
+				want:  "Grep: parseAgyStreamObj",
+			},
+			{
+				tool:  "find_by_name",
+				input: map[string]any{"SearchDirectory": "internal/ai", "Pattern": "*.go"},
+				want:  "Find: internal/ai",
+			},
+			{
+				tool:  "list_dir",
+				input: map[string]any{"DirectoryPath": "internal/ui"},
+				want:  "List: internal/ui",
+			},
+		}
+		for _, tc := range cases {
+			if got := formatToolSummary(tc.tool, tc.input); got != tc.want {
+				t.Errorf("formatToolSummary(%q) = %q, want %q", tc.tool, got, tc.want)
+			}
+		}
+	})
+
 	t.Run("claude inserts paragraph break between text blocks when tool ran without assistant line", func(t *testing.T) {
 		st := &streamState{}
 		parseStreamLine("claude", st, `{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Step 1."}}}`)
@@ -1239,13 +1361,18 @@ func TestChatAutoModeFlagsAndPrompt(t *testing.T) {
 			if err != nil {
 				t.Fatalf("agy auto error: %v", err)
 			}
-			assertArgsContainSequence(t, aAuto, []string{"--mode", "accept-edits", "-p", "hello", "--conversation", "c1", "--model", "gemini-2.5-pro"})
+			assertArgsContainSequence(t, aAuto, []string{"--mode", "accept-edits", "--dangerously-skip-permissions", "-p", "hello", "--conversation", "c1", "--model", "gemini-2.5-pro"})
 
 			aSafe, err := buildChatArgsForMode("agy", "gemini-2.5-pro", "c1", "hello", stream, false)
 			if err != nil {
 				t.Fatalf("agy safe error: %v", err)
 			}
-			assertArgsContainSequence(t, aSafe, []string{"--mode", "plan", "-p", "hello", "--conversation", "c1", "--model", "gemini-2.5-pro"})
+			assertArgsContainSequence(t, aSafe, []string{"--settings", agySafeReadOnlySettings, "-p", "hello", "--conversation", "c1", "--model", "gemini-2.5-pro"})
+			for _, a := range aSafe {
+				if a == "--mode" || a == "plan" || a == "--dangerously-skip-permissions" {
+					t.Fatalf("agy Safe Approval Mode unexpectedly included %q in %#v", a, aSafe)
+				}
+			}
 
 			// codex AutoMode=true vs false
 			xAuto, err := buildChatArgsForMode("codex", "gpt-5-codex", "t1", "hello", stream, true)

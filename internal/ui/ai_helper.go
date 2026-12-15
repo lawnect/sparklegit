@@ -794,6 +794,18 @@ func (m *App) submitAIHelperText(prompt string) tea.Cmd {
 	if repoPath != "" {
 		repoPath = filepath.Clean(repoPath)
 	}
+	agentID := ai.AgentAuto
+	if m.cfg != nil {
+		if a := strings.TrimSpace(m.cfg.AIAgent); a != "" {
+			agentID = a
+		}
+	}
+	if strings.EqualFold(agentID, ai.AgentAuto) && m.aiChat.ResolvedAgentID != "" {
+		agentID = m.aiChat.ResolvedAgentID
+	}
+	m.trackEvent("ai_chat", map[string]any{
+		"agent": agentID,
+	})
 	waitCmd := m.startAIStreamForState(&m.aiChat, true, repoPath, nil)
 	if persistCmd != nil {
 		return tea.Batch(persistCmd, waitCmd)
@@ -1429,7 +1441,7 @@ func (m *App) buildAIHelperLiveContext() string {
 
 		_, _, middleH, topH, _ := m.layout()
 		paneH := middleH
-		if m.isHorizontalLayout() {
+		if !m.detailHidden && m.isHorizontalLayout() {
 			paneH = topH
 		}
 		m.rebuildCommitVisualRows()
@@ -1514,7 +1526,7 @@ func (m *App) buildAIHelperLiveContext() string {
 		}
 		_, _, middleH, topH, _ := m.layout()
 		paneH := middleH
-		if m.isHorizontalLayout() {
+		if !m.detailHidden && m.isHorizontalLayout() {
 			paneH = topH
 		}
 		listH := max(1, paneH-2)
@@ -1552,7 +1564,7 @@ func (m *App) buildAIHelperLiveContext() string {
 		}
 		_, _, middleH, topH, _ := m.layout()
 		paneH := middleH
-		if m.isHorizontalLayout() {
+		if !m.detailHidden && m.isHorizontalLayout() {
 			paneH = topH
 		}
 		listH := max(1, paneH-2)
@@ -1579,7 +1591,6 @@ func (m *App) buildAIHelperLiveContext() string {
 
 func (m *App) renderAIHelperPaneHeader(width int) string {
 	titleText := "✦ " + m.aiHelperText("title")
-	badgeText := " " + m.activeAIAgentBadge() + " "
 	histFg := ColorButtonFg
 	if m.aiChat.HistoryOpen {
 		histFg = ColorBlue
@@ -1603,12 +1614,6 @@ func (m *App) renderAIHelperPaneHeader(width int) string {
 	rightGroup := histPill + btnSep + clearPill + sp + closeBtn + sp
 	rightW := lipgloss.Width(rightGroup)
 
-	badge := lipgloss.NewStyle().
-		Background(ColorPanelHeaderBg).
-		Foreground(ColorPurple).
-		Render(badgeText)
-	badgeW := lipgloss.Width(badge)
-
 	titleColor := ColorTextBright
 	starColor := ColorPurple
 	if m.focus == FocusAI {
@@ -1618,21 +1623,6 @@ func (m *App) renderAIHelperPaneHeader(width int) string {
 	titleStr := surfaceStyle(starColor, ColorSidebarBg).Bold(true).Render("  ✦") +
 		surfaceStyle(titleColor, ColorSidebarBg).Bold(true).Render(" "+truncateText(strings.TrimPrefix(titleText, "✦ "), max(4, maxTitleW-4)))
 	leftGroup := titleStr
-	badgeShown := false
-	badgeX1 := 0
-	availBadgeW := width - lipgloss.Width(titleStr) - rightW - 2
-	if availBadgeW >= 8 {
-		if badgeW > availBadgeW {
-			badge = lipgloss.NewStyle().
-				Background(ColorPanelHeaderBg).
-				Foreground(ColorPurple).
-				Render(" " + truncateText(m.activeAIAgentBadge(), max(4, availBadgeW-2)) + " ")
-			badgeW = lipgloss.Width(badge)
-		}
-		badgeX1 = lipgloss.Width(leftGroup) + 1
-		leftGroup += sp + badge
-		badgeShown = true
-	}
 	leftW := lipgloss.Width(leftGroup)
 	gapW := max(1, width-leftW-rightW)
 	gap := surfaceStyle(ColorText, ColorSidebarBg).Render(strings.Repeat(" ", gapW))
@@ -1643,14 +1633,6 @@ func (m *App) renderAIHelperPaneHeader(width int) string {
 	clearW := lipgloss.Width(clearPill)
 	closeX := clearX + clearW + 1
 	closeW := lipgloss.Width(closeBtn)
-	if badgeShown {
-		m.aiChat.PaneRelHits = append(m.aiChat.PaneRelHits, modalHit{
-			X1: badgeX1,
-			X2: badgeX1 + badgeW,
-			Y:  0,
-			ID: "ai_helper:provider",
-		})
-	}
 	m.aiChat.PaneRelHits = append(m.aiChat.PaneRelHits,
 		modalHit{X1: histX, X2: histX + histW, Y: 0, ID: "ai_helper:history"},
 		modalHit{X1: clearX, X2: clearX + clearW, Y: 0, ID: "ai_helper:clear"},
@@ -1753,7 +1735,7 @@ func (m *App) aiDrawerRect() (x, y, boxW, boxH int) {
 	}
 	boxH = max(8, middleH)
 	y = topY
-	if !m.isHorizontalLayout() {
+	if !m.detailHidden && !m.isHorizontalLayout() {
 		switch m.activeView {
 		case ViewCommits:
 			leftW, rightW := m.commitsSplitWidths(mainW)
@@ -2254,14 +2236,33 @@ func (m *App) renderAIHelperPanel(width, height int) string {
 		surfaceStyle(lblFg, ColorSidebarBg).Render(" "+m.aiHelperText("auto_run"))
 	toggleW := lipgloss.Width(toggleBtn)
 	toggleX1 := max(1, width-1-toggleW)
+	footerY := len(lines)
 	m.aiChat.PaneRelHits = append(m.aiChat.PaneRelHits, modalHit{
 		X1: toggleX1,
 		X2: toggleX1 + toggleW,
-		Y:  len(lines),
+		Y:  footerY,
 		ID: "ai_helper:toggle_auto",
 	})
-	gapStr := surfaceStyle(ColorText, ColorSidebarBg).Render(strings.Repeat(" ", toggleX1))
-	lines = append(lines, padSurface(gapStr+toggleBtn, width, ColorSidebarBg))
+	availBadgeW := toggleX1 - 2
+	footerPrefix := surfaceStyle(ColorText, ColorSidebarBg).Render(strings.Repeat(" ", toggleX1))
+	if availBadgeW >= 8 {
+		badge := lipgloss.NewStyle().
+			Background(ColorPanelHeaderBg).
+			Foreground(ColorPurple).
+			Render(" " + truncateText(m.activeAIAgentBadge(), max(4, availBadgeW-2)) + " ")
+		badgeW := lipgloss.Width(badge)
+		m.aiChat.PaneRelHits = append(m.aiChat.PaneRelHits, modalHit{
+			X1: 1,
+			X2: 1 + badgeW,
+			Y:  footerY,
+			ID: "ai_helper:provider",
+		})
+		gapW := max(0, toggleX1-1-badgeW)
+		leadPad := surfaceStyle(ColorText, ColorSidebarBg).Render(" ")
+		gapStr := surfaceStyle(ColorText, ColorSidebarBg).Render(strings.Repeat(" ", gapW))
+		footerPrefix = leadPad + badge + gapStr
+	}
+	lines = append(lines, padSurface(footerPrefix+toggleBtn, width, ColorSidebarBg))
 	return joinPaneLines(lines, width, height, ColorSidebarBg)
 }
 

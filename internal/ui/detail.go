@@ -728,6 +728,14 @@ func (m *App) renderDetailPane(width, height int) string {
 	gap := surfaceStyle(ColorTextMuted, ColorBg).Render("  ")
 	tabLine := gap + strings.Join(tabParts, gap)
 
+	layoutBtn, closeBtn, rightGroup := m.renderDetailHeaderControls()
+	tabW := lipgloss.Width(tabLine)
+	rightW := lipgloss.Width(rightGroup)
+	if gapW := innerW - tabW - rightW; gapW >= 1 {
+		m.detail.TabHits = append(m.detail.TabHits, detailHeaderControlHits(tabW+gapW, layoutBtn, closeBtn)...)
+		tabLine += surfaceStyle(ColorText, ColorBg).Render(strings.Repeat(" ", gapW)) + rightGroup
+	}
+
 	lines := make([]string, 0, innerH)
 	lines = append(lines, padSurface(tabLine, innerW, ColorBg))
 	if innerH > 2 {
@@ -1454,10 +1462,49 @@ func (m *App) renderPRDetailPane(width, height, contentW int, focused bool) stri
 	return m.renderGitHubDetailPane("pr", pr.Number, "⇄", stateKey, pr.Title, pr.HTMLURL, meta, pr.Labels, pr.Body, width, height, contentW, focused)
 }
 
+func (m *App) renderDetailHeaderControls() (layoutBtn, closeBtn, rightGroup string) {
+	layoutIcon := "⬓"
+	if m.isHorizontalLayout() {
+		layoutIcon = "◫"
+	}
+	layoutBtn = lipgloss.NewStyle().Background(ColorButtonBg).Foreground(ColorBlue).Render(" " + layoutIcon + " ")
+	closeBtn = lipgloss.NewStyle().Background(ColorButtonBg).Foreground(ColorTextMuted).Render(" × ")
+	sp1 := surfaceStyle(ColorText, ColorBg).Render(" ")
+	rightGroup = layoutBtn + sp1 + closeBtn + sp1
+	return layoutBtn, closeBtn, rightGroup
+}
+
+func detailHeaderControlHits(startX int, layoutBtn, closeBtn string) []hitRegion {
+	layoutW := lipgloss.Width(layoutBtn)
+	closeX := startX + layoutW + 1
+	closeW := lipgloss.Width(closeBtn)
+	return []hitRegion{
+		{X1: startX, X2: startX + layoutW, ID: "detail:toggle_layout"},
+		{X1: closeX, X2: closeX + closeW, ID: "detail:close"},
+	}
+}
+
 func (m *App) renderGitHubEmptyDetail(title, emptyIcon, emptyMsg string, width, height int, focused bool) string {
 	bodyH := max(1, height-2)
+	layoutBtn, closeBtn, controlsGroup := m.renderDetailHeaderControls()
+	controlsW := lipgloss.Width(controlsGroup)
+	tColor := ColorTextBright
+	if focused {
+		tColor = ColorBlue
+	}
+	maxTitleW := max(4, width-controlsW-4)
+	leftStr := surfaceStyle(tColor, ColorBg).Bold(true).Render("  " + truncateText(title, maxTitleW))
+	leftW := lipgloss.Width(leftStr)
+	m.detail.GHHeaderHits = nil
+	var hdrRow string
+	if gap := width - leftW - controlsW; gap >= 1 {
+		m.detail.GHHeaderHits = detailHeaderControlHits(leftW+gap, layoutBtn, closeBtn)
+		hdrRow = leftStr + surfaceStyle(ColorText, ColorBg).Render(strings.Repeat(" ", gap)) + controlsGroup
+	} else {
+		hdrRow = padSurface(leftStr, width, ColorBg)
+	}
 	lines := make([]string, 0, height)
-	lines = append(lines, renderPaneHeader(title, "", width, focused, ColorBg))
+	lines = append(lines, hdrRow)
 	lines = append(lines, surfaceStyle(ColorBorder, ColorBg).Render(strings.Repeat("╌", max(1, width))))
 	lines = append(lines, renderEmptyState(width, bodyH, emptyIcon, emptyMsg, ColorBg)...)
 	return joinPaneLines(lines, width, height, ColorBg)
@@ -1530,9 +1577,10 @@ func (m *App) renderGHDetailHeader(icon, itemState string, number int, fullTitle
 		tColor = ColorBlue
 	}
 	editPill := renderToolbarPill("✎", m.ghDetailBtnLabel("edit"), ColorBlue, false)
+	layoutBtn, closeBtn, controlsGroup := m.renderDetailHeaderControls()
+	sp1Bg := surfaceStyle(ColorText, ColorBg).Render(" ")
 	sp2 := surfaceStyle(ColorText, ColorBg).Render("  ")
-	rightGroup := editPill + sp2
-	rightW := lipgloss.Width(rightGroup)
+	fullRight := editPill + sp1Bg + controlsGroup
 
 	iconColor := ColorGreen
 	switch strings.ToLower(itemState) {
@@ -1552,29 +1600,51 @@ func (m *App) renderGHDetailHeader(icon, itemState string, number int, fullTitle
 	openW := lipgloss.Width(openGlyph)
 
 	prefixW := 2 + iconW + 1 + len(numStr) + 2
-	maxTitleW := max(4, width-rightW-prefixW-4)
-	truncTitle := truncateText(fullTitle, maxTitleW)
-	titleW := lipgloss.Width(truncTitle)
-	titleStyled := surfaceStyle(tColor, ColorBg).Bold(true).Render(truncTitle)
-
-	leftStr := leadPad + iconStyled + sp1 + numStyled + sp2 + titleStyled + openGlyph
-	leftW := lipgloss.Width(leftStr)
-
-	hits := make([]hitRegion, 0, 5)
-	if !strings.EqualFold(itemState, "merged") {
-		hits = append(hits, hitRegion{X1: 2, X2: 2 + iconW, ID: "gh:change_state"})
+	includeEdit := true
+	rightGroup := fullRight
+	if width-lipgloss.Width(fullRight)-prefixW-4 < 4 {
+		includeEdit = false
+		rightGroup = controlsGroup
 	}
-	numX1 := 2 + iconW + 1
-	numX2 := numX1 + len(numStr)
-	hits = append(hits,
-		hitRegion{X1: numX1, X2: numX2, ID: fmt.Sprintf("gh:copy_number:%d", number)},
-		hitRegion{X1: prefixW, X2: prefixW + titleW, ID: "gh:title_tooltip"},
-		hitRegion{X1: prefixW + titleW, X2: prefixW + titleW + openW, ID: "gh:open_item"},
-	)
-	if gap := width - leftW - rightW; gap >= 2 {
+	rightW := lipgloss.Width(rightGroup)
+
+	buildLeft := func(rw int) (string, int, []hitRegion) {
+		maxTitleW := max(4, width-rw-prefixW-4)
+		truncTitle := truncateText(fullTitle, maxTitleW)
+		titleW := lipgloss.Width(truncTitle)
+		titleStyled := surfaceStyle(tColor, ColorBg).Bold(true).Render(truncTitle)
+		left := leadPad + iconStyled + sp1 + numStyled + sp2 + titleStyled + openGlyph
+		hits := make([]hitRegion, 0, 7)
+		if !strings.EqualFold(itemState, "merged") {
+			hits = append(hits, hitRegion{X1: 2, X2: 2 + iconW, ID: "gh:change_state"})
+		}
+		numX1 := 2 + iconW + 1
+		numX2 := numX1 + len(numStr)
+		hits = append(hits,
+			hitRegion{X1: numX1, X2: numX2, ID: fmt.Sprintf("gh:copy_number:%d", number)},
+			hitRegion{X1: prefixW, X2: prefixW + titleW, ID: "gh:title_tooltip"},
+			hitRegion{X1: prefixW + titleW, X2: prefixW + titleW + openW, ID: "gh:open_item"},
+		)
+		return left, lipgloss.Width(left), hits
+	}
+
+	leftStr, leftW, hits := buildLeft(rightW)
+	gap := width - leftW - rightW
+	if gap < 1 && includeEdit {
+		includeEdit = false
+		rightGroup = controlsGroup
+		rightW = lipgloss.Width(rightGroup)
+		leftStr, leftW, hits = buildLeft(rightW)
+		gap = width - leftW - rightW
+	}
+	if gap >= 1 {
 		x := leftW + gap
-		editW := lipgloss.Width(editPill)
-		hits = append(hits, hitRegion{X1: x, X2: x + editW, ID: "gh:edit_item"})
+		if includeEdit {
+			editW := lipgloss.Width(editPill)
+			hits = append(hits, hitRegion{X1: x, X2: x + editW, ID: "gh:edit_item"})
+			x += editW + 1
+		}
+		hits = append(hits, detailHeaderControlHits(x, layoutBtn, closeBtn)...)
 		return leftStr + surfaceStyle(ColorText, ColorBg).Render(strings.Repeat(" ", gap)) + rightGroup, hits
 	}
 	return padSurface(leftStr, width, ColorBg), hits

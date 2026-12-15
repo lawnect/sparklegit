@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"testing"
 )
@@ -562,5 +563,101 @@ func TestLoadAIAgentDefaultsToAutoWhenEmpty(t *testing.T) {
 	}
 	if reloaded.WordWrap {
 		t.Fatalf("expected WordWrap=false to persist after Save")
+	}
+}
+
+func TestTelemetryEnabledDefaultsAndOptOut(t *testing.T) {
+	t.Setenv("DO_NOT_TRACK", "")
+	t.Setenv("SPARKLEGIT_NO_TELEMETRY", "")
+
+	var nilCfg *Config
+	if !nilCfg.IsTelemetryEnabled() {
+		t.Fatalf("nil Config.IsTelemetryEnabled() = false, want true")
+	}
+
+	cfg := &Config{}
+	if !cfg.IsTelemetryEnabled() {
+		t.Fatalf("Config{}.IsTelemetryEnabled() = false, want true when TelemetryEnabled is nil")
+	}
+
+	cfg.SetTelemetryEnabled(false)
+	if cfg.IsTelemetryEnabled() {
+		t.Fatalf("IsTelemetryEnabled() = true after SetTelemetryEnabled(false), want false")
+	}
+
+	cfg.SetTelemetryEnabled(true)
+	if !cfg.IsTelemetryEnabled() {
+		t.Fatalf("IsTelemetryEnabled() = false after SetTelemetryEnabled(true), want true")
+	}
+
+	t.Run("DO_NOT_TRACK=1 overrides enabled config", func(t *testing.T) {
+		t.Setenv("DO_NOT_TRACK", "1")
+		if cfg.IsTelemetryEnabled() {
+			t.Fatalf("IsTelemetryEnabled() = true when DO_NOT_TRACK=1, want false")
+		}
+	})
+
+	t.Run("DO_NOT_TRACK=true overrides enabled config", func(t *testing.T) {
+		t.Setenv("DO_NOT_TRACK", "true")
+		if cfg.IsTelemetryEnabled() {
+			t.Fatalf("IsTelemetryEnabled() = true when DO_NOT_TRACK=true, want false")
+		}
+	})
+
+	t.Run("SPARKLEGIT_NO_TELEMETRY=1 overrides enabled config", func(t *testing.T) {
+		t.Setenv("SPARKLEGIT_NO_TELEMETRY", "1")
+		if cfg.IsTelemetryEnabled() {
+			t.Fatalf("IsTelemetryEnabled() = true when SPARKLEGIT_NO_TELEMETRY=1, want false")
+		}
+	})
+
+	t.Run("SPARKLEGIT_NO_TELEMETRY=true overrides enabled config", func(t *testing.T) {
+		t.Setenv("SPARKLEGIT_NO_TELEMETRY", "TRUE")
+		if cfg.IsTelemetryEnabled() {
+			t.Fatalf("IsTelemetryEnabled() = true when SPARKLEGIT_NO_TELEMETRY=TRUE, want false")
+		}
+	})
+}
+
+func TestTelemetryConfigPersistenceAndUUIDv4(t *testing.T) {
+	t.Setenv("DO_NOT_TRACK", "")
+	t.Setenv("SPARKLEGIT_NO_TELEMETRY", "")
+
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+
+	uuidV4Re := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	id1 := cfg.EnsureTelemetryClientID()
+	if !uuidV4Re.MatchString(id1) {
+		t.Fatalf("EnsureTelemetryClientID() = %q, does not match UUID v4 pattern", id1)
+	}
+
+	id2 := cfg.EnsureTelemetryClientID()
+	if id2 != id1 {
+		t.Fatalf("EnsureTelemetryClientID() second call = %q, want %q", id2, id1)
+	}
+
+	cfg.SetTelemetryEnabled(false)
+	if err := Save(cfg); err != nil {
+		t.Fatalf("Save() unexpected error: %v", err)
+	}
+
+	reloaded, err := Load()
+	if err != nil {
+		t.Fatalf("Load() after Save unexpected error: %v", err)
+	}
+	if reloaded.TelemetryClientID != id1 {
+		t.Fatalf("reloaded TelemetryClientID = %q, want %q", reloaded.TelemetryClientID, id1)
+	}
+	if reloaded.EnsureTelemetryClientID() != id1 {
+		t.Fatalf("reloaded EnsureTelemetryClientID() = %q, want %q", reloaded.EnsureTelemetryClientID(), id1)
+	}
+	if reloaded.IsTelemetryEnabled() {
+		t.Fatalf("reloaded IsTelemetryEnabled() = true, want false")
 	}
 }

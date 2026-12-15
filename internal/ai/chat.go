@@ -363,6 +363,8 @@ func isValidSessionID(id string) bool {
 	return true
 }
 
+const agySafeReadOnlySettings = `{"permissions":{"allow":["command(git log*)","command(git status*)","command(git diff*)","command(git show*)","command(git branch*)","command(git rev-parse*)","command(git rev-list*)","command(git tag*)","command(git remote*)","command(git stash list*)","command(git blame*)","command(git shortlog*)","command(git ls-files*)","command(git describe*)","command(git config --list*)","command(git config --get*)"]}}`
+
 func buildChatArgs(agentID, model, sessionID, prompt string) ([]string, error) {
 	return buildChatArgsForMode(agentID, model, sessionID, prompt, false, false)
 }
@@ -416,11 +418,12 @@ func buildChatArgsForMode(agentID, model, sessionID, prompt string, stream, auto
 		if stream {
 			outFmt = "stream-json"
 		}
-		agyMode := "plan"
+		var args []string
 		if autoMode {
-			agyMode = "accept-edits"
+			args = []string{"--mode", "accept-edits", "--dangerously-skip-permissions", "-p", prompt, "--output-format", outFmt}
+		} else {
+			args = []string{"--settings", agySafeReadOnlySettings, "-p", prompt, "--output-format", outFmt}
 		}
-		args := []string{"--mode", agyMode, "-p", prompt, "--output-format", outFmt}
 		if sid != "" {
 			args = append(args, "--conversation", sid)
 		}
@@ -766,11 +769,43 @@ func formatToolSummary(toolName string, input map[string]any) string {
 	if name == "" {
 		name = "Tool"
 	}
-	detail := extractToolDetail(input)
+	displayName, detail := formatToolNameAndDetail(name, input)
 	if detail == "" {
-		return name
+		return displayName
 	}
-	return name + ": " + detail
+	return displayName + ": " + detail
+}
+
+func formatToolNameAndDetail(toolName string, input map[string]any) (displayName, detail string) {
+	displayName = toolName
+	var raw string
+	switch toolName {
+	case "run_command":
+		displayName = "Bash"
+		raw = extractStringField(input, "CommandLine", "command")
+	case "view_file", "read_file":
+		displayName = "Read"
+		raw = extractStringField(input, "AbsolutePath", "Path", "TargetFile", "file_path", "path", "file")
+	case "write_to_file", "write_file":
+		displayName = "Write"
+		raw = extractStringField(input, "TargetFile", "Path", "file_path", "path", "file")
+	case "replace_file_content", "multi_replace_file_content", "edit_file":
+		displayName = "Edit"
+		raw = extractStringField(input, "TargetFile", "Path", "file_path", "path", "file")
+	case "grep_search":
+		displayName = "Grep"
+		raw = extractStringField(input, "Query", "SearchPath", "query", "pattern", "path")
+	case "find_by_name":
+		displayName = "Find"
+		raw = extractStringField(input, "SearchDirectory", "DirectoryPath", "Pattern", "pattern", "path")
+	case "list_dir":
+		displayName = "List"
+		raw = extractStringField(input, "SearchDirectory", "DirectoryPath", "Pattern", "path", "pattern")
+	}
+	if raw != "" {
+		return displayName, truncateSingleLine(raw, maxToolSummaryDetailRunes)
+	}
+	return displayName, extractToolDetail(input)
 }
 
 func extractToolDetail(input map[string]any) string {
@@ -779,11 +814,20 @@ func extractToolDetail(input map[string]any) string {
 	}
 	raw := extractStringField(input,
 		"command",
+		"CommandLine",
 		"file_path",
+		"AbsolutePath",
+		"TargetFile",
+		"Path",
 		"path",
 		"file",
 		"pattern",
+		"Pattern",
 		"query",
+		"Query",
+		"SearchPath",
+		"SearchDirectory",
+		"DirectoryPath",
 		"url",
 		"description",
 	)
@@ -853,11 +897,116 @@ func extractContentBlocksAndTools(v any) (text string, tools []streamToolUse) {
 func parseAgyStreamObj(state *streamState, obj map[string]any) []ChatStreamEvent {
 	var events []ChatStreamEvent
 	prevSess := state.sessionID
+	evName := extractStringField(obj, "event")
+
 	if sid := extractStringField(obj, "conversation_id", "conversationId", "conversationID", "session_id", "sessionId", "sessionID"); sid != "" {
 		state.sessionID = sid
 	}
+	switch evName {
+	case "init":
+		if initMap, ok := obj["init"].(map[string]any); ok {
+			if sid := extractStringField(initMap, "conversation_id", "conversationId", "conversationID", "session_id", "sessionId", "sessionID"); sid != "" {
+				state.sessionID = sid
+			}
+		}
+	case "step_update":
+		if stepUpdate, ok := obj["step_update"].(map[string]any); ok {
+			if sid := extractStringField(stepUpdate, "conversation_id", "conversationId", "conversationID", "session_id", "sessionId", "sessionID"); sid != "" {
+				state.sessionID = sid
+			}
+		}
+	case "result":
+		if resMap, ok := obj["result"].(map[string]any); ok {
+			if sid := extractStringField(resMap, "conversation_id", "conversationId", "conversationID", "session_id", "sessionId", "sessionID"); sid != "" {
+				state.sessionID = sid
+			}
+		}
+	}
+
 	if state.sessionID != "" && state.sessionID != prevSess {
 		events = append(events, ChatStreamEvent{SessionID: state.sessionID})
+	}
+
+	switch evName {
+	case "init":
+		return events
+
+	case "step_update":
+		stepUpdate, ok := obj["step_update"].(map[string]any)
+		if !ok {
+			return events
+		}
+		stepType := extractStringField(stepUpdate, "step_type")
+		switch stepType {
+		case "agent_response":
+			if textDelta, ok := stepUpdate["text_delta"].(string); ok && textDelta != "" {
+				state.hasDeltaStream = true
+				state.emittedAnyText = true
+				var sep string
+				if state.toolRanSinceLastText {
+					if state.accumulated.Len() > 0 {
+						acc := state.accumulated.String()
+						if !strings.HasSuffix(acc, "\n\n") {
+							if strings.HasSuffix(acc, "\n") {
+								sep = "\n"
+							} else {
+								sep = "\n\n"
+							}
+						}
+					}
+					state.toolRanSinceLastText = false
+				}
+				delta := sep + textDelta
+				state.accumulated.WriteString(delta)
+				events = append(events, ChatStreamEvent{DeltaText: delta, SessionID: state.sessionID})
+			}
+		case "tool":
+			toolInfo, _ := stepUpdate["tool_info"].(map[string]any)
+			toolName := extractStringField(stepUpdate, "tool_name", "toolName", "name", "tool")
+			if toolName == "" && toolInfo != nil {
+				toolName = extractStringField(toolInfo, "name", "tool_name", "toolName", "tool")
+			}
+			var params map[string]any
+			if toolInfo != nil {
+				if p, ok := toolInfo["parameters"].(map[string]any); ok {
+					params = p
+				} else if p, ok := toolInfo["input"].(map[string]any); ok {
+					params = p
+				} else if p, ok := toolInfo["arguments"].(map[string]any); ok {
+					params = p
+				}
+			}
+			if params == nil {
+				params = stepUpdate
+			}
+			dedupKey := ""
+			if stepIdx, ok := stepUpdate["step_index"]; ok && stepIdx != nil {
+				dedupKey = fmt.Sprintf("agy:step:%v:%s", stepIdx, toolName)
+			}
+			if toolName != "" {
+				summary := formatToolSummary(toolName, params)
+				ev := ChatStreamEvent{ToolStatus: toolName, SessionID: state.sessionID}
+				if delta, ok := state.recordToolDelta(dedupKey, toolName, summary); ok {
+					ev.DeltaText = delta
+				}
+				state.toolRanSinceLastText = true
+				events = append(events, ev)
+			}
+		}
+		return events
+
+	case "result":
+		if resMap, ok := obj["result"].(map[string]any); ok {
+			if t := extractTextFields(resMap, "response", "text", "content", "result", "message"); t != "" {
+				state.finalResultText = t
+				if !state.emittedAnyText {
+					state.accumulated.WriteString(t)
+					state.emittedAnyText = true
+					events = append(events, ChatStreamEvent{DeltaText: t, SessionID: state.sessionID})
+				}
+			}
+			return events
+		}
 	}
 
 	evType := extractStringField(obj, "type")
@@ -1345,7 +1494,43 @@ func extractAgyJSON(objs []map[string]any) (text, sessionID string) {
 		if sid := extractStringField(obj, "conversation_id", "conversationId", "conversationID", "session_id", "sessionId", "sessionID"); sid != "" {
 			sessionID = sid
 		}
-		if t := extractTextFields(obj, "result", "text", "response", "content", "message"); t != "" {
+		evName := extractStringField(obj, "event")
+		switch evName {
+		case "init":
+			if initMap, ok := obj["init"].(map[string]any); ok {
+				if sid := extractStringField(initMap, "conversation_id", "conversationId", "conversationID", "session_id", "sessionId", "sessionID"); sid != "" {
+					sessionID = sid
+				}
+			}
+			continue
+		case "step_update":
+			if stepMap, ok := obj["step_update"].(map[string]any); ok {
+				if sid := extractStringField(stepMap, "conversation_id", "conversationId", "conversationID", "session_id", "sessionId", "sessionID"); sid != "" {
+					sessionID = sid
+				}
+			}
+			continue
+		case "result":
+			if resMap, ok := obj["result"].(map[string]any); ok {
+				if sid := extractStringField(resMap, "conversation_id", "conversationId", "conversationID", "session_id", "sessionId", "sessionID"); sid != "" {
+					sessionID = sid
+				}
+				if t := extractTextFields(resMap, "response", "text", "content", "result", "message"); t != "" {
+					text = t
+				}
+				continue
+			}
+		}
+		if resMap, ok := obj["result"].(map[string]any); ok {
+			if sid := extractStringField(resMap, "conversation_id", "conversationId", "conversationID", "session_id", "sessionId", "sessionID"); sid != "" {
+				sessionID = sid
+			}
+			if t := extractTextFields(resMap, "response", "text", "content", "result", "message"); t != "" {
+				text = t
+				continue
+			}
+		}
+		if t := extractTextFields(obj, "result", "response", "text", "content", "message"); t != "" {
 			text = t
 		}
 	}

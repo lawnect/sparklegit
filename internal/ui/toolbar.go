@@ -28,6 +28,8 @@ type toolbarState struct {
 	TabHits           []hitRegion
 	CenterPillX1      int
 	CenterPillX2      int
+	StatusBrandX1     int
+	StatusBrandX2     int
 	LastRepoClickPath string
 	LastRepoClickTime time.Time
 }
@@ -93,22 +95,6 @@ func (m *App) renderToolbar(width int) string {
 	leftParts = append(leftParts, homePart+sepPart+openPart)
 	curX += homeW + sepW + openW + 1
 
-	brandPill := surfaceStyle(ColorText, ColorBg).Render(" ") +
-		surfaceStyle(ColorBlue, ColorBg).Bold(true).Render("✦") +
-		surfaceStyle(ColorTextBright, ColorBg).Bold(true).Render(" SparkleGit") +
-		surfaceStyle(ColorTextMuted, ColorBg).Render(" "+AppVersion) +
-		surfaceStyle(ColorText, ColorBg).Render(" ")
-	brandW := lipgloss.Width(brandPill)
-	if width >= 88 && curX+brandW+36 <= width {
-		m.toolbar.ToolbarHits = append(m.toolbar.ToolbarHits, hitRegion{
-			X1: curX,
-			X2: curX + brandW,
-			ID: "open_sparklegit_gh",
-		})
-		leftParts = append(leftParts, brandPill)
-		curX += brandW + 1
-	}
-
 	gap1 := surfaceStyle(ColorTextMuted, ColorBg).Render(" ")
 	gap2 := surfaceStyle(ColorTextMuted, ColorBg).Render("  ")
 	leftStr := gap2 + strings.Join(leftParts, gap1)
@@ -129,6 +115,13 @@ func (m *App) renderToolbar(width int) string {
 		accent bool
 	}
 	var rightSpecs []btnSpec
+	if m.detailHidden && (m.activeView == ViewCommits || m.activeView == ViewIssues || m.activeView == ViewPullRequests) {
+		detailIcon := "◨"
+		if m.isHorizontalLayout() {
+			detailIcon = "⬓"
+		}
+		rightSpecs = append(rightSpecs, btnSpec{id: "toolbar:show_detail", icon: detailIcon, label: "", icFg: ColorBlue, accent: false})
+	}
 	if !m.isAIDisabled() {
 		aiIcon := "✦"
 		if m.aiChat.Loading || m.aiChat.RunningCmd {
@@ -228,6 +221,9 @@ func (m *App) renderToolbar(width int) string {
 			padTotal = 0
 		}
 		padL := padTotal / 2
+		if m.singleRepoMode {
+			padL = 0
+		}
 		padR := padTotal - padL
 		centerStartX := leftW + padL
 		if cw >= 6 {
