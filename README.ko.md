@@ -27,6 +27,13 @@
 
 ## ⚡ 빠른 시작
 
+<p align="center">
+  <a href="https://github.com/lawnect/sparklegit/releases/latest">
+    <img src="https://img.shields.io/badge/macOS_앱_다운로드-SparkleGit.dmg-2563EB?style=for-the-badge&logo=apple&logoColor=white" alt="macOS 앱 다운로드 (SparkleGit.dmg)" height="42" />
+  </a>
+</p>
+<p align="center"><sub>Universal (Apple Silicon + Intel) · macOS 13+ · Apple 서명 및 공증 완료 · Nerd Font 기본 내장</sub></p>
+
 ```bash
 # Homebrew (CLI)
 brew install lawnect/tap/sparklegit
@@ -41,8 +48,6 @@ skg
 ```
 
 > macOS(Apple Silicon/Intel **Apple Developer ID 서명 및 공증 완료**)와 Linux(amd64/arm64)용 `skg`를 SHA-256 검증 후 `~/.local/bin`에 자동 설치합니다. Git 폴더 안에서 `skg`를 실행하면 해당 저장소로 바로 열리며, 일반 폴더에서는 시작 화면이 열립니다.
->
-> **macOS 앱:** GitHub Releases에서 [macOS App (`SparkleGit.app` `.dmg`, Universal Apple Silicon + Intel, 서명 및 공증 완료)](https://github.com/lawnect/sparklegit/releases/latest)을 다운로드할 수 있습니다.
 
 ---
 
@@ -265,6 +270,31 @@ SparkleGit은 탭 클릭, 분할 경계선 드래그, 커밋 그래프 및 Diff 
 ```bash
 go vet ./...
 go test -race ./...
+```
+
+---
+
+## 🗑️ 제거
+
+**Homebrew:**
+
+```bash
+brew uninstall lawnect/tap/sparklegit
+brew uninstall --cask lawnect/tap/sparklegit
+```
+
+**CLI 스크립트 설치 제거 (macOS & Linux):**
+
+```bash
+rm -f ~/.local/bin/skg ~/.local/bin/sparklegit
+# 로컬 설정 및 암호화 캐시까지 함께 삭제:
+rm -rf ~/.config/sparklegit ~/.cache/sparklegit
+```
+
+**Herdr 플러그인:**
+
+```bash
+herdr plugin uninstall lawnect.sparklegit
 ```
 
 ---

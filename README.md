@@ -27,6 +27,13 @@
 
 ## ⚡ Quick Start
 
+<p align="center">
+  <a href="https://github.com/lawnect/sparklegit/releases/latest">
+    <img src="https://img.shields.io/badge/Download_for_macOS-SparkleGit.dmg-2563EB?style=for-the-badge&logo=apple&logoColor=white" alt="Download for macOS (SparkleGit.dmg)" height="42" />
+  </a>
+</p>
+<p align="center"><sub>Universal (Apple Silicon + Intel) · macOS 13+ · Apple Signed &amp; Notarized · Built-in Nerd Font</sub></p>
+
 ```bash
 # Homebrew (CLI)
 brew install lawnect/tap/sparklegit
@@ -41,8 +48,6 @@ skg
 ```
 
 > Installs `skg` (macOS Apple Silicon/Intel **Developer ID signed & notarized**, and Linux amd64/arm64) into `~/.local/bin` with SHA-256 verification. Run `skg` inside any Git folder to jump straight into that repository, or run anywhere to open the Welcome Launcher.
->
-> **macOS App:** Download the [macOS App (`SparkleGit.app` `.dmg`, Universal Apple Silicon + Intel, signed & notarized)](https://github.com/lawnect/sparklegit/releases/latest) from GitHub Releases.
 
 ---
 
@@ -265,6 +270,31 @@ SparkleGit supports **full mouse interaction** — click tabs, drag pane divider
 ```bash
 go vet ./...
 go test -race ./...
+```
+
+---
+
+## 🗑️ Uninstall
+
+**Homebrew:**
+
+```bash
+brew uninstall lawnect/tap/sparklegit
+brew uninstall --cask lawnect/tap/sparklegit
+```
+
+**CLI script install (macOS & Linux):**
+
+```bash
+rm -f ~/.local/bin/skg ~/.local/bin/sparklegit
+# Optional: also remove local config & encrypted cache
+rm -rf ~/.config/sparklegit ~/.cache/sparklegit
+```
+
+**Herdr Plugin:**
+
+```bash
+herdr plugin uninstall lawnect.sparklegit
 ```
 
 ---
