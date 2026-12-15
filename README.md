@@ -23,6 +23,17 @@
 
 ---
 
+## ⚡ Quick Start
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lawnect/sparklegit/main/install.sh | bash
+skg
+```
+
+> Installs `skg` (macOS Apple Silicon/Intel **Developer ID signed & notarized**, and Linux amd64/arm64) into `~/.local/bin` with SHA-256 verification. Run `skg` inside any Git folder to jump straight into that repository, or run anywhere to open the Welcome Launcher.
+
+---
+
 ## ✨ Highlights
 
 - **⚡ Blazing-Fast Commit Graph**
