@@ -37,6 +37,7 @@ const (
 	ModalAgentPicker
 	ModalModelPicker
 	ModalHelp
+	ModalLicenses
 	ModalConfirm
 	ModalSideBySideDiff
 	ModalFilePreview
@@ -181,6 +182,12 @@ type modalState struct {
 	ModelViewH    int
 	Models        []string
 	ModelsLoading bool
+
+	// Licenses modal
+	LicensesOffset int
+	LicensesTopY   int
+	LicensesViewH  int
+	LicensesTotal  int
 
 	// Push modal
 	Push pushModalState
@@ -339,6 +346,10 @@ func (m *App) closeModal() {
 	m.modal.TagTarget = ""
 	m.modal.TagPushRemote = false
 	m.modal.TagFieldFocus = 0
+	m.modal.LicensesOffset = 0
+	m.modal.LicensesTopY = 0
+	m.modal.LicensesViewH = 0
+	m.modal.LicensesTotal = 0
 	m.modal.ReturnToSettings = false
 	m.modal.Kind = ModalNone
 	m.hoverTooltip = tooltipState{}
@@ -452,6 +463,8 @@ func (m *App) modalInnerWidthForKind() int {
 		boxW = clamp(m.width-6, 44, 52)
 	case ModalAgentPicker:
 		boxW = clamp(m.width-6, 56, 72)
+	case ModalLicenses:
+		boxW = clamp(m.width-6, 56, 74)
 	case ModalSideBySideDiff, ModalFilePreview, ModalQuickPreview:
 		boxW = clamp((m.width*92)/100, 48, max(48, m.width-4))
 	default:
@@ -577,6 +590,8 @@ func (m *App) renderModalOverlay(bgView string) string {
 		content = m.renderModelPickerModal(innerW)
 	case ModalHelp:
 		content = m.renderHelpModal(innerW)
+	case ModalLicenses:
+		content = m.renderLicensesModal(innerW)
 	case ModalConfirm:
 		content = m.renderConfirmModal(innerW)
 	case ModalSideBySideDiff:
@@ -2257,6 +2272,10 @@ func (m *App) renderSettingsModal(innerW int) string {
 		telemetryVal = "ON"
 		telemetryColor = ColorGreen
 	}
+	licensesVal := "View ▸"
+	if m.tr.Lang == "ko" {
+		licensesVal = "보기 ▸"
+	}
 
 	type settingRow struct {
 		icon   string
@@ -2277,6 +2296,7 @@ func (m *App) renderSettingsModal(innerW int) string {
 		{icon: "◇", label: m.compactTagsLabel(), value: compactVal, valFg: compactColor, action: "settings:item:8"},
 		{icon: "↩", label: m.wordWrapLabel(), value: wrapVal, valFg: wrapColor, action: "settings:item:9"},
 		{icon: "◔", label: m.telemetryLabel(), value: telemetryVal, valFg: telemetryColor, action: "settings:item:10"},
+		{icon: "§", label: m.licensesLabel(), value: licensesVal, valFg: ColorBlue, action: "settings:item:11"},
 	}
 
 	m.modal.SettingsCursor = clamp(m.modal.SettingsCursor, 0, len(rows)-1)
@@ -2323,6 +2343,21 @@ func (m *App) renderSettingsModal(innerW int) string {
 	gap := lipgloss.NewStyle().Background(ColorSidebarBg).Render(strings.Repeat(" ", gapW))
 	lines = append(lines, padStyledRight(gap+closeBtn, innerW, ColorSidebarBg))
 	return strings.Join(lines, "\n")
+}
+
+func (m *App) licensesLabel() string {
+	switch m.tr.Lang {
+	case "ko":
+		return "오픈소스 라이선스"
+	case "ja":
+		return "オープンソースライセンス"
+	case "zh-CN":
+		return "开源许可证"
+	case "zh-TW":
+		return "開源授權條款"
+	default:
+		return "Open Source Licenses"
+	}
 }
 
 func (m *App) telemetryLabel() string {
@@ -3119,6 +3154,127 @@ func (m *App) renderHelpModal(innerW int) string {
 	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
 	m.appendModalFooterRight(&lines, innerW, nil, []modalBtnSpec{
 		{ID: "modal:close", Label: m.tr.BtnClose, Primary: true},
+	})
+	return strings.Join(lines, "\n")
+}
+
+type licenseEntry struct {
+	name    string
+	scope   string
+	license string
+	author  string
+}
+
+func (m *App) renderLicensesModal(innerW int) string {
+	lines := make([]string, 0, 26)
+	lines = append(lines, m.renderModalHeader("§ "+m.licensesLabel(), StyleModalTitle, innerW), m.modalDashDiv(innerW))
+	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
+
+	entries := []licenseEntry{
+		{
+			name:    "SparkleGit",
+			license: "MIT License",
+			author:  "© 2026 Lawnect Inc. (github.com/lawnect/sparklegit)",
+		},
+		{
+			name:    "Bubble Tea, Bubbles, Lip Gloss",
+			license: "MIT License",
+			author:  "Charmbracelet, Inc.",
+		},
+		{
+			name:    "Termenv",
+			license: "MIT License",
+			author:  "Christian Muehlhaeuser",
+		},
+		{
+			name:    "Chroma v2",
+			license: "MIT License",
+			author:  "Alec Thomas",
+		},
+		{
+			name:    "go-runewidth",
+			license: "MIT License",
+			author:  "Yasuhiro Matsumoto",
+		},
+		{
+			name:    "go-colorful",
+			license: "MIT License",
+			author:  "Lucas Beyer",
+		},
+		{
+			name:    "SwiftTerm",
+			scope:   "macOS App",
+			license: "MIT License",
+			author:  "Miguel de Icaza",
+		},
+		{
+			name:    "JetBrainsMono Nerd Font",
+			scope:   "macOS App",
+			license: "SIL Open Font License 1.1",
+			author:  "JetBrains s.r.o. & Nerd Fonts",
+		},
+	}
+
+	contentW := max(10, innerW-1)
+	wrapW := max(16, contentW-4)
+	bodyLines := make([]string, 0, len(entries)*2)
+	for _, e := range entries {
+		title := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextBright).Bold(true).Render("  • " + e.name)
+		if e.scope != "" {
+			title += lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextMuted).Render(" (" + e.scope + ")")
+		}
+		bodyLines = append(bodyLines, padStyledRight(title, contentW, ColorSidebarBg))
+
+		detailPlain := e.license + " · " + e.author
+		wrapped := wrapPlainLines(detailPlain, wrapW)
+		for wi, wl := range wrapped {
+			var detail string
+			if wi == 0 {
+				if idx := strings.Index(wl, " · "); idx >= 0 {
+					licPart := wl[:idx]
+					restPart := wl[idx:]
+					detail = lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorBlue).Render("    "+licPart) +
+						lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextMuted).Render(restPart)
+				} else {
+					detail = lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorBlue).Render("    " + wl)
+				}
+			} else {
+				detail = lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextMuted).Render("    " + wl)
+			}
+			bodyLines = append(bodyLines, padStyledRight(detail, contentW, ColorSidebarBg))
+		}
+	}
+
+	viewH := clamp(m.height-10, 6, 18)
+	if len(bodyLines) < viewH {
+		viewH = max(1, len(bodyLines))
+	}
+	maxOff := max(0, len(bodyLines)-viewH)
+	m.modal.LicensesOffset = clamp(m.modal.LicensesOffset, 0, maxOff)
+	m.modal.LicensesTopY = len(lines)
+	m.modal.LicensesViewH = viewH
+	m.modal.LicensesTotal = len(bodyLines)
+
+	sb := renderModalScrollbar(viewH, len(bodyLines), m.modal.LicensesOffset)
+	for r := 0; r < viewH; r++ {
+		idx := m.modal.LicensesOffset + r
+		if idx >= len(bodyLines) {
+			lines = append(lines, padStyledRight("", contentW, ColorSidebarBg)+sb[r])
+			continue
+		}
+		lines = append(lines, bodyLines[idx]+sb[r])
+	}
+
+	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
+	footerNote := "  Press [Esc] to close · [↑/↓] to scroll"
+	if m.tr.Lang == "ko" {
+		footerNote = "  [Esc] 닫기 · [↑/↓] 스크롤"
+	}
+	noteLine := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextDim).Render(truncateText(footerNote, max(10, innerW-2)))
+	lines = append(lines, padStyledRight(noteLine, innerW, ColorSidebarBg))
+
+	m.appendModalFooterRight(&lines, innerW, nil, []modalBtnSpec{
+		{ID: m.modalCancelHitID(), Label: m.tr.BtnClose, Primary: true},
 	})
 	return strings.Join(lines, "\n")
 }

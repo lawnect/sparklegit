@@ -132,6 +132,16 @@ curl -fsSL https://raw.githubusercontent.com/lawnect/sparklegit/main/install.sh 
 
 </details>
 
+### Herdr Plugin
+
+Install and run SparkleGit inside [Herdr](https://herdr.dev/plugins) from the Herdr TUI Marketplace:
+
+```bash
+herdr plugin install lawnect/sparklegit
+```
+
+Once installed, opening the SparkleGit plugin launches `skg` as an overlay pane directly in your current Herdr workspace repository.
+
 ### Alternative: Build from Source / `go install`
 
 Requires **Go 1.24+** and **Git**. No C compiler or CGo dependencies are needed.

@@ -132,6 +132,16 @@ curl -fsSL https://raw.githubusercontent.com/lawnect/sparklegit/main/install.sh 
 
 </details>
 
+### Herdr 플러그인
+
+[Herdr](https://herdr.dev/plugins) TUI 마켓플레이스를 통해 Herdr 안에서 바로 SparkleGit을 설치하고 실행할 수 있습니다:
+
+```bash
+herdr plugin install lawnect/sparklegit
+```
+
+설치 후 SparkleGit 플러그인을 열면 현재 Herdr 워크스페이스 저장소에서 `skg`가 오버레이 페인(overlay pane)으로 바로 실행됩니다.
+
 ### 대안: 소스에서 빌드 / `go install`
 
 **Go 1.24+** 와 **Git**만 있으면 됩니다. C 컴파일러나 CGo 의존성이 전혀 필요하지 않습니다.

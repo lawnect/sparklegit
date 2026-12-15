@@ -790,7 +790,7 @@ func (m *App) handleWelcomeKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc", "W":
 		if m.gitClient != nil {
 			m.welcome.Active = false
-			return m, nil
+			return m, m.windowTitleCmd()
 		}
 		return m, nil
 	case "tab":

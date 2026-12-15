@@ -685,6 +685,7 @@ func (m *App) isDetailPaneVisible() bool {
 func (m *App) setDetailHidden(hidden bool) {
 	m.detailHidden = hidden
 	if hidden {
+		m.commitsView.LastClickFromHidden = false
 		if m.focus == FocusDetail || m.focus == FocusGHComment {
 			m.focus = FocusMain
 			m.ghInlineCommentInput.Blur()
@@ -877,6 +878,25 @@ func (m *App) activeRepoPath() string {
 	return m.cfg.OpenRepos[idx]
 }
 
+func (m *App) windowTitleCmd() tea.Cmd {
+	title := "SparkleGit"
+	if !m.isWelcomeVisible() {
+		repoName := ""
+		if m.repoInfo != nil && m.repoInfo.Name != "" {
+			repoName = m.repoInfo.Name
+		} else if repoPath := m.activeRepoPath(); repoPath != "" {
+			base := filepath.Base(filepath.Clean(repoPath))
+			if base != "" && base != "." && base != string(filepath.Separator) {
+				repoName = base
+			}
+		}
+		if repoName != "" {
+			title = "SparkleGit · " + repoName
+		}
+	}
+	return tea.SetWindowTitle(title)
+}
+
 // Init kicks off initial repository load, workspace repo discovery, and spinner tick.
 func (m *App) Init() tea.Cmd {
 	m.trackEvent("app_open", map[string]any{
@@ -886,6 +906,7 @@ func (m *App) Init() tea.Cmd {
 	})
 	cmds := []tea.Cmd{
 		m.spinner.Tick,
+		m.windowTitleCmd(),
 		m.loadNearbyReposCmd(),
 	}
 	if m.gitClient != nil {
@@ -1984,6 +2005,7 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 // --- Keyboard handling ---
 
 func (m *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	m.commitsView.LastClickFromHidden = false
 	key := msg.String()
 
 	if key == "ctrl+c" {
@@ -2254,7 +2276,7 @@ func (m *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "W":
 		m.welcome.Active = true
 		m.welcome.BrowseMode = false
-		return m, m.loadNearbyReposCmd()
+		return m, tea.Batch(m.windowTitleCmd(), m.loadNearbyReposCmd())
 	case "ctrl+b", "\\":
 		m.sidebarVisible = !m.sidebarVisible
 		if !m.sidebarVisible && m.focus == FocusSidebar {
@@ -2910,7 +2932,7 @@ func (m *App) openCommitCheckoutConfirm(cm git.Commit) {
 	)
 }
 
-func (m *App) handleCommitRowClick(cIdx int) tea.Cmd {
+func (m *App) handleCommitRowClick(cIdx, screenX, mouseY int) tea.Cmd {
 	if cIdx < 0 || cIdx >= len(m.commits) {
 		return nil
 	}
@@ -2926,11 +2948,26 @@ func (m *App) handleCommitRowClick(cIdx int) tea.Cmd {
 	if isDouble {
 		m.commitsView.LastClickIdx = -1
 		m.commitsView.LastClickTime = time.Time{}
-		m.openCommitCheckoutConfirm(m.commits[cIdx])
+		m.commitsView.LastClickFromHidden = false
+		m.setDetailHidden(true)
+		qpCmd := m.openQuickPreviewCommit(m.commits[cIdx].Hash)
+		if cmd != nil && qpCmd != nil {
+			return tea.Batch(cmd, qpCmd)
+		}
+		if qpCmd != nil {
+			return qpCmd
+		}
 		return cmd
+	}
+	wasHidden := m.detailHidden
+	if wasHidden {
+		m.setDetailHidden(false)
 	}
 	m.commitsView.LastClickIdx = cIdx
 	m.commitsView.LastClickTime = now
+	m.commitsView.LastClickX = screenX
+	m.commitsView.LastClickY = mouseY
+	m.commitsView.LastClickFromHidden = wasHidden
 	if cmd != nil {
 		return cmd
 	}
@@ -3390,9 +3427,9 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case ModalSettings:
 		switch key {
 		case "up", "k":
-			m.modal.SettingsCursor = clamp(m.modal.SettingsCursor-1, 0, 10)
+			m.modal.SettingsCursor = clamp(m.modal.SettingsCursor-1, 0, 11)
 		case "down", "j":
-			m.modal.SettingsCursor = clamp(m.modal.SettingsCursor+1, 0, 10)
+			m.modal.SettingsCursor = clamp(m.modal.SettingsCursor+1, 0, 11)
 		case "enter", " ":
 			return m, m.activateSettingsRow(m.modal.SettingsCursor)
 		}
@@ -3545,6 +3582,27 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case ModalHelp:
 		if key == "?" || key == "enter" || key == "q" {
 			m.closeModal()
+		}
+		return m, nil
+
+	case ModalLicenses:
+		viewH := max(1, m.modal.LicensesViewH)
+		maxOff := max(0, m.modal.LicensesTotal-viewH)
+		switch key {
+		case "up", "k":
+			m.modal.LicensesOffset = clamp(m.modal.LicensesOffset-1, 0, maxOff)
+		case "down", "j":
+			m.modal.LicensesOffset = clamp(m.modal.LicensesOffset+1, 0, maxOff)
+		case "pgup", "ctrl+u":
+			m.modal.LicensesOffset = clamp(m.modal.LicensesOffset-max(1, viewH/2), 0, maxOff)
+		case "pgdown", "ctrl+d":
+			m.modal.LicensesOffset = clamp(m.modal.LicensesOffset+max(1, viewH/2), 0, maxOff)
+		case "g", "home":
+			m.modal.LicensesOffset = 0
+		case "G", "end":
+			m.modal.LicensesOffset = maxOff
+		case "enter", "q":
+			m.dismissModalBackOrClose()
 		}
 		return m, nil
 
@@ -4581,6 +4639,13 @@ func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			m.modal.ThemeOffset = (y * maxOff) / max(1, viewH-1)
 			return m, nil
 		}
+		if m.draggingScrollbar == "licenses" && m.modal.Kind == ModalLicenses {
+			viewH := max(1, m.modal.LicensesViewH)
+			y := clamp(relY-m.modal.LicensesTopY, 0, viewH-1)
+			maxOff := max(0, m.modal.LicensesTotal-viewH)
+			m.modal.LicensesOffset = (y * maxOff) / max(1, viewH-1)
+			return m, nil
+		}
 		if m.draggingScrollbar == "quick_launch" && m.modal.Kind == ModalQuickLaunch {
 			viewH := max(1, m.modal.QLViewH)
 			y := clamp(relY-m.modal.QLTopY, 0, viewH-1)
@@ -4704,6 +4769,11 @@ func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			maxOff := max(0, len(m.themes)-max(1, m.modal.ThemeViewH))
 			m.modal.ThemeOffset = clamp(m.modal.ThemeOffset+delta, 0, maxOff)
 		}
+		if m.modal.Kind == ModalLicenses {
+			maxOff := max(0, m.modal.LicensesTotal-max(1, m.modal.LicensesViewH))
+			m.modal.LicensesOffset = clamp(m.modal.LicensesOffset+delta, 0, maxOff)
+			return m, nil
+		}
 		switch m.modal.Kind {
 		case ModalCreateIssue:
 			scrollTextarea(&m.modal.IssueBodyInput, delta)
@@ -4774,6 +4844,14 @@ func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			y := clamp(relY-m.modal.ThemeTopY, 0, viewH-1)
 			maxOff := max(0, len(m.themes)-viewH)
 			m.modal.ThemeOffset = (y * maxOff) / max(1, viewH-1)
+			return m, nil
+		}
+		if m.modal.Kind == ModalLicenses && m.modal.LicensesViewH > 0 && relX >= innerW-1 && relY >= m.modal.LicensesTopY && relY < m.modal.LicensesTopY+m.modal.LicensesViewH {
+			m.draggingScrollbar = "licenses"
+			viewH := max(1, m.modal.LicensesViewH)
+			y := clamp(relY-m.modal.LicensesTopY, 0, viewH-1)
+			maxOff := max(0, m.modal.LicensesTotal-viewH)
+			m.modal.LicensesOffset = (y * maxOff) / max(1, viewH-1)
 			return m, nil
 		}
 		if m.modal.Kind == ModalQuickLaunch && relX >= innerW-1 && relY >= m.modal.QLTopY && relY < m.modal.QLTopY+m.modal.QLViewH {
@@ -4996,7 +5074,7 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 	default:
 		if strings.HasPrefix(id, "settings:item:") {
 			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "settings:item:")); err == nil {
-				m.modal.SettingsCursor = clamp(idx, 0, 10)
+				m.modal.SettingsCursor = clamp(idx, 0, 11)
 				return m.activateSettingsRow(idx)
 			}
 		} else if strings.HasPrefix(id, "agent:pick:") {
@@ -5468,6 +5546,7 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if m.activeView == ViewCommits {
+				m.commitsView.LastClickFromHidden = false
 				if m.detailHidden {
 					m.rebuildCommitVisualRows()
 					maxOff := max(0, len(m.commitsView.VisualRows)-middleH)
@@ -5568,6 +5647,7 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonRight {
+		m.commitsView.LastClickFromHidden = false
 		return m.handleRightClick(msg)
 	}
 
@@ -5923,6 +6003,20 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	if m.activeView == ViewCommits &&
+		m.commitsView.LastClickFromHidden &&
+		m.commitsView.LastClickIdx >= 0 &&
+		m.commitsView.LastClickIdx < len(m.commits) &&
+		time.Since(m.commitsView.LastClickTime) <= 450*time.Millisecond &&
+		msg.Y == m.commitsView.LastClickY {
+		dx := msg.X - m.commitsView.LastClickX
+		if dx >= -1 && dx <= 1 {
+			m.focus = FocusMain
+			return m, m.handleCommitRowClick(m.commitsView.LastClickIdx, msg.X, msg.Y)
+		}
+	}
+	m.commitsView.LastClickFromHidden = false
+
 	if m.detailHidden && (m.activeView == ViewCommits || m.activeView == ViewIssues || m.activeView == ViewPullRequests) {
 		m.focus = FocusMain
 		if m.activeView == ViewCommits {
@@ -6132,7 +6226,7 @@ func (m *App) handleCommitsListClick(innerX, relY, paneW, paneH, screenX, mouseY
 	if vIdx >= 0 && vIdx < len(m.commitsView.VisualRows) {
 		cIdx := m.commitsView.VisualRows[vIdx].CommitIdx
 		if cIdx >= 0 && cIdx < len(m.commits) {
-			return m.handleCommitRowClick(cIdx)
+			return m.handleCommitRowClick(cIdx, screenX, mouseY)
 		}
 	}
 	return nil
@@ -7103,7 +7197,7 @@ func (m *App) runToolbarAction(id string) tea.Cmd {
 		m.closeContextMenu()
 		m.aiChat.HistoryOpen = false
 		m.welcome.Active = true
-		return m.loadNearbyReposCmd()
+		return tea.Batch(m.windowTitleCmd(), m.loadNearbyReposCmd())
 	case "fetch":
 		if m.gitClient == nil {
 			return nil
@@ -7248,7 +7342,18 @@ func (m *App) activateSettingsRow(idx int) tea.Cmd {
 	case 10:
 		m.toggleTelemetry()
 		return nil
+	case 11:
+		cmd := m.openLicensesModal()
+		m.modal.ReturnToSettings = true
+		return cmd
 	}
+	return nil
+}
+
+func (m *App) openLicensesModal() tea.Cmd {
+	m.closeModal()
+	m.modal.Kind = ModalLicenses
+	m.modal.LicensesOffset = 0
 	return nil
 }
 
@@ -7835,6 +7940,7 @@ func (m *App) resetRepoState() {
 	m.commitsView.SnapToCursor = true
 	m.commitsView.LastClickIdx = -1
 	m.commitsView.LastClickTime = time.Time{}
+	m.commitsView.LastClickFromHidden = false
 	m.invalidateCommitVisualRows()
 	m.commitsView.TagOverflowHits = nil
 	m.commitsView.CIHits = nil
@@ -7992,6 +8098,7 @@ func (m *App) openRepository(repoPath string) tea.Cmd {
 	gen := m.repoLoadGen
 	m.statusMsg = fmt.Sprintf(m.tr.StatusOpening, filepath.Base(repoPath))
 	return tea.Batch(
+		m.windowTitleCmd(),
 		loadCmd,
 		tea.Tick(500*time.Millisecond, func(time.Time) tea.Msg { return repoLoadSpinnerMsg{gen: gen} }),
 	)

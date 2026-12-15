@@ -38,6 +38,9 @@ type commitsState struct {
 	LastPaneW             int
 	LastClickIdx          int
 	LastClickTime         time.Time
+	LastClickX            int
+	LastClickY            int
+	LastClickFromHidden   bool
 	VisualRows            []commitVisualRow
 	TagOverflowHits       []tagOverflowHit
 	CIHits                []ciIconHit

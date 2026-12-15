@@ -511,7 +511,7 @@ func (m *App) closeRepoTab(idx int) tea.Cmd {
 		m.gitClient = nil
 		m.resetRepoState()
 		m.welcome.Active = true
-		return m.loadNearbyReposCmd()
+		return tea.Batch(m.windowTitleCmd(), m.loadNearbyReposCmd())
 	}
 	if idx < m.cfg.ActiveRepo {
 		m.cfg.ActiveRepo--

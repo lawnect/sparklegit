@@ -1,0 +1,16 @@
+id = "lawnect.sparklegit"
+name = "SparkleGit"
+version = "0.0.3"
+min_herdr_version = "0.7.0"
+description = "Fast Git & GitHub TUI client with integrated AI Assistant, TrueColor syntax highlighting, and full mouse + keyboard control"
+platforms = ["macos", "linux"]
+
+[[build]]
+command = ["bash", "./install.sh"]
+platforms = ["macos", "linux"]
+
+[[panes]]
+id = "sparklegit"
+title = "SparkleGit"
+placement = "overlay"
+command = ["bash", "-lc", "exec \"${HOME}/.local/bin/skg\""]

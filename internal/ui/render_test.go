@@ -576,6 +576,7 @@ func TestDefensiveEdgeCasesNoPanic(t *testing.T) {
 		ModalAgentPicker,
 		ModalModelPicker,
 		ModalHelp,
+		ModalLicenses,
 		ModalConfirm,
 		ModalSideBySideDiff,
 	}
@@ -1153,10 +1154,9 @@ func TestPerfAllPanesFast(t *testing.T) {
 	}
 }
 
-func TestDoubleClickCommitCheckoutConfirm(t *testing.T) {
+func TestOpenCommitCheckoutConfirm(t *testing.T) {
 	app := makeTestApp()
 	app.activeView = ViewCommits
-	app.layoutMode = "vertical"
 	app.commits = []git.Commit{
 		{
 			Hash:      "1111111111111111111111111111111111111111",
@@ -1177,67 +1177,20 @@ func TestDoubleClickCommitCheckoutConfirm(t *testing.T) {
 			},
 		},
 	}
-	app.graphRows = git.BuildGraph(app.commits)
-	app.invalidateCommitVisualRows()
-	_ = app.View()
 
-	sidebarW, _, _, _, _ := app.layout()
-	commitX := 1 + sidebarW + 1 + 5
-
-	// 1. Single click on commit 0 selects without opening Confirm modal
-	app.Update(tea.MouseMsg{X: commitX, Y: 6, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	if app.commitsView.LastClickIdx != 0 {
-		t.Fatalf("expected LastClickIdx=0 after single click, got %d", app.commitsView.LastClickIdx)
-	}
-	if app.modal.Kind == ModalConfirm {
-		t.Fatalf("single click should not open Confirm modal")
-	}
-
-	// 2. Double-click on commit 0 (has non-HEAD local branch) opens checkout Confirm for "feature/login"
-	app.Update(tea.MouseMsg{X: commitX, Y: 6, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	app.openCommitCheckoutConfirm(app.commits[0])
 	if app.modal.Kind != ModalConfirm {
-		t.Fatalf("expected ModalConfirm after double-click, got %v", app.modal.Kind)
+		t.Fatalf("expected ModalConfirm, got %v", app.modal.Kind)
 	}
 	if app.modal.Confirm.Action != "checkout" || app.modal.Confirm.Payload != "feature/login" {
 		t.Fatalf("unexpected Confirm target: action=%q payload=%q", app.modal.Confirm.Action, app.modal.Confirm.Payload)
 	}
-	if app.commitsView.LastClickIdx != -1 {
-		t.Fatalf("expected LastClickIdx=-1 after double-click modal open, got %d", app.commitsView.LastClickIdx)
-	}
-
-	// Close modal and verify a 3rd click does NOT immediately re-open Confirm modal
 	app.closeModal()
-	app.Update(tea.MouseMsg{X: commitX, Y: 6, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	if app.modal.Kind == ModalConfirm {
-		t.Fatalf("3rd click after modal close should behave as fresh single click, not re-open Confirm")
-	}
-	if app.commitsView.LastClickIdx != 0 {
-		t.Fatalf("expected LastClickIdx=0 after fresh single click, got %d", app.commitsView.LastClickIdx)
-	}
 
-	// 3. Test horizontal layout + commit without non-HEAD local branch + dirty working tree
-	app.layoutMode = "horizontal"
 	app.statusFiles = []git.FileChange{{Path: "dirty.go", WorkStatus: "M", Unstaged: true}}
-	app.commitsView.LastClickIdx = -1
-	app.invalidateCommitVisualRows()
-	_ = app.View()
-
-	// Find visual row Y for commit 1
-	vIdx1 := -1
-	for i, vr := range app.commitsView.VisualRows {
-		if vr.CommitIdx == 1 && !vr.IsTagRow && !vr.IsConnector {
-			vIdx1 = i
-			break
-		}
-	}
-	if vIdx1 < 0 {
-		t.Fatalf("could not find visual row for commit 1")
-	}
-	rowY := 6 + vIdx1 - app.commitsView.Offset
-	app.Update(tea.MouseMsg{X: commitX, Y: rowY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	app.Update(tea.MouseMsg{X: commitX, Y: rowY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	app.openCommitCheckoutConfirm(app.commits[1])
 	if app.modal.Kind != ModalConfirm {
-		t.Fatalf("expected ModalConfirm on horizontal double-click, got %v", app.modal.Kind)
+		t.Fatalf("expected ModalConfirm for detached commit, got %v", app.modal.Kind)
 	}
 	if app.modal.Confirm.Action != "checkout" || app.modal.Confirm.Payload != "2222222222222222222222222222222222222222" {
 		t.Fatalf("unexpected detached checkout payload: action=%q payload=%q", app.modal.Confirm.Action, app.modal.Confirm.Payload)
@@ -1298,6 +1251,7 @@ func TestSettingsSubModalBackNavigation(t *testing.T) {
 		{4, ModalGitHubAuth},
 		{5, ModalAgentPicker},
 		{6, ModalQuickLaunch},
+		{11, ModalLicenses},
 	}
 
 	for _, sr := range subRows {
@@ -4221,4 +4175,360 @@ func TestEventDrivenTelemetryPayloads(t *testing.T) {
 			t.Fatalf("telemetry payload leaked sensitive string %q: %s", forbidden, sAll)
 		}
 	}
+}
+
+func TestWindowTitleCmd(t *testing.T) {
+	app := makeTestApp()
+	assertTitle := func(want string, cmd tea.Cmd) {
+		t.Helper()
+		if cmd == nil {
+			t.Fatalf("expected non-nil window title cmd for %q", want)
+		}
+		got := cmd()
+		wantMsg := tea.SetWindowTitle(want)()
+		if got != wantMsg {
+			t.Fatalf("window title = %#v, want %#v", got, wantMsg)
+		}
+	}
+
+	// Active repo displays "SparkleGit · <repo>"
+	assertTitle("SparkleGit · demo-repo", app.windowTitleCmd())
+
+	// Welcome screen displays "SparkleGit" even when gitClient is present
+	app.SetShowWelcome(true)
+	assertTitle("SparkleGit", app.windowTitleCmd())
+
+	// No open repo (gitClient == nil) displays "SparkleGit"
+	app.SetShowWelcome(false)
+	app.gitClient = nil
+	assertTitle("SparkleGit", app.windowTitleCmd())
+
+	// Opening another repository updates to that repo's name
+	otherRepo := filepath.Join(t.TempDir(), "awesome-project")
+	app.openRepository(otherRepo)
+	assertTitle("SparkleGit · awesome-project", app.windowTitleCmd())
+}
+
+func TestLicensesModalFromSettings(t *testing.T) {
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prevProfile)
+	prevMode := TransparentMode
+	defer func() { TransparentMode = prevMode }()
+
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	app := makeTestApp()
+	app.SetTransparent(false)
+	if !app.SetTheme("sparkle-light") {
+		t.Fatalf("failed to apply sparkle-light theme")
+	}
+	app.SetLanguage("en")
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	app.welcome.Active = false
+
+	// 1. Settings modal shows row 11 ("Open Source Licenses" / "View ▸") and opens ModalLicenses
+	app.openSettingsModal()
+	settingsView := app.View()
+	assertNoMissingBg(t, "ModalSettingsWithLicensesEN", settingsView)
+	if !strings.Contains(ansi.Strip(settingsView), "Open Source Licenses") || !strings.Contains(ansi.Strip(settingsView), "View ▸") {
+		t.Fatalf("expected Open Source Licenses row in ModalSettings:\n%s", ansi.Strip(settingsView))
+	}
+
+	var licHit *modalHit
+	for i := range app.modal.RelHits {
+		if app.modal.RelHits[i].ID == "settings:item:11" {
+			licHit = &app.modal.RelHits[i]
+			break
+		}
+	}
+	if licHit == nil {
+		t.Fatalf("expected settings:item:11 hit in ModalSettings, got %+v", app.modal.RelHits)
+	}
+
+	// Clicking row 11 opens ModalLicenses with ReturnToSettings
+	app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + licHit.X1 + 1,
+		Y:      app.modal.ContentY + licHit.Y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	if app.modal.Kind != ModalLicenses || !app.modal.ReturnToSettings {
+		t.Fatalf("expected clicking settings:item:11 to open ModalLicenses with ReturnToSettings=true, got kind=%v return=%v", app.modal.Kind, app.modal.ReturnToSettings)
+	}
+
+	licView := app.View()
+	assertNoMissingBg(t, "ModalLicensesEN", licView)
+	plain := ansi.Strip(licView)
+	for _, want := range []string{
+		"Open Source Licenses",
+		"SparkleGit",
+		"Bubble Tea",
+		"Chroma",
+		"SwiftTerm",
+		"JetBrainsMono Nerd Font",
+		"MIT License",
+		"SIL Open Font License",
+		"Esc",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("expected %q in ModalLicenses view:\n%s", want, plain)
+		}
+	}
+
+	// 2. Korean localization renders properly
+	app.SetLanguage("ko")
+	app.openSettingsModal()
+	koSettings := ansi.Strip(app.View())
+	if !strings.Contains(koSettings, "오픈소스 라이선스") || !strings.Contains(koSettings, "보기 ▸") {
+		t.Fatalf("expected Korean Open Source Licenses row in ModalSettings:\n%s", koSettings)
+	}
+	app.activateSettingsRow(11)
+	koLicView := app.View()
+	assertNoMissingBg(t, "ModalLicensesKO", koLicView)
+	if !strings.Contains(ansi.Strip(koLicView), "오픈소스 라이선스") {
+		t.Fatalf("expected Korean title in ModalLicenses:\n%s", ansi.Strip(koLicView))
+	}
+
+	// 3. Scrolling works at compact height via keyboard & mouse wheel
+	app.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
+	_ = app.View()
+	if app.modal.LicensesTotal <= app.modal.LicensesViewH {
+		t.Fatalf("expected scrollable licenses content at height=20, got total=%d viewH=%d", app.modal.LicensesTotal, app.modal.LicensesViewH)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if app.modal.LicensesOffset != 1 {
+		t.Fatalf("expected j key to scroll LicensesOffset to 1, got %d", app.modal.LicensesOffset)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+	if app.modal.LicensesOffset <= 1 {
+		t.Fatalf("expected PgDown to scroll LicensesOffset further, got %d", app.modal.LicensesOffset)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+	prevOff := app.modal.LicensesOffset
+	app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + 2,
+		Y:      app.modal.ContentY + 3,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonWheelUp,
+	})
+	if app.modal.LicensesOffset >= prevOff {
+		t.Fatalf("expected mouse wheel up to decrease LicensesOffset from %d, got %d", prevOff, app.modal.LicensesOffset)
+	}
+
+	// 4. Esc returns cleanly to ModalSettings, and Esc again closes to ModalNone
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.modal.Kind != ModalSettings {
+		t.Fatalf("expected Esc from ModalLicenses to return to ModalSettings, got %v", app.modal.Kind)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.modal.Kind != ModalNone {
+		t.Fatalf("expected Esc from ModalSettings to close to ModalNone, got %v", app.modal.Kind)
+	}
+
+	// 5. Enter and top-right close button also close cleanly
+	app.openSettingsModal()
+	app.activateSettingsRow(11)
+	_ = app.View()
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if app.modal.Kind != ModalSettings {
+		t.Fatalf("expected Enter from ModalLicenses to return to ModalSettings, got %v", app.modal.Kind)
+	}
+	app.activateSettingsRow(11)
+	_ = app.View()
+	var closeHit *modalHit
+	for i := range app.modal.RelHits {
+		if app.modal.RelHits[i].ID == "modal:close" {
+			closeHit = &app.modal.RelHits[i]
+			break
+		}
+	}
+	if closeHit == nil {
+		t.Fatalf("expected modal:close hit in ModalLicenses")
+	}
+	app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + closeHit.X1,
+		Y:      app.modal.ContentY + closeHit.Y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	if app.modal.Kind != ModalNone {
+		t.Fatalf("expected clicking close button to close ModalLicenses to ModalNone, got %v", app.modal.Kind)
+	}
+}
+
+func TestCommitListClickDetailToggleAndQuickPreview(t *testing.T) {
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prevProfile)
+
+	app := makeTestApp()
+	app.SetTransparent(false)
+	app.SetTheme("sparkle-light")
+	app.Update(tea.WindowSizeMsg{Width: 160, Height: 44})
+	app.activeView = ViewCommits
+	app.commits = []git.Commit{
+		{
+			Hash:      "1111111111111111111111111111111111111111",
+			ShortHash: "1111111",
+			Subject:   "first commit with tags that wrap in narrow vertical split",
+			Author:    "alice",
+			Refs: []git.Ref{
+				{Name: "main", Type: "branch", IsHead: true},
+				{Name: "v1.0.0-alpha.1", Type: "tag"},
+				{Name: "v1.0.0-alpha.2", Type: "tag"},
+			},
+		},
+	}
+	for i := 1; i < 30; i++ {
+		h := fmt.Sprintf("%040x", i+1)
+		app.commits = append(app.commits, git.Commit{
+			Hash:      h,
+			ShortHash: h[:7],
+			Subject:   fmt.Sprintf("commit %d", i),
+			Author:    "bob",
+		})
+	}
+	app.graphRows = git.BuildGraph(app.commits)
+	app.invalidateCommitVisualRows()
+
+	sidebarW, mainW, _, topH, _ := app.layout()
+	leftW, _ := app.commitsSplitWidths(mainW)
+	commitX := 1 + sidebarW + 1 + 5
+	wideCommitX := 1 + sidebarW + 1 + leftW + 10 // inside full-width list when detailHidden, in right detail pane when split
+	contentTop := app.contentTopY()
+
+	findCommitRowY := func(cIdx int) int {
+		for i, vr := range app.commitsView.VisualRows {
+			if vr.CommitIdx == cIdx && !vr.IsTagRow && !vr.IsConnector {
+				return contentTop + i - app.commitsView.Offset
+			}
+		}
+		t.Fatalf("could not find visual row for commit %d", cIdx)
+		return 0
+	}
+
+	// 1. With detailHidden=true, single-click reopens detail pane and preserves vertical layoutMode
+	app.layoutMode = "vertical"
+	app.detailHidden = true
+	app.invalidateCommitVisualRows()
+	_ = app.View()
+	row1Y := findCommitRowY(1)
+	app.Update(tea.MouseMsg{X: commitX, Y: row1Y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.detailHidden || !app.isDetailPaneVisible() {
+		t.Fatalf("expected single-click on commit row to reopen detail pane (detailHidden=false)")
+	}
+	if app.layoutMode != "vertical" || app.isHorizontalLayout() {
+		t.Fatalf("expected vertical layoutMode restored on single-click, got layoutMode=%q", app.layoutMode)
+	}
+	if app.modal.Kind != ModalNone {
+		t.Fatalf("expected single-click not to open modal, got %v", app.modal.Kind)
+	}
+	if app.commitsView.Cursor != 1 {
+		t.Fatalf("expected cursor=1 after single-click, got %d", app.commitsView.Cursor)
+	}
+	assertNoMissingBg(t, "CommitSingleClickReopenVertical", app.View())
+
+	// 2. With detailHidden=true and horizontal layoutMode, single-click reopens detail pane and preserves horizontal layoutMode
+	app.layoutMode = "horizontal"
+	app.setDetailHidden(true)
+	app.commitsView.LastClickIdx = -1
+	app.commitsView.LastClickTime = time.Time{}
+	app.invalidateCommitVisualRows()
+	_ = app.View()
+	row2Y := findCommitRowY(2)
+	app.Update(tea.MouseMsg{X: commitX, Y: row2Y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.detailHidden || !app.isDetailPaneVisible() {
+		t.Fatalf("expected single-click in horizontal mode to reopen detail pane")
+	}
+	if app.layoutMode != "horizontal" || !app.isHorizontalLayout() {
+		t.Fatalf("expected horizontal layoutMode preserved on single-click, got layoutMode=%q", app.layoutMode)
+	}
+	if app.modal.Kind != ModalNone {
+		t.Fatalf("expected single-click not to open modal, got %v", app.modal.Kind)
+	}
+	assertNoMissingBg(t, "CommitSingleClickReopenHorizontal", app.View())
+
+	// 3. Double-click starting from detailHidden=false (vertical & horizontal): opens ModalQuickPreview AND sets detailHidden=true
+	for _, mode := range []string{"vertical", "horizontal"} {
+		app.layoutMode = mode
+		app.setDetailHidden(false)
+		app.commitsView.LastClickIdx = -1
+		app.commitsView.LastClickTime = time.Time{}
+		app.invalidateCommitVisualRows()
+		_ = app.View()
+		y0 := findCommitRowY(0)
+		app.Update(tea.MouseMsg{X: commitX, Y: y0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		_ = app.View()
+		app.Update(tea.MouseMsg{X: commitX, Y: y0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if app.modal.Kind != ModalQuickPreview || app.modal.QuickPreview.Kind != "commit" || app.modal.QuickPreview.Hash != app.commits[0].Hash {
+			t.Fatalf("%s (detailHidden started false): expected ModalQuickPreview for commit 0, got kind=%v qp=%+v", mode, app.modal.Kind, app.modal.QuickPreview)
+		}
+		if !app.detailHidden || app.isDetailPaneVisible() {
+			t.Fatalf("%s (detailHidden started false): expected detailHidden=true when ModalQuickPreview opens", mode)
+		}
+		assertNoMissingBg(t, "DoubleClickFromOpen_"+mode, app.View())
+		app.closeModal()
+
+		// A fresh 3rd click reopens detailHidden=false without re-opening ModalQuickPreview
+		app.Update(tea.MouseMsg{X: commitX, Y: y0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if app.modal.Kind != ModalNone {
+			t.Fatalf("%s: 3rd click after modal close should not re-open ModalQuickPreview, got %v", mode, app.modal.Kind)
+		}
+		if app.detailHidden {
+			t.Fatalf("%s: 3rd click after modal close should reopen detailHidden=false", mode)
+		}
+	}
+
+	// 4. Double-click starting from detailHidden=true in vertical mode (including right half wideCommitX and shifted visual rows when View() runs between clicks)
+	app.layoutMode = "vertical"
+	app.setDetailHidden(true)
+	app.commitsView.LastClickIdx = -1
+	app.commitsView.LastClickTime = time.Time{}
+	app.invalidateCommitVisualRows()
+	_ = app.View()
+	y1 := findCommitRowY(1)
+	app.Update(tea.MouseMsg{X: wideCommitX, Y: y1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.detailHidden {
+		t.Fatalf("expected Click 1 from detailHidden=true to set detailHidden=false")
+	}
+	_ = app.View() // Re-renders split vertical layout; commit 0 tags wrap and wideCommitX is now in right pane
+	app.Update(tea.MouseMsg{X: wideCommitX, Y: y1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.modal.Kind != ModalQuickPreview || app.modal.QuickPreview.Kind != "commit" || app.modal.QuickPreview.Hash != app.commits[1].Hash {
+		t.Fatalf("vertical (detailHidden started true): expected ModalQuickPreview for commit 1, got kind=%v qp=%+v", app.modal.Kind, app.modal.QuickPreview)
+	}
+	if !app.detailHidden || app.isDetailPaneVisible() {
+		t.Fatalf("vertical (detailHidden started true): expected detailHidden=true after double-click")
+	}
+	assertNoMissingBg(t, "DoubleClickFromHidden_vertical", app.View())
+	app.closeModal()
+
+	// 5. Double-click starting from detailHidden=true in horizontal mode (including row below topH where detail pane sits after Click 1)
+	app.layoutMode = "horizontal"
+	app.setDetailHidden(true)
+	app.commitsView.LastClickIdx = -1
+	app.commitsView.LastClickTime = time.Time{}
+	app.invalidateCommitVisualRows()
+	_ = app.View()
+	lowIdx := topH + 3
+	if lowIdx >= len(app.commits) {
+		lowIdx = len(app.commits) - 1
+	}
+	yLow := findCommitRowY(lowIdx)
+	if yLow-contentTop < topH {
+		t.Fatalf("expected target commit row %d to be below topH=%d (relY=%d)", lowIdx, topH, yLow-contentTop)
+	}
+	app.Update(tea.MouseMsg{X: commitX, Y: yLow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.detailHidden {
+		t.Fatalf("expected horizontal Click 1 from detailHidden=true to set detailHidden=false")
+	}
+	_ = app.View() // Re-renders horizontal split; yLow is now inside the bottom detail pane
+	app.Update(tea.MouseMsg{X: commitX, Y: yLow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.modal.Kind != ModalQuickPreview || app.modal.QuickPreview.Kind != "commit" || app.modal.QuickPreview.Hash != app.commits[lowIdx].Hash {
+		t.Fatalf("horizontal (detailHidden started true): expected ModalQuickPreview for commit %d, got kind=%v qp=%+v", lowIdx, app.modal.Kind, app.modal.QuickPreview)
+	}
+	if !app.detailHidden || app.isDetailPaneVisible() {
+		t.Fatalf("horizontal (detailHidden started true): expected detailHidden=true after double-click")
+	}
+	assertNoMissingBg(t, "DoubleClickFromHidden_horizontal", app.View())
 }

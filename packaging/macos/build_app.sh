@@ -40,14 +40,32 @@ done
 APP_DIR="${OUT_DIR}/SparkleGit.app"
 DMG_PATH="${OUT_DIR}/SparkleGit_${VERSION}_darwin_universal.dmg"
 SHORT_VERSION="${VERSION#v}"
+SWIFT_PKG_DIR="${SCRIPT_DIR}/SparkleGitApp"
+FONT_CACHE_DIR="${SCRIPT_DIR}/.cache/fonts"
 
 CLEANUP_DIRS=()
 cleanup() {
   for dir in "${CLEANUP_DIRS[@]:-}"; do
-    [[ -n "${dir}" ]] && rm -rf "${dir}"
+    if [[ -n "${dir}" ]]; then
+      rm -rf "${dir}"
+    fi
   done
 }
 trap cleanup EXIT
+
+ensure_font() {
+  local filename="$1"
+  local url="$2"
+  local cached_path="${FONT_CACHE_DIR}/${filename}"
+
+  if [[ ! -s "${cached_path}" ]]; then
+    mkdir -p "${FONT_CACHE_DIR}"
+    local tmp_path="${cached_path}.tmp.$$"
+    echo "Downloading ${filename}..."
+    curl -fsSL -o "${tmp_path}" "${url}"
+    mv "${tmp_path}" "${cached_path}"
+  fi
+}
 
 build_app() {
   if [[ ! -f "${ARM64_BIN}" ]]; then
@@ -62,23 +80,46 @@ build_app() {
     echo "Missing icon: ${SCRIPT_DIR}/AppIcon.icns" >&2
     exit 1
   fi
+  if [[ ! -f "${SWIFT_PKG_DIR}/Package.swift" ]]; then
+    echo "Missing SwiftPM package: ${SWIFT_PKG_DIR}/Package.swift" >&2
+    exit 1
+  fi
+
+  ensure_font \
+    "JetBrainsMonoNerdFontMono-Regular.ttf" \
+    "https://github.com/ryanoasis/nerd-fonts/raw/v3.3.0/patched-fonts/JetBrainsMono/Ligatures/Regular/JetBrainsMonoNerdFontMono-Regular.ttf"
+  ensure_font \
+    "JetBrainsMonoNerdFontMono-Bold.ttf" \
+    "https://github.com/ryanoasis/nerd-fonts/raw/v3.3.0/patched-fonts/JetBrainsMono/Ligatures/Bold/JetBrainsMonoNerdFontMono-Bold.ttf"
+
+  swift build --package-path "${SWIFT_PKG_DIR}" -c release --arch arm64 --arch x86_64
+  local swift_bin_dir
+  swift_bin_dir="$(swift build --package-path "${SWIFT_PKG_DIR}" -c release --arch arm64 --arch x86_64 --show-bin-path)"
+  local universal_bin="${swift_bin_dir}/SparkleGit"
+  if [[ ! -f "${universal_bin}" && -f "${SWIFT_PKG_DIR}/.build/apple/Products/Release/SparkleGit" ]]; then
+    universal_bin="${SWIFT_PKG_DIR}/.build/apple/Products/Release/SparkleGit"
+  fi
+  if [[ ! -f "${universal_bin}" && -f "${SWIFT_PKG_DIR}/.build/out/Products/Release/SparkleGit" ]]; then
+    universal_bin="${SWIFT_PKG_DIR}/.build/out/Products/Release/SparkleGit"
+  fi
+  if [[ ! -f "${universal_bin}" ]]; then
+    echo "Missing built universal executable: ${universal_bin}" >&2
+    exit 1
+  fi
 
   rm -rf "${APP_DIR}"
-  mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+  mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources/Fonts"
 
   lipo -create "${ARM64_BIN}" "${AMD64_BIN}" -output "${APP_DIR}/Contents/MacOS/skg"
   chmod 755 "${APP_DIR}/Contents/MacOS/skg"
 
-  local tmp_work
-  tmp_work="$(mktemp -d)"
-  CLEANUP_DIRS+=("${tmp_work}")
-
-  swiftc -O -target arm64-apple-macos13.0 "${SCRIPT_DIR}/Launcher.swift" -o "${tmp_work}/SparkleGit_arm64"
-  swiftc -O -target x86_64-apple-macos13.0 "${SCRIPT_DIR}/Launcher.swift" -o "${tmp_work}/SparkleGit_amd64"
-  lipo -create "${tmp_work}/SparkleGit_arm64" "${tmp_work}/SparkleGit_amd64" -output "${APP_DIR}/Contents/MacOS/SparkleGit"
+  cp "${universal_bin}" "${APP_DIR}/Contents/MacOS/SparkleGit"
   chmod 755 "${APP_DIR}/Contents/MacOS/SparkleGit"
 
   cp "${SCRIPT_DIR}/AppIcon.icns" "${APP_DIR}/Contents/Resources/AppIcon.icns"
+  cp "${FONT_CACHE_DIR}/JetBrainsMonoNerdFontMono-Regular.ttf" "${APP_DIR}/Contents/Resources/Fonts/JetBrainsMonoNerdFontMono-Regular.ttf"
+  cp "${FONT_CACHE_DIR}/JetBrainsMonoNerdFontMono-Bold.ttf" "${APP_DIR}/Contents/Resources/Fonts/JetBrainsMonoNerdFontMono-Bold.ttf"
+  chmod 644 "${APP_DIR}/Contents/Resources/Fonts/"*.ttf
 
   cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -105,8 +146,8 @@ build_app() {
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
-  <key>LSUIElement</key>
-  <true/>
+  <key>ATSApplicationFontsPath</key>
+  <string>Fonts</string>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>

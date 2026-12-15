@@ -405,6 +405,9 @@ func TestAllComponentsOpaqueLightNoBlackHoles(t *testing.T) {
 	app.modal.Kind = ModalHelp
 	check("ModalHelp")
 
+	app.openLicensesModal()
+	check("ModalLicenses")
+
 	app.tags = []git.Tag{
 		{Name: "v1.0.0", Hash: app.commits[0].Hash},
 		{Name: "v2.0.0", Hash: "deadbeef"},

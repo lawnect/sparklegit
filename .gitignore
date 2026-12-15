@@ -6,3 +6,5 @@ dist/
 .DS_Store
 .env
 .env.local
+packaging/macos/.cache/
+packaging/macos/SparkleGitApp/.build/
