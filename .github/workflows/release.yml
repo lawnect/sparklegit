@@ -50,8 +50,19 @@ jobs:
             CGO_ENABLED=0 GOOS=darwin GOARCH="${arch}" go build -trimpath -ldflags "${LDFLAGS}" -o "dist/darwin_${arch}/skg" ./cmd/sparklegit
           done
 
+      - name: Build SparkleGit.app
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ARM64_BIN="dist/darwin_arm64/skg" \
+          AMD64_BIN="dist/darwin_amd64/skg" \
+          OUT_DIR="dist" \
+          ./packaging/macos/build_app.sh
+
       - name: Sign and notarize macOS binaries
         env:
+          VERSION: ${{ github.ref_name }}
           APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
           APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -100,6 +111,15 @@ jobs:
             codesign --verify --strict --verbose=2 "${BIN}"
           done
 
+          codesign --force --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" dist/SparkleGit.app/Contents/MacOS/skg
+          codesign --force --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" dist/SparkleGit.app/Contents/MacOS/SparkleGit
+          codesign --force --options runtime --timestamp --sign "${APPLE_SIGNING_IDENTITY}" dist/SparkleGit.app
+          codesign --verify --deep --strict --verbose=2 dist/SparkleGit.app
+
+          DMG_PATH="dist/SparkleGit_${VERSION}_darwin_universal.dmg"
+          OUT_DIR="dist" VERSION="${VERSION}" ./packaging/macos/build_app.sh --dmg-only
+          codesign --force --timestamp --sign "${APPLE_SIGNING_IDENTITY}" "${DMG_PATH}"
+
           if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]; then
             for arch in arm64 amd64; do
               BIN="dist/darwin_${arch}/skg"
@@ -111,6 +131,13 @@ jobs:
                 --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
                 --wait
             done
+
+            xcrun notarytool submit "${DMG_PATH}" \
+              --apple-id "${APPLE_ID}" \
+              --team-id "${APPLE_TEAM_ID}" \
+              --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+              --wait
+            xcrun stapler staple "${DMG_PATH}"
           fi
 
       - name: Clean up signing keychain and temporary files
@@ -128,12 +155,17 @@ jobs:
             cp LICENSE README.md "dist/darwin_${arch}/"
             COPYFILE_DISABLE=1 tar -czf "dist/sparklegit_${VERSION}_darwin_${arch}.tar.gz" -C "dist/darwin_${arch}" skg LICENSE README.md
           done
+          if [ ! -f "dist/SparkleGit_${VERSION}_darwin_universal.dmg" ]; then
+            OUT_DIR="dist" VERSION="${VERSION}" ./packaging/macos/build_app.sh --dmg-only
+          fi
 
       - name: Upload macOS release archives
         uses: actions/upload-artifact@v4
         with:
           name: macos-assets
-          path: dist/sparklegit_*_darwin_*.tar.gz
+          path: |
+            dist/sparklegit_*_darwin_*.tar.gz
+            dist/SparkleGit_*_darwin_universal.dmg
           if-no-files-found: error
 
   build-linux:
@@ -209,7 +241,7 @@ jobs:
         working-directory: release-assets
         run: |
           set -euo pipefail
-          sha256sum *.tar.gz > checksums.txt
+          sha256sum *.tar.gz *.dmg > checksums.txt
 
       - name: Create GitHub Release
         working-directory: release-assets
@@ -219,6 +251,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh release create "${VERSION}" *.tar.gz checksums.txt \
+          gh release create "${VERSION}" *.tar.gz *.dmg checksums.txt \
             --title "SparkleGit ${VERSION}" \
             --generate-notes

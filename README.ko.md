@@ -31,6 +31,8 @@ skg
 ```
 
 > macOS(Apple Silicon/Intel **Apple Developer ID 서명 및 공증 완료**)와 Linux(amd64/arm64)용 `skg`를 SHA-256 검증 후 `~/.local/bin`에 자동 설치합니다. Git 폴더 안에서 `skg`를 실행하면 해당 저장소로 바로 열리며, 일반 폴더에서는 시작 화면이 열립니다.
+>
+> **macOS 앱:** GitHub Releases에서 [macOS App (`SparkleGit.app` `.dmg`, Universal Apple Silicon + Intel, 서명 및 공증 완료)](https://github.com/lawnect/sparklegit/releases/latest)을 다운로드할 수 있습니다.
 
 ---
 

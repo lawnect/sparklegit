@@ -31,6 +31,8 @@ skg
 ```
 
 > Installs `skg` (macOS Apple Silicon/Intel **Developer ID signed & notarized**, and Linux amd64/arm64) into `~/.local/bin` with SHA-256 verification. Run `skg` inside any Git folder to jump straight into that repository, or run anywhere to open the Welcome Launcher.
+>
+> **macOS App:** Download the [macOS App (`SparkleGit.app` `.dmg`, Universal Apple Silicon + Intel, signed & notarized)](https://github.com/lawnect/sparklegit/releases/latest) from GitHub Releases.
 
 ---
 
