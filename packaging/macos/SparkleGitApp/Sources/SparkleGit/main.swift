@@ -15,6 +15,7 @@ private enum FontConfig {
     static let step: CGFloat = 1.0
     static let primaryPostScriptName = "JetBrainsMonoNFM-Regular"
     static let fallbackFamilyName = "JetBrainsMono Nerd Font Mono"
+    static let koreanDefaultFontName = "D2Coding"
     static let syncPollInterval: TimeInterval = 0.35
 }
 
@@ -96,11 +97,38 @@ private func resolveFallbackFonts(for primaryFont: NSFont) -> [NSFont] {
 }
 
 @MainActor
+private func isKoreanDefaultLanguage() -> Bool {
+    let configURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".config/sparklegit/config.json", isDirectory: false)
+    if let data = try? Data(contentsOf: configURL),
+       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+       let rawLanguage = json["language"] as? String {
+        let language = rawLanguage.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if language == "ko" {
+            return true
+        }
+        if !language.isEmpty && language != "auto" {
+            return false
+        }
+    }
+    return Locale.preferredLanguages.first?.lowercased().hasPrefix("ko") == true
+}
+
+@MainActor
+private func defaultTerminalFontName() -> String {
+    isKoreanDefaultLanguage() ? FontConfig.koreanDefaultFontName : FontConfig.fallbackFamilyName
+}
+
+@MainActor
 private func resolveTerminalFont(size: CGFloat) -> NSFont {
     let clamped = clampFontSize(size)
     if let customName = savedFontName(),
        let customFont = lookupFont(named: customName, size: clamped) {
         return customFont
+    }
+    if isKoreanDefaultLanguage(),
+       let d2coding = lookupFont(named: FontConfig.koreanDefaultFontName, size: clamped) {
+        return d2coding
     }
     if let primary = NSFont(name: FontConfig.primaryPostScriptName, size: clamped) {
         return primary
@@ -150,7 +178,7 @@ private enum AppFontSync {
     static func writeCurrentFont() -> Date? {
         let url = fileURL()
         let payload = AppFontSyncPayload(
-            fontName: savedFontName() ?? FontConfig.fallbackFamilyName,
+            fontName: savedFontName() ?? defaultTerminalFontName(),
             fontSize: Double(clampFontSize(savedFontSize()))
         )
         let encoder = JSONEncoder()
@@ -184,7 +212,7 @@ private enum ShellEnvironmentBuilder {
         env["LANG"] = resolveUTF8Locale(existing: env["LANG"])
         env["PATH"] = buildEnrichedPath(homeDir: homeDir, existingPath: env["PATH"])
         env["SPARKLEGIT_APP"] = "1"
-        env["SPARKLEGIT_APP_FONT"] = savedFontName() ?? FontConfig.fallbackFamilyName
+        env["SPARKLEGIT_APP_FONT"] = savedFontName() ?? defaultTerminalFontName()
         env["SPARKLEGIT_APP_FONT_SIZE"] = formatFontSize(savedFontSize())
         env["SPARKLEGIT_APP_FONT_FILE"] = fontFileURL.path
 
@@ -650,16 +678,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func changeFontDialog(_ sender: Any?) {
+        let defaultFontName = defaultTerminalFontName()
         let alert = NSAlert()
         alert.messageText = "Change Font"
-        alert.informativeText = "Enter a font family or PostScript name (leave blank for bundled JetBrainsMono Nerd Font Mono):"
+        alert.informativeText = "Enter a font family or PostScript name (leave blank for bundled \(defaultFontName)):"
         alert.alertStyle = .informational
         alert.addButton(withTitle: "Apply")
         alert.addButton(withTitle: "Font Panel...")
         alert.addButton(withTitle: "Cancel")
 
         let inputField = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-        inputField.placeholderString = FontConfig.fallbackFamilyName
+        inputField.placeholderString = defaultFontName
         inputField.stringValue = savedFontName() ?? ""
         alert.accessoryView = inputField
         alert.window.initialFirstResponder = inputField

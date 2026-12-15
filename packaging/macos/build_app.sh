@@ -67,6 +67,31 @@ ensure_font() {
   fi
 }
 
+ensure_d2coding() {
+  local regular_path="${FONT_CACHE_DIR}/D2Coding-Regular.ttf"
+  local bold_path="${FONT_CACHE_DIR}/D2Coding-Bold.ttf"
+
+  if [[ -s "${regular_path}" && -s "${bold_path}" ]]; then
+    return
+  fi
+
+  mkdir -p "${FONT_CACHE_DIR}"
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  CLEANUP_DIRS+=("${tmp_dir}")
+
+  local zip_path="${tmp_dir}/D2Coding.zip"
+  echo "Downloading D2Coding font..."
+  curl -fsSL -o "${zip_path}" "https://github.com/naver/d2codingfont/releases/download/VER1.3.2/D2Coding-Ver1.3.2-20180524.zip"
+  unzip -q -j -o "${zip_path}" \
+    "D2Coding/D2Coding-Ver1.3.2-20180524.ttf" \
+    "D2Coding/D2CodingBold-Ver1.3.2-20180524.ttf" \
+    -d "${tmp_dir}"
+
+  mv "${tmp_dir}/D2Coding-Ver1.3.2-20180524.ttf" "${regular_path}"
+  mv "${tmp_dir}/D2CodingBold-Ver1.3.2-20180524.ttf" "${bold_path}"
+}
+
 build_app() {
   if [[ ! -f "${ARM64_BIN}" ]]; then
     echo "Missing arm64 binary: ${ARM64_BIN}" >&2
@@ -91,6 +116,7 @@ build_app() {
   ensure_font \
     "JetBrainsMonoNerdFontMono-Bold.ttf" \
     "https://github.com/ryanoasis/nerd-fonts/raw/v3.3.0/patched-fonts/JetBrainsMono/Ligatures/Bold/JetBrainsMonoNerdFontMono-Bold.ttf"
+  ensure_d2coding
 
   swift build --package-path "${SWIFT_PKG_DIR}" -c release --arch arm64
   swift build --package-path "${SWIFT_PKG_DIR}" -c release --arch x86_64
@@ -118,6 +144,8 @@ build_app() {
   cp "${SCRIPT_DIR}/AppIcon.icns" "${APP_DIR}/Contents/Resources/AppIcon.icns"
   cp "${FONT_CACHE_DIR}/JetBrainsMonoNerdFontMono-Regular.ttf" "${APP_DIR}/Contents/Resources/Fonts/JetBrainsMonoNerdFontMono-Regular.ttf"
   cp "${FONT_CACHE_DIR}/JetBrainsMonoNerdFontMono-Bold.ttf" "${APP_DIR}/Contents/Resources/Fonts/JetBrainsMonoNerdFontMono-Bold.ttf"
+  cp "${FONT_CACHE_DIR}/D2Coding-Regular.ttf" "${APP_DIR}/Contents/Resources/Fonts/D2Coding-Regular.ttf"
+  cp "${FONT_CACHE_DIR}/D2Coding-Bold.ttf" "${APP_DIR}/Contents/Resources/Fonts/D2Coding-Bold.ttf"
   chmod 644 "${APP_DIR}/Contents/Resources/Fonts/"*.ttf
 
   cat > "${APP_DIR}/Contents/Info.plist" <<EOF
