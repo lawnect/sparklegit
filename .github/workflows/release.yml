@@ -83,9 +83,11 @@ jobs:
           done < <(security list-keychains -d user)
           security list-keychains -d user -s "${KEYCHAIN_PATH}" "${EXISTING_KEYCHAINS[@]}"
 
-          printf '%s' "${APPLE_DEVELOPER_ID_CERT_P12}" | base64 --decode > "${CERT_PATH}"
+          printf '%s' "${APPLE_DEVELOPER_ID_CERT_P12}" | tr -d '[:space:]' | base64 --decode > "${CERT_PATH}"
+          ls -lh "${CERT_PATH}"
           security import "${CERT_PATH}" \
             -k "${KEYCHAIN_PATH}" \
+            -f pkcs12 \
             -P "${APPLE_DEVELOPER_ID_CERT_PASSWORD}" \
             -A \
             -T /usr/bin/codesign \
