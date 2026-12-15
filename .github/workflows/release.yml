@@ -254,3 +254,141 @@ jobs:
           gh release create "${VERSION}" *.tar.gz *.dmg checksums.txt \
             --title "SparkleGit ${VERSION}" \
             --generate-notes
+
+      - name: Upload checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release-assets/checksums.txt
+          if-no-files-found: error
+
+  update-homebrew:
+    if: github.repository == 'lawnect/sparklegit'
+    needs:
+      - publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Download release checksums
+        uses: actions/download-artifact@v4
+        with:
+          name: release-checksums
+          path: release-checksums
+
+      - name: Update lawnect/homebrew-tap Formula and Cask
+        env:
+          VERSION: ${{ github.ref_name }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap update."
+            exit 0
+          fi
+
+          VER="${VERSION#v}"
+          CHECKSUMS_FILE="release-checksums/checksums.txt"
+
+          extract_sha() {
+            local file="$1"
+            local sha
+            sha="$(awk -v target="${file}" '$2 == target { print $1; exit }' "${CHECKSUMS_FILE}")"
+            if [ -z "${sha}" ]; then
+              echo "Missing SHA-256 checksum for ${file}" >&2
+              exit 1
+            fi
+            printf '%s' "${sha}"
+          }
+
+          SHA_DARWIN_ARM64="$(extract_sha "sparklegit_${VERSION}_darwin_arm64.tar.gz")"
+          SHA_DARWIN_AMD64="$(extract_sha "sparklegit_${VERSION}_darwin_amd64.tar.gz")"
+          SHA_LINUX_ARM64="$(extract_sha "sparklegit_${VERSION}_linux_arm64.tar.gz")"
+          SHA_LINUX_AMD64="$(extract_sha "sparklegit_${VERSION}_linux_amd64.tar.gz")"
+          SHA_DMG="$(extract_sha "SparkleGit_${VERSION}_darwin_universal.dmg")"
+
+          git clone --quiet "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/lawnect/homebrew-tap.git" tap-repo
+          cd tap-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          mkdir -p Formula Casks
+
+          cat <<EOF > Formula/sparklegit.rb
+          class Sparklegit < Formula
+            desc "Fast Git & GitHub TUI client with integrated AI Assistant"
+            homepage "https://github.com/lawnect/sparklegit"
+            version "${VER}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/lawnect/sparklegit/releases/download/v#{version}/sparklegit_v#{version}_darwin_arm64.tar.gz"
+                sha256 "${SHA_DARWIN_ARM64}"
+              else
+                url "https://github.com/lawnect/sparklegit/releases/download/v#{version}/sparklegit_v#{version}_darwin_amd64.tar.gz"
+                sha256 "${SHA_DARWIN_AMD64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/lawnect/sparklegit/releases/download/v#{version}/sparklegit_v#{version}_linux_arm64.tar.gz"
+                sha256 "${SHA_LINUX_ARM64}"
+              else
+                url "https://github.com/lawnect/sparklegit/releases/download/v#{version}/sparklegit_v#{version}_linux_amd64.tar.gz"
+                sha256 "${SHA_LINUX_AMD64}"
+              end
+            end
+
+            def install
+              bin.install "skg"
+              bin.install_symlink "skg" => "sparklegit"
+            end
+
+            test do
+              assert_predicate bin/"skg", :executable?
+            end
+          end
+          EOF
+
+          cat <<EOF > Casks/sparklegit.rb
+          cask "sparklegit" do
+            version "${VER}"
+            sha256 "${SHA_DMG}"
+
+            url "https://github.com/lawnect/sparklegit/releases/download/v#{version}/SparkleGit_v#{version}_darwin_universal.dmg"
+            name "SparkleGit"
+            desc "Fast Git & GitHub TUI client with integrated AI Assistant"
+            homepage "https://github.com/lawnect/sparklegit"
+
+            depends_on macos: ">= :ventura"
+
+            app "SparkleGit.app"
+          end
+          EOF
+
+          if [ -f README.md ] && ! grep -q '^## SparkleGit$' README.md; then
+            cat <<'EOF' >> README.md
+
+          ## SparkleGit
+
+          ```sh
+          # CLI (macOS & Linux)
+          brew install lawnect/tap/sparklegit
+
+          # macOS App
+          brew install --cask lawnect/tap/sparklegit
+          ```
+
+          SparkleGit is a fast Git & GitHub TUI client with an integrated AI Assistant,
+          TrueColor syntax highlighting, and full mouse + keyboard control.
+          EOF
+          fi
+
+          if [ -f README.md ]; then
+            git add Formula/sparklegit.rb Casks/sparklegit.rb README.md
+          else
+            git add Formula/sparklegit.rb Casks/sparklegit.rb
+          fi
+          git diff --cached --quiet || (git commit -m "sparklegit ${VERSION}" && git push --quiet origin HEAD)

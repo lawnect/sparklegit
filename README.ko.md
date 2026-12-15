@@ -28,6 +28,14 @@
 ## ⚡ 빠른 시작
 
 ```bash
+# Homebrew (CLI)
+brew install lawnect/tap/sparklegit
+
+# Homebrew (macOS App)
+brew install --cask lawnect/tap/sparklegit
+```
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/lawnect/sparklegit/main/install.sh | bash
 skg
 ```
@@ -92,6 +100,18 @@ skg
 ## 🚀 설치 및 빠른 시작
 
 ### 설치 (macOS & Linux)
+
+**Homebrew (macOS & Linux):**
+
+```bash
+# Homebrew (CLI)
+brew install lawnect/tap/sparklegit
+
+# Homebrew (macOS App)
+brew install --cask lawnect/tap/sparklegit
+```
+
+**설치 스크립트 (`curl | bash`):**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lawnect/sparklegit/main/install.sh | bash
