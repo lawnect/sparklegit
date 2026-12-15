@@ -51,10 +51,6 @@ jobs:
           done
 
       - name: Sign and notarize macOS binaries
-        if: >-
-          secrets.APPLE_DEVELOPER_ID_CERT_P12 != '' &&
-          secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD != '' &&
-          secrets.APPLE_SIGNING_IDENTITY != ''
         env:
           APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
           APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
@@ -64,6 +60,10 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
           set -euo pipefail
+          if [ -z "${APPLE_DEVELOPER_ID_CERT_P12:-}" ] || [ -z "${APPLE_DEVELOPER_ID_CERT_PASSWORD:-}" ] || [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            echo "Apple signing secrets not configured; skipping code signing and notarization."
+            exit 0
+          fi
           KEYCHAIN_PATH="${RUNNER_TEMP}/sparklegit-signing.keychain-db"
           CERT_PATH="${RUNNER_TEMP}/cert.p12"
           KEYCHAIN_PASS="$(openssl rand -base64 32)"
