@@ -73,7 +73,7 @@ skg
   - **`rg`** (미설치 시 **`git grep`** 자동 폴백) 기반의 초고속 본문 및 파일명 검색 — **정규식(Regex)**, **대소문자 구분(Case)**, **숨김 파일(Hidden)** 옵션 지원.
 
 - **🌍 테마, 39개 언어 & 보안**
-  - **10종 내장 테마**(`Sparkle Dark`, `Sparkle Light`, `Sparkle Mist`, `Sparkle Dusk`, `Sparkle Moss`, `Catppuccin Mocha`, `Tokyo Night`, `Dracula`, `Nord`, `Gruvbox Dark`), 사용자 정의 JSON 테마, 실시간 **투명/불투명 배경** 전환 지원.
+  - **101종 내장 테마**(`Busan Dongnae Dark` / `Light`, `Busan Sajik Dark` / `Light`, `Busan Gwangalli Dark` / `Light`, `Yangsan Dark` / `Light`, `Ulsan Dark` / `Light`, `Seoul Gwanak Dark` / `Light`, `Seoul Bongcheon Dark` / `Light` 등 한국 37개 지역 다크/라이트 페어 74종과 `Sparkle Dark`, `Sparkle Light`, `Catppuccin`, `Dracula`, `Nord`, `Gruvbox` 등), 사용자 정의 JSON 테마, 실시간 **투명/불투명 배경** 전환 지원.
   - OS 로케일 자동 감지 기반 **39개 언어 i18n**, 세로/가로 분할 레이아웃 실시간 전환, 모든 침습적 Git 작업에 대한 확인 모달 보호.
   - 기기 바인딩 **AES-256-GCM 암호화 로컬 캐시** 및 `github.com` 전용 **호스트 스코핑 `GIT_ASKPASS`** 적용.
 
@@ -178,7 +178,7 @@ skg --welcome
 # 세션의 테마, 배경 투명도, UI 언어 지정
 skg --theme sparkle-mist
 skg --opaque --theme sparkle-mist
-skg --transparent --theme tokyo-night
+skg --transparent --theme busan-gwangalli
 skg --lang ko
 
 # 사용 가능한 내장 및 사용자 정의 테마 목록 출력
@@ -221,7 +221,11 @@ SparkleGit은 `PATH`에 설치된 지원 AI CLI를 자동으로 감지하며, �
 | `sparkle-dusk` | **Sparkle Dusk** | 슬레이트 다크 |
 | `sparkle-moss` | **Sparkle Moss** | 라이트 *(소프트 세이지)* |
 | `catppuccin-mocha` | **Catppuccin Mocha** | 다크 |
-| `tokyo-night` | **Tokyo Night** | 다크 |
+| `busan-dongnae` / `busan-dongnae-light` | **Busan Dongnae Dark / Light** | 다크 / 라이트 |
+| `busan-sajik` / `busan-sajik-light` | **Busan Sajik Dark / Light** | 다크 / 라이트 |
+| `busan-gwangalli` / `busan-gwangalli-light` | **Busan Gwangalli Dark / Light** | 다크 / 라이트 |
+| `seoul-gwanak` / `seoul-gwanak-light` | **Seoul Gwanak Dark / Light** | 다크 / 라이트 |
+| `seoul-bongcheon` / `seoul-bongcheon-light` | **Seoul Bongcheon Dark / Light** | 다크 / 라이트 |
 | `dracula` | **Dracula** | 다크 |
 | `nord` | **Nord** | 다크 |
 | `gruvbox-dark` | **Gruvbox Dark** | 다크 |

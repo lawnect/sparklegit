@@ -73,7 +73,7 @@ skg
   - Instant content and filename search powered by **`rg`** (with automatic **`git grep`** fallback), supporting **Regex**, **Case-sensitive**, and **Hidden file** toggles.
 
 - **🌍 Themes, 39 Languages & Security**
-  - **10 built-in themes** (`Sparkle Dark`, `Sparkle Light`, `Sparkle Mist`, `Sparkle Dusk`, `Sparkle Moss`, `Catppuccin Mocha`, `Tokyo Night`, `Dracula`, `Nord`, `Gruvbox Dark`), custom JSON themes, and live **transparent / opaque** switching.
+  - **101 built-in themes** (including 37 Korean regional Dark / Light pairs — 74 regional themes such as `Busan Dongnae Dark` / `Light`, `Busan Sajik Dark` / `Light`, `Busan Gwangalli Dark` / `Light`, `Yangsan Dark` / `Light`, `Ulsan Dark` / `Light`, `Seoul Gwanak Dark` / `Light`, and `Seoul Bongcheon Dark` / `Light`, alongside `Sparkle Dark`, `Sparkle Light`, `Catppuccin`, `Dracula`, `Nord`, and `Gruvbox`), custom JSON themes, and live **transparent / opaque** switching.
   - **39 built-in languages** with automatic OS locale detection, split-direction toggle (vertical / horizontal), and confirm modals protecting every destructive Git action.
   - **Machine-bound AES-256-GCM encrypted local cache** and **host-scoped `GIT_ASKPASS`** so credentials never leak outside `github.com`.
 
@@ -178,7 +178,7 @@ skg --welcome
 # Override theme, background opacity, or UI language for the session
 skg --theme sparkle-mist
 skg --opaque --theme sparkle-mist
-skg --transparent --theme tokyo-night
+skg --transparent --theme busan-gwangalli
 skg --lang ko
 
 # List all built-in and custom themes
@@ -221,7 +221,11 @@ SparkleGit automatically detects supported AI CLIs installed on your `PATH` and 
 | `sparkle-dusk` | **Sparkle Dusk** | Slate Dark |
 | `sparkle-moss` | **Sparkle Moss** | Light *(Soft Sage)* |
 | `catppuccin-mocha` | **Catppuccin Mocha** | Dark |
-| `tokyo-night` | **Tokyo Night** | Dark |
+| `busan-dongnae` / `busan-dongnae-light` | **Busan Dongnae Dark / Light** | Dark / Light |
+| `busan-sajik` / `busan-sajik-light` | **Busan Sajik Dark / Light** | Dark / Light |
+| `busan-gwangalli` / `busan-gwangalli-light` | **Busan Gwangalli Dark / Light** | Dark / Light |
+| `seoul-gwanak` / `seoul-gwanak-light` | **Seoul Gwanak Dark / Light** | Dark / Light |
+| `seoul-bongcheon` / `seoul-bongcheon-light` | **Seoul Bongcheon Dark / Light** | Dark / Light |
 | `dracula` | **Dracula** | Dark |
 | `nord` | **Nord** | Dark |
 | `gruvbox-dark` | **Gruvbox Dark** | Dark |

@@ -205,8 +205,6 @@ func chromaStyleForCurrentTheme() *chroma.Style {
 	switch name {
 	case "catppuccin-mocha":
 		return lookupChromaStyle("catppuccin-mocha", "monokai")
-	case "tokyo-night":
-		return lookupChromaStyle("tokyonight-night", "monokai")
 	case "dracula":
 		return lookupChromaStyle("dracula", "monokai")
 	case "nord", "sparkle-dusk":

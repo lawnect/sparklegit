@@ -34,8 +34,8 @@ func perceivedRGBDist(a, b [3]int) float64 {
 
 func TestBuiltinThemesValidAndUnique(t *testing.T) {
 	themes := BuiltinThemes()
-	if len(themes) < 30 {
-		t.Fatalf("expected at least 30 built-in themes, got %d", len(themes))
+	if len(themes) != 101 {
+		t.Fatalf("expected 101 built-in themes, got %d", len(themes))
 	}
 
 	expectedOriginalOrder := []string{
@@ -45,7 +45,6 @@ func TestBuiltinThemesValidAndUnique(t *testing.T) {
 		"sparkle-dusk",
 		"sparkle-moss",
 		"catppuccin-mocha",
-		"tokyo-night",
 		"dracula",
 		"nord",
 		"gruvbox-dark",
@@ -56,12 +55,57 @@ func TestBuiltinThemesValidAndUnique(t *testing.T) {
 		}
 	}
 
+	forbiddenSubstrings := []string{"tokyo", "kanagawa", "ayu"}
+
+	type koreanRegionPair struct {
+		darkSlug    string
+		lightSlug   string
+		displayBase string
+	}
+	koreanPairs := []koreanRegionPair{
+		{"busan-dongnae", "busan-dongnae-light", "Busan Dongnae"},
+		{"busan-sajik", "busan-sajik-light", "Busan Sajik"},
+		{"busan-gwangalli", "busan-gwangalli-light", "Busan Gwangalli"},
+		{"busan-haeundae-dark", "busan-haeundae", "Busan Haeundae"},
+		{"busan-gamcheon-dark", "busan-gamcheon", "Busan Gamcheon"},
+		{"busan-yeongdo", "busan-yeongdo-light", "Busan Yeongdo"},
+		{"busan-seomyeon", "busan-seomyeon-light", "Busan Seomyeon"},
+		{"busan-songjeong-dark", "busan-songjeong", "Busan Songjeong"},
+		{"busan-taejongdae", "busan-taejongdae-light", "Busan Taejongdae"},
+		{"busan-dadaepo", "busan-dadaepo-light", "Busan Dadaepo"},
+		{"busan-gijang-dark", "busan-gijang", "Busan Gijang"},
+		{"busan-nampo", "busan-nampo-light", "Busan Nampo"},
+		{"busan-gaegeum", "busan-gaegeum-light", "Busan Gaegeum"},
+		{"busan-hwamyeong", "busan-hwamyeong-light", "Busan Hwamyeong"},
+		{"yangsan", "yangsan-light", "Yangsan"},
+		{"ulsan", "ulsan-light", "Ulsan"},
+		{"gimhae", "gimhae-light", "Gimhae"},
+		{"changwon", "changwon-light", "Changwon"},
+		{"masan", "masan-light", "Masan"},
+		{"seoul-gwanak", "seoul-gwanak-light", "Seoul Gwanak"},
+		{"seoul-bongcheon", "seoul-bongcheon-light", "Seoul Bongcheon"},
+		{"seoul-nakseongdae-dark", "seoul-nakseongdae", "Seoul Nakseongdae"},
+		{"seoul-namsan", "seoul-namsan-light", "Seoul Namsan"},
+		{"seoul-bukchon-dark", "seoul-bukchon", "Seoul Bukchon"},
+		{"seoul-seongsu", "seoul-seongsu-light", "Seoul Seongsu"},
+		{"seoul-hangang", "seoul-hangang-light", "Seoul Hangang"},
+		{"seoul-gyeongbokgung", "seoul-gyeongbokgung-light", "Seoul Gyeongbokgung"},
+		{"seoul-yeouido-dark", "seoul-yeouido", "Seoul Yeouido"},
+		{"seoul-euljiro", "seoul-euljiro-light", "Seoul Euljiro"},
+		{"seoul-itaewon", "seoul-itaewon-light", "Seoul Itaewon"},
+		{"seoul-hongdae", "seoul-hongdae-light", "Seoul Hongdae"},
+		{"seoul-cheonggyecheon", "seoul-cheonggyecheon-light", "Seoul Cheonggyecheon"},
+		{"seoul-jamsil-dark", "seoul-jamsil", "Seoul Jamsil"},
+		{"jeju-seongsan-dark", "jeju-seongsan", "Jeju Seongsan"},
+		{"jeju-hyeopjae-dark", "jeju-hyeopjae", "Jeju Hyeopjae"},
+		{"gyeongju-wolji", "gyeongju-wolji-light", "Gyeongju Wolji"},
+		{"gangneung-gyeongpo-dark", "gangneung-gyeongpo", "Gangneung Gyeongpo"},
+	}
+
 	expectedNewThemes := map[string]bool{
 		"catppuccin-macchiato": false,
 		"catppuccin-frappe":    false,
 		"catppuccin-latte":     false,
-		"tokyo-night-storm":    false,
-		"tokyo-night-day":      false,
 		"one-dark-pro":         false,
 		"one-light":            false,
 		"github-dark":          false,
@@ -71,15 +115,11 @@ func TestBuiltinThemesValidAndUnique(t *testing.T) {
 		"rose-pine":            false,
 		"rose-pine-moon":       false,
 		"rose-pine-dawn":       false,
-		"kanagawa-wave":        false,
 		"everforest-dark":      false,
 		"everforest-light":     false,
 		"gruvbox-light":        false,
 		"monokai-pro":          false,
 		"night-owl":            false,
-		"ayu-dark":             false,
-		"ayu-mirage":           false,
-		"ayu-light":            false,
 		"cobalt2":              false,
 	}
 
@@ -88,14 +128,44 @@ func TestBuiltinThemesValidAndUnique(t *testing.T) {
 		"sparkle-mist":     true,
 		"sparkle-moss":     true,
 		"catppuccin-latte": true,
-		"tokyo-night-day":  true,
 		"one-light":        true,
 		"github-light":     true,
 		"solarized-light":  true,
 		"rose-pine-dawn":   true,
 		"everforest-light": true,
 		"gruvbox-light":    true,
-		"ayu-light":        true,
+	}
+
+	for _, kp := range koreanPairs {
+		expectedNewThemes[kp.darkSlug] = false
+		expectedNewThemes[kp.lightSlug] = false
+		expectedLight[kp.lightSlug] = true
+	}
+
+	indexByName := make(map[string]int, len(themes))
+	for i, th := range themes {
+		indexByName[th.Name] = i
+	}
+	for _, kp := range koreanPairs {
+		darkIdx, okDark := indexByName[kp.darkSlug]
+		lightIdx, okLight := indexByName[kp.lightSlug]
+		if !okDark {
+			t.Errorf("missing dark variant %q for %s", kp.darkSlug, kp.displayBase)
+			continue
+		}
+		if !okLight {
+			t.Errorf("missing light variant %q for %s", kp.lightSlug, kp.displayBase)
+			continue
+		}
+		if lightIdx != darkIdx+1 {
+			t.Errorf("pair %s not adjacent: %s at %d, %s at %d", kp.displayBase, kp.darkSlug, darkIdx, kp.lightSlug, lightIdx)
+		}
+		if want := kp.displayBase + " Dark"; themes[darkIdx].DisplayName != want {
+			t.Errorf("theme %q DisplayName = %q, want %q", kp.darkSlug, themes[darkIdx].DisplayName, want)
+		}
+		if want := kp.displayBase + " Light"; themes[lightIdx].DisplayName != want {
+			t.Errorf("theme %q DisplayName = %q, want %q", kp.lightSlug, themes[lightIdx].DisplayName, want)
+		}
 	}
 
 	seenNames := make(map[string]bool, len(themes))
@@ -112,6 +182,11 @@ func TestBuiltinThemesValidAndUnique(t *testing.T) {
 		}
 		lowerName := strings.ToLower(name)
 		lowerDisplay := strings.ToLower(display)
+		for _, bad := range forbiddenSubstrings {
+			if strings.Contains(lowerName, bad) || strings.Contains(lowerDisplay, bad) {
+				t.Errorf("theme %q (%q) contains forbidden substring %q", th.Name, th.DisplayName, bad)
+			}
+		}
 		if seenNames[lowerName] {
 			t.Fatalf("duplicate theme Name %q", name)
 		}
@@ -237,13 +312,13 @@ func TestPickRandomThemeForTime(t *testing.T) {
 		t.Fatal("PickRandomThemeForTime(nil) returned ok=true, want false")
 	}
 
-	t.Run("daytime picks light themes with variety", func(t *testing.T) {
+	t.Run("daytime picks light themes across full light pool", func(t *testing.T) {
 		rng := rand.New(rand.NewSource(42))
 		dayHours := []int{7, 12, 18}
 		seen := make(map[string]bool)
 		for _, h := range dayHours {
 			now := time.Date(2026, 6, 1, h, 0, 0, 0, loc)
-			for i := 0; i < 30; i++ {
+			for i := 0; i < 60; i++ {
 				th, ok := PickRandomThemeForTime(themes, now, rng)
 				if !ok {
 					t.Fatalf("hour %d draw %d: ok=false, want true", h, i)
@@ -254,18 +329,18 @@ func TestPickRandomThemeForTime(t *testing.T) {
 				seen[th.Name] = true
 			}
 		}
-		if len(seen) < 2 {
+		if len(seen) < 10 {
 			t.Fatalf("expected varied light themes across draws, got %d unique: %v", len(seen), seen)
 		}
 	})
 
-	t.Run("nighttime picks dark themes with variety", func(t *testing.T) {
+	t.Run("nighttime picks dark themes across full dark pool", func(t *testing.T) {
 		rng := rand.New(rand.NewSource(99))
 		nightHours := []int{22, 3, 0, 6, 19}
 		seen := make(map[string]bool)
 		for _, h := range nightHours {
 			now := time.Date(2026, 6, 1, h, 0, 0, 0, loc)
-			for i := 0; i < 30; i++ {
+			for i := 0; i < 60; i++ {
 				th, ok := PickRandomThemeForTime(themes, now, rng)
 				if !ok {
 					t.Fatalf("hour %d draw %d: ok=false, want true", h, i)
@@ -276,7 +351,7 @@ func TestPickRandomThemeForTime(t *testing.T) {
 				seen[th.Name] = true
 			}
 		}
-		if len(seen) < 2 {
+		if len(seen) < 10 {
 			t.Fatalf("expected varied dark themes across draws, got %d unique: %v", len(seen), seen)
 		}
 	})
