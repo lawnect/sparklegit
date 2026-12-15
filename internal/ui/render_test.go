@@ -4944,3 +4944,26 @@ func TestBulkCommitChecksLoadedAndRender(t *testing.T) {
 		}
 	}
 }
+
+func TestPullConflictResultOpensMergeResolutionScreen(t *testing.T) {
+	app := makeTestApp()
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+	app.Update(gitOpDoneMsg{repoPath: app.activeRepoPath(), action: "Pull", err: errors.New("merge conflict"), conflicts: []git.ConflictFile{{Path: "src/main.go", Content: "<<<<<<< HEAD\nlocal\n=======\nremote\n>>>>>>> origin/main\n"}}})
+	if app.modal.Kind != ModalMergeConflict {
+		t.Fatalf("expected merge resolution screen, got %v", app.modal.Kind)
+	}
+	plain := ansi.Strip(app.View())
+	for _, want := range []string{"src/main.go", "Current file content", "open file externally", "stage", "complete", "confirm abort", "<<<<<<< HEAD"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("expected %q in conflict view:\n%s", want, plain)
+		}
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	if app.modal.Kind != ModalConfirm || app.modal.Confirm.Action != "abort_merge" {
+		t.Fatalf("expected abort confirmation, got kind=%v action=%q", app.modal.Kind, app.modal.Confirm.Action)
+	}
+	app.handleModalAction("confirm:cancel")
+	if app.modal.Kind != ModalMergeConflict || len(app.modal.Conflicts) != 1 {
+		t.Fatalf("cancelling abort should restore conflict screen, got kind=%v files=%d", app.modal.Kind, len(app.modal.Conflicts))
+	}
+}
