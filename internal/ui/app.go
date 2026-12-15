@@ -1411,6 +1411,9 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.statusErr = ""
+		if msg.action == "Merge" && m.modal.Kind == ModalMergeConflict {
+			m.closeModal()
+		}
 		if msg.message != "" {
 			m.statusMsg = msg.message
 		} else {
@@ -1432,9 +1435,17 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.openGitErrorModal("Merge resolution failed", msg.err.Error())
 			return m, nil
 		}
+		prevPath := ""
+		if len(m.modal.Conflicts) > 0 {
+			prevPath = m.modal.Conflicts[clamp(m.modal.ConflictCursor, 0, len(m.modal.Conflicts)-1)].Path
+		}
+		m.statusErr = ""
 		m.modal.Kind = ModalMergeConflict
 		m.modal.Conflicts = msg.files
 		m.modal.ConflictCursor = clamp(m.modal.ConflictCursor, 0, max(0, len(msg.files)-1))
+		if len(msg.files) == 0 || msg.files[m.modal.ConflictCursor].Path != prevPath {
+			m.modal.ConflictScroll = 0
+		}
 		return m, m.loadRepoCmd()
 
 	case commitChecksLoadedMsg:
@@ -3517,11 +3528,31 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	switch m.modal.Kind {
 	case ModalMergeConflict:
+		viewH := max(1, m.modal.ConflictViewH)
+		maxOff := max(0, m.modal.ConflictTotal-viewH)
 		switch key {
+		case "[", "shift+up", "alt+up", "ctrl+up":
+			m.stepConflictFile(-1)
+		case "]", "shift+down", "alt+down", "ctrl+down":
+			m.stepConflictFile(1)
 		case "up", "k":
-			m.modal.ConflictCursor = clamp(m.modal.ConflictCursor-1, 0, max(0, len(m.modal.Conflicts)-1))
+			m.modal.ConflictScroll = clamp(m.modal.ConflictScroll-1, 0, maxOff)
 		case "down", "j":
-			m.modal.ConflictCursor = clamp(m.modal.ConflictCursor+1, 0, max(0, len(m.modal.Conflicts)-1))
+			m.modal.ConflictScroll = clamp(m.modal.ConflictScroll+1, 0, maxOff)
+		case "pgup", "ctrl+u":
+			m.modal.ConflictScroll = clamp(m.modal.ConflictScroll-max(1, viewH/2), 0, maxOff)
+		case "pgdown", "ctrl+d":
+			m.modal.ConflictScroll = clamp(m.modal.ConflictScroll+max(1, viewH/2), 0, maxOff)
+		case "g", "home":
+			m.modal.ConflictScroll = 0
+		case "G", "end":
+			m.modal.ConflictScroll = maxOff
+		case "1":
+			return m, m.resolveConflictCmd(git.ResolveConflictOurs)
+		case "2":
+			return m, m.resolveConflictCmd(git.ResolveConflictTheirs)
+		case "3":
+			return m, m.resolveConflictCmd(git.ResolveConflictBoth)
 		case "o":
 			return m, m.openConflictFileCmd()
 		case "s":
@@ -3529,8 +3560,11 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "c":
 			return m, m.completeMergeCmd()
 		case "a":
-			m.openConfirm("Abort merge?", "Git will restore the pre-merge state and discard conflict resolutions made during this merge.", true, "abort_merge", "", "", false, 0)
-			m.modal.Confirm.ConflictFiles = append([]git.ConflictFile(nil), m.modal.Conflicts...)
+			m.openAbortMergeConfirm()
+		case "r":
+			return m, m.refreshConflictCmd()
+		case "w":
+			return m, m.toggleWordWrap()
 		case "q":
 			m.closeModal()
 		}
@@ -4781,6 +4815,13 @@ func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			s.Offset = (y * maxOff) / max(1, bodyH-1)
 			return m, nil
 		}
+		if m.draggingScrollbar == "conflict" && m.modal.Kind == ModalMergeConflict {
+			viewH := max(1, m.modal.ConflictViewH)
+			y := clamp(relY-m.modal.ConflictTopY, 0, viewH-1)
+			maxOff := max(0, m.modal.ConflictTotal-viewH)
+			m.modal.ConflictScroll = (y * maxOff) / max(1, viewH-1)
+			return m, nil
+		}
 		if m.draggingScrollbar == "lang_picker" && m.modal.Kind == ModalLangPicker {
 			langs := SupportedLanguages()
 			viewH := max(1, m.modal.LangViewH)
@@ -4886,6 +4927,16 @@ func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			s.Offset = clamp(s.Offset+delta, 0, maxOff)
 			return m, nil
 		}
+		if m.modal.Kind == ModalMergeConflict {
+			if msg.X < m.modal.ConflictDiffX1 {
+				maxTreeOff := max(0, m.modal.ConflictTreeTotal-max(1, m.modal.ConflictViewH))
+				m.modal.ConflictTreeOffset = clamp(m.modal.ConflictTreeOffset+delta, 0, maxTreeOff)
+			} else {
+				maxOff := max(0, m.modal.ConflictTotal-max(1, m.modal.ConflictViewH))
+				m.modal.ConflictScroll = clamp(m.modal.ConflictScroll+delta, 0, maxOff)
+			}
+			return m, nil
+		}
 		if m.modal.Kind == ModalFilePreview {
 			fp := &m.modal.FilePreview
 			maxOff := max(0, fp.TotalRows-max(1, fp.BodyH))
@@ -4976,6 +5027,14 @@ func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			y := clamp(relY-s.BodyTopY, 0, bodyH-1)
 			maxOff := max(0, s.totalRows()-bodyH)
 			s.Offset = (y * maxOff) / max(1, bodyH-1)
+			return m, nil
+		}
+		if m.modal.Kind == ModalMergeConflict && m.modal.ConflictViewH > 0 && m.modal.ConflictTotal > m.modal.ConflictViewH && relX >= m.modal.ConflictSBRelX && relY >= m.modal.ConflictTopY && relY < m.modal.ConflictTopY+m.modal.ConflictViewH {
+			m.draggingScrollbar = "conflict"
+			viewH := max(1, m.modal.ConflictViewH)
+			y := clamp(relY-m.modal.ConflictTopY, 0, viewH-1)
+			maxOff := max(0, m.modal.ConflictTotal-viewH)
+			m.modal.ConflictScroll = (y * maxOff) / max(1, viewH-1)
 			return m, nil
 		}
 		if m.modal.Kind == ModalFilePreview && relX >= m.modal.FilePreview.SBRelX && relY >= m.modal.FilePreview.BodyTopY && relY < m.modal.FilePreview.BodyTopY+m.modal.FilePreview.BodyH {
@@ -5136,6 +5195,28 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 		return m.toggleSideBySideStage()
 	case "sbs:toggle_wrap", "fp:toggle_wrap", "qp:toggle_wrap":
 		return m.toggleWordWrap()
+	case "conflict:prev_file":
+		m.stepConflictFile(-1)
+	case "conflict:next_file":
+		m.stepConflictFile(1)
+	case "conflict:refresh":
+		return m.refreshConflictCmd()
+	case "conflict:ours":
+		return m.resolveConflictCmd(git.ResolveConflictOurs)
+	case "conflict:theirs":
+		return m.resolveConflictCmd(git.ResolveConflictTheirs)
+	case "conflict:both":
+		return m.resolveConflictCmd(git.ResolveConflictBoth)
+	case "conflict:open":
+		return m.openConflictFileCmd()
+	case "conflict:stage":
+		return m.stageConflictCmd()
+	case "conflict:abort":
+		m.openAbortMergeConfirm()
+	case "conflict:complete":
+		return m.completeMergeCmd()
+	case "conflict:fix_ai":
+		return m.fixConflictWithAssistant()
 	case "confirm:confirm":
 		return m.executeConfirmedAction()
 	case "branch:submit":
@@ -5264,6 +5345,19 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 	case "ai_helper:send":
 		return m.submitAIHelperPrompt()
 	default:
+		if strings.HasPrefix(id, "conflict:file:") {
+			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "conflict:file:")); err == nil && idx >= 0 && idx < len(m.modal.Conflicts) {
+				m.selectConflictFile(idx)
+			}
+			return nil
+		} else if strings.HasPrefix(id, "conflict:dir:") {
+			dirPath := strings.TrimPrefix(id, "conflict:dir:")
+			if m.modal.ConflictTreeExpanded == nil {
+				m.modal.ConflictTreeExpanded = make(map[string]bool)
+			}
+			m.modal.ConflictTreeExpanded[dirPath] = !m.modal.ConflictTreeExpanded[dirPath]
+			return nil
+		}
 		if strings.HasPrefix(id, "settings:item:") {
 			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "settings:item:")); err == nil {
 				maxRow := max(0, len(m.settingsRowIDs())-1)
@@ -9728,6 +9822,172 @@ func (m *App) openConflictModal(files []git.ConflictFile) {
 	m.modal.Kind = ModalMergeConflict
 	m.modal.Conflicts = files
 	m.modal.ConflictCursor = 0
+	m.modal.ConflictScroll = 0
+	m.modal.ConflictTotal = 0
+	m.modal.ConflictViewH = 0
+	m.modal.ConflictTopY = 0
+	m.modal.ConflictDiffX1 = 0
+	m.modal.ConflictSBRelX = 0
+	m.modal.ConflictTreeOffset = 0
+	m.modal.ConflictTreeTotal = 0
+	m.modal.ConflictTreeW = 0
+	m.modal.ConflictTreeExpanded = make(map[string]bool)
+}
+
+func (m *App) selectConflictFile(idx int) {
+	if len(m.modal.Conflicts) == 0 {
+		m.modal.ConflictCursor = 0
+		m.modal.ConflictScroll = 0
+		return
+	}
+	idx = clamp(idx, 0, len(m.modal.Conflicts)-1)
+	if idx != m.modal.ConflictCursor {
+		m.modal.ConflictCursor = idx
+		m.modal.ConflictScroll = 0
+	}
+	if m.modal.ConflictTreeExpanded == nil {
+		m.modal.ConflictTreeExpanded = make(map[string]bool)
+	}
+	p := filepath.ToSlash(strings.TrimSpace(m.modal.Conflicts[idx].Path))
+	parts := strings.Split(p, "/")
+	var acc strings.Builder
+	for i := 0; i < len(parts)-1; i++ {
+		if parts[i] == "" {
+			continue
+		}
+		if acc.Len() > 0 {
+			acc.WriteByte('/')
+		}
+		acc.WriteString(parts[i])
+		m.modal.ConflictTreeExpanded[acc.String()] = true
+	}
+	if m.modal.ConflictViewH > 0 {
+		rows := buildConflictTreeRows(m.modal.Conflicts, m.modal.ConflictTreeExpanded)
+		for ri, r := range rows {
+			if !r.IsDir && r.ConflictIdx == idx {
+				if ri < m.modal.ConflictTreeOffset {
+					m.modal.ConflictTreeOffset = ri
+				} else if ri >= m.modal.ConflictTreeOffset+m.modal.ConflictViewH {
+					m.modal.ConflictTreeOffset = ri - m.modal.ConflictViewH + 1
+				}
+				break
+			}
+		}
+	}
+}
+
+func (m *App) stepConflictFile(delta int) {
+	if len(m.modal.Conflicts) <= 1 {
+		return
+	}
+	next := clamp(m.modal.ConflictCursor+delta, 0, len(m.modal.Conflicts)-1)
+	m.selectConflictFile(next)
+}
+
+func (m *App) openAbortMergeConfirm() {
+	files := append([]git.ConflictFile(nil), m.modal.Conflicts...)
+	title := "Abort merge?"
+	msg := "Git will restore the pre-merge state and discard conflict resolutions made during this merge."
+	if m.tr.Lang == "ko" {
+		title = "병합 중단"
+		msg = "진행 중인 병합을 중단하고 충돌 이전 상태로 되돌릴까요?"
+	}
+	m.openConfirm(title, msg, true, "abort_merge", "", "", false, 0)
+	m.modal.Confirm.ConflictFiles = files
+}
+
+func (m *App) refreshConflictCmd() tea.Cmd {
+	if m.gitClient == nil {
+		return nil
+	}
+	c := m.gitClient
+	repo := c.RepoPath
+	m.busy = true
+	m.busyAction = "refresh conflicts"
+	return func() tea.Msg {
+		files, err := c.ConflictFiles()
+		return mergeConflictRefreshMsg{repoPath: repo, files: files, err: err}
+	}
+}
+
+func (m *App) resolveConflictCmd(mode string) tea.Cmd {
+	if m.gitClient == nil || len(m.modal.Conflicts) == 0 {
+		return nil
+	}
+	c := m.gitClient
+	repo := c.RepoPath
+	idx := clamp(m.modal.ConflictCursor, 0, len(m.modal.Conflicts)-1)
+	if m.modal.Conflicts[idx].Binary && mode == git.ResolveConflictBoth {
+		return nil
+	}
+	path := m.modal.Conflicts[idx].Path
+	m.busy = true
+	m.busyAction = "resolve conflict"
+	return func() tea.Msg {
+		err := c.ResolveConflict(path, mode)
+		files, readErr := c.ConflictFiles()
+		if err == nil {
+			err = readErr
+		}
+		return mergeConflictRefreshMsg{repoPath: repo, files: files, err: err}
+	}
+}
+
+func (m *App) fixConflictWithAssistant() tea.Cmd {
+	files := append([]git.ConflictFile(nil), m.modal.Conflicts...)
+	selPath := ""
+	if len(files) > 0 {
+		selPath = files[clamp(m.modal.ConflictCursor, 0, len(files)-1)].Path
+	}
+	m.closeModal()
+	if m.isAIDisabled() {
+		return nil
+	}
+	if m.activeView == ViewLocalChanges {
+		m.activeView = ViewCommits
+		m.sidebar.Mode = sidebarModeGit
+		m.sidebar.NavCursor = 0
+		m.persistActiveViewState(false)
+	}
+	clearCmd := m.clearAIHelperChat()
+	openCmd := m.openAIHelperPanel()
+
+	var paths []string
+	for _, f := range files {
+		paths = append(paths, "- "+f.Path)
+	}
+	fileList := strings.Join(paths, "\n")
+
+	var prompt string
+	if m.tr.Lang == "ko" {
+		if fileList != "" {
+			prompt = fmt.Sprintf("현재 병합 충돌이 발생한 파일들을 안전하게 해결하고 스테이지(git add)까지 도와주세요.\n\n현재 선택된 파일: %s\n\n충돌 파일 목록:\n%s", selPath, fileList)
+		} else {
+			prompt = "현재 진행 중인 병합 상태를 확인하고 남은 충돌 해결 및 병합 완료를 도와주세요."
+		}
+	} else {
+		if fileList != "" {
+			prompt = fmt.Sprintf("Please inspect and resolve the current merge conflicts safely and stage the resolved files.\n\nSelected file: %s\n\nConflicted files:\n%s", selPath, fileList)
+		} else {
+			prompt = "Please check the current merge state and help me complete the merge."
+		}
+	}
+
+	submitCmd := m.submitAIHelperText(prompt)
+	var cmds []tea.Cmd
+	if clearCmd != nil {
+		cmds = append(cmds, clearCmd)
+	}
+	if openCmd != nil {
+		cmds = append(cmds, openCmd)
+	}
+	if submitCmd != nil {
+		cmds = append(cmds, submitCmd)
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *App) stageConflictCmd() tea.Cmd {

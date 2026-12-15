@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -83,9 +85,19 @@ type confirmState struct {
 }
 
 type modalState struct {
-	Kind           modalKind
-	Conflicts      []git.ConflictFile
-	ConflictCursor int
+	Kind                 modalKind
+	Conflicts            []git.ConflictFile
+	ConflictCursor       int
+	ConflictScroll       int
+	ConflictTotal        int
+	ConflictViewH        int
+	ConflictTopY         int
+	ConflictDiffX1       int
+	ConflictSBRelX       int
+	ConflictTreeOffset   int
+	ConflictTreeTotal    int
+	ConflictTreeW        int
+	ConflictTreeExpanded map[string]bool
 
 	// GitHub Auth modal (Quick Sign-In via gh CLI / PAT, or OAuth Device Flow)
 	AuthTab       int // 0 = Quick Sign-In (gh CLI / Token), 1 = OAuth Device Flow
@@ -392,6 +404,16 @@ func (m *App) closeModal() {
 	m.modal.ErrorViewH = 0
 	m.modal.ErrorTotal = 0
 	m.modal.ErrorFocusBtn = 0
+	m.modal.ConflictScroll = 0
+	m.modal.ConflictTotal = 0
+	m.modal.ConflictViewH = 0
+	m.modal.ConflictTopY = 0
+	m.modal.ConflictDiffX1 = 0
+	m.modal.ConflictSBRelX = 0
+	m.modal.ConflictTreeOffset = 0
+	m.modal.ConflictTreeTotal = 0
+	m.modal.ConflictTreeW = 0
+	m.modal.ConflictTreeExpanded = nil
 	m.modal.ReturnToSettings = false
 	if m.modal.RestoreDetailOnClose {
 		m.modal.RestoreDetailOnClose = false
@@ -515,6 +537,8 @@ func (m *App) modalInnerWidthForKind() int {
 		boxW = clamp(m.width-6, 56, 74)
 	case ModalSideBySideDiff, ModalFilePreview, ModalQuickPreview:
 		boxW = clamp((m.width*92)/100, 48, max(48, m.width-4))
+	case ModalMergeConflict:
+		boxW = clamp((m.width*92)/100, 72, max(72, m.width-4))
 	default:
 		// ModalGitHubAuth, ModalQuickLaunch, ModalCreatePR, ModalCreateIssue, ModalHelp
 		boxW = clamp(m.width-6, 56, 66)
@@ -656,7 +680,12 @@ func (m *App) renderModalOverlay(bgView string) string {
 	case ModalGitError:
 		content = m.renderGitErrorModal(innerW)
 	case ModalMergeConflict:
-		content = m.renderMergeConflictModal(innerW)
+		boxH := clamp((m.height*86)/100, 18, max(18, m.height-4))
+		if boxH > m.height-2 {
+			boxH = max(8, m.height-2)
+		}
+		innerH := max(6, boxH-2)
+		content = m.renderMergeConflictModal(innerW, innerH)
 	}
 
 	// Paint every line of modal content to exact solid ColorSidebarBg width so background never bleeds through.
@@ -699,6 +728,9 @@ func (m *App) renderModalOverlay(bgView string) string {
 	// 1-cell border + Padding(0, 1)
 	m.modal.ContentX = x1 + 2
 	m.modal.ContentY = y1 + 1
+	if m.modal.Kind == ModalMergeConflict {
+		m.modal.ConflictDiffX1 = m.modal.ContentX + m.modal.ConflictTreeW + 1
+	}
 	return out
 }
 
@@ -3698,36 +3730,837 @@ func (m *App) renderGitErrorModal(innerW int) string {
 	return strings.Join(lines, "\n")
 }
 
-func (m *App) renderMergeConflictModal(innerW int) string {
-	lines := []string{m.renderModalHeader("⚠ Merge conflicts", StyleModalTitle.Foreground(ColorYellow), innerW), m.modalDashDiv(innerW)}
-	if len(m.modal.Conflicts) == 0 {
-		return strings.Join(append(lines, "No unresolved files remain. Press c to complete the merge."), "\n")
+type conflictTreeNode struct {
+	Name        string
+	FullPath    string
+	IsDir       bool
+	ConflictIdx int
+	Children    []*conflictTreeNode
+	childMap    map[string]*conflictTreeNode
+}
+
+type conflictTreeRow struct {
+	IsDir       bool
+	Name        string
+	FullPath    string
+	Depth       int
+	TreePrefix  string
+	ConflictIdx int
+}
+
+func buildConflictTreeRows(files []git.ConflictFile, expanded map[string]bool) []conflictTreeRow {
+	if len(files) == 0 {
+		return nil
 	}
-	idx := clamp(m.modal.ConflictCursor, 0, len(m.modal.Conflicts)-1)
-	for i, f := range m.modal.Conflicts {
-		prefix := "  "
-		if i == idx {
-			prefix = "› "
+	root := &conflictTreeNode{
+		IsDir:       true,
+		ConflictIdx: -1,
+		childMap:    make(map[string]*conflictTreeNode),
+	}
+	for i, f := range files {
+		p := filepath.ToSlash(strings.TrimSpace(f.Path))
+		if p == "" {
+			continue
 		}
-		lines = append(lines, prefix+f.Path)
+		parts := strings.Split(p, "/")
+		cur := root
+		var acc strings.Builder
+		for idx, part := range parts {
+			if part == "" {
+				continue
+			}
+			if acc.Len() > 0 {
+				acc.WriteByte('/')
+			}
+			acc.WriteString(part)
+			full := acc.String()
+			isLastPart := idx == len(parts)-1
+			child, ok := cur.childMap[part]
+			if !ok {
+				child = &conflictTreeNode{
+					Name:        part,
+					FullPath:    full,
+					IsDir:       !isLastPart,
+					ConflictIdx: -1,
+				}
+				if !isLastPart {
+					child.childMap = make(map[string]*conflictTreeNode)
+					if expanded != nil {
+						if _, seen := expanded[full]; !seen {
+							expanded[full] = true
+						}
+					}
+				} else {
+					child.ConflictIdx = i
+				}
+				cur.childMap[part] = child
+				cur.Children = append(cur.Children, child)
+			} else if isLastPart {
+				child.ConflictIdx = i
+			}
+			cur = child
+		}
 	}
-	f := m.modal.Conflicts[idx]
-	lines = append(lines, m.modalDashDiv(innerW), "Current file content (edit externally with o, return here, then press s to stage):")
-	if f.Binary {
-		lines = append(lines, "[Binary file; resolve it in an external editor]")
-	} else if f.Content == "" {
-		lines = append(lines, "[File is missing; resolve or remove it, then stage]")
+
+	var sortNode func(n *conflictTreeNode)
+	sortNode = func(n *conflictTreeNode) {
+		sort.SliceStable(n.Children, func(i, j int) bool {
+			a, b := n.Children[i], n.Children[j]
+			if a.IsDir != b.IsDir {
+				return a.IsDir
+			}
+			return strings.ToLower(a.Name) < strings.ToLower(b.Name)
+		})
+		for _, c := range n.Children {
+			if c.IsDir {
+				sortNode(c)
+			}
+		}
+	}
+	sortNode(root)
+
+	out := make([]conflictTreeRow, 0, len(files)*2)
+	var walk func(n *conflictTreeNode, indent string, depth int)
+	walk = func(n *conflictTreeNode, indent string, depth int) {
+		for i, c := range n.Children {
+			isLast := i == len(n.Children)-1
+			prefix := ""
+			nextIndent := ""
+			if depth > 0 {
+				branch := "├─ "
+				nextIndent = indent + "│  "
+				if isLast {
+					branch = "└─ "
+					nextIndent = indent + "   "
+				}
+				prefix = indent + branch
+			}
+			if c.IsDir {
+				out = append(out, conflictTreeRow{
+					IsDir:       true,
+					Name:        c.Name,
+					FullPath:    c.FullPath,
+					Depth:       depth,
+					TreePrefix:  prefix,
+					ConflictIdx: -1,
+				})
+				if expanded == nil || expanded[c.FullPath] {
+					walk(c, nextIndent, depth+1)
+				}
+			} else {
+				out = append(out, conflictTreeRow{
+					IsDir:       false,
+					Name:        c.Name,
+					FullPath:    c.FullPath,
+					Depth:       depth,
+					TreePrefix:  prefix,
+					ConflictIdx: c.ConflictIdx,
+				})
+			}
+		}
+	}
+	walk(root, "", 0)
+	return out
+}
+
+type conflictSBSRow struct {
+	IsHunk    bool
+	HunkLabel string
+	LeftNum   string
+	LeftText  string
+	LeftKind  sbsKind
+	RightNum  string
+	RightText string
+	RightKind sbsKind
+}
+
+func parseConflictSideBySide(content string, isKo bool) []conflictSBSRow {
+	norm := strings.ReplaceAll(content, "\r\n", "\n")
+	rawLines := strings.Split(norm, "\n")
+	if len(rawLines) > 0 && rawLines[len(rawLines)-1] == "" {
+		rawLines = rawLines[:len(rawLines)-1]
+	}
+
+	const (
+		stNormal = iota
+		stOurs
+		stBase
+		stTheirs
+	)
+	isSepMarker := func(trimmed string) bool {
+		if len(trimmed) < 7 {
+			return false
+		}
+		return strings.Trim(trimmed, "=") == "" || strings.HasPrefix(trimmed, "======= ") || strings.HasPrefix(trimmed, "=======\t")
+	}
+
+	out := make([]conflictSBSRow, 0, len(rawLines))
+	state := stNormal
+	conflictNum := 0
+	oursNum, theirsNum := 1, 1
+	var oursBuf, theirsBuf []string
+
+	flushConflict := func() {
+		n := max(len(oursBuf), len(theirsBuf))
+		for i := 0; i < n; i++ {
+			var r conflictSBSRow
+			if i < len(oursBuf) {
+				r.LeftNum = strconv.Itoa(oursNum)
+				r.LeftText = oursBuf[i]
+				r.LeftKind = sbsAdd
+				oursNum++
+			} else {
+				r.LeftKind = sbsEmpty
+			}
+			if i < len(theirsBuf) {
+				r.RightNum = strconv.Itoa(theirsNum)
+				r.RightText = theirsBuf[i]
+				r.RightKind = sbsDel
+				theirsNum++
+			} else {
+				r.RightKind = sbsEmpty
+			}
+			out = append(out, r)
+		}
+		oursBuf = oursBuf[:0]
+		theirsBuf = theirsBuf[:0]
+	}
+
+	for _, raw := range rawLines {
+		trimmed := strings.TrimRight(raw, "\r")
+		switch state {
+		case stNormal:
+			if strings.HasPrefix(trimmed, "<<<<<<<") {
+				conflictNum++
+				lbl := fmt.Sprintf("── Conflict #%d ──", conflictNum)
+				if isKo {
+					lbl = fmt.Sprintf("── 충돌 #%d ──", conflictNum)
+				}
+				out = append(out, conflictSBSRow{
+					IsHunk:    true,
+					HunkLabel: lbl,
+				})
+				state = stOurs
+				oursBuf = oursBuf[:0]
+				theirsBuf = theirsBuf[:0]
+			} else {
+				txt := strings.ReplaceAll(trimmed, "\t", "    ")
+				out = append(out, conflictSBSRow{
+					LeftNum:   strconv.Itoa(oursNum),
+					LeftText:  txt,
+					LeftKind:  sbsContext,
+					RightNum:  strconv.Itoa(theirsNum),
+					RightText: txt,
+					RightKind: sbsContext,
+				})
+				oursNum++
+				theirsNum++
+			}
+		case stOurs:
+			if strings.HasPrefix(trimmed, "|||||||") {
+				state = stBase
+			} else if isSepMarker(trimmed) {
+				state = stTheirs
+			} else {
+				oursBuf = append(oursBuf, strings.ReplaceAll(trimmed, "\t", "    "))
+			}
+		case stBase:
+			if isSepMarker(trimmed) {
+				state = stTheirs
+			}
+		case stTheirs:
+			if strings.HasPrefix(trimmed, ">>>>>>>") {
+				flushConflict()
+				state = stNormal
+			} else {
+				theirsBuf = append(theirsBuf, strings.ReplaceAll(trimmed, "\t", "    "))
+			}
+		}
+	}
+	if state != stNormal {
+		flushConflict()
+	}
+	return out
+}
+
+func renderConflictActionPill(icon, label string, fg, bg lipgloss.Color, bold bool) string {
+	pad := lipgloss.NewStyle().Background(bg).Render(" ")
+	lblSt := lipgloss.NewStyle().Background(bg).Foreground(fg).Bold(bold)
+	if icon != "" {
+		icSt := lipgloss.NewStyle().Background(bg).Foreground(fg).Bold(true)
+		return pad + paintSolidBg(icSt.Render(icon), bg) + pad + lblSt.Render(label) + pad
+	}
+	return pad + lblSt.Render(label) + pad
+}
+
+func (m *App) renderMergeConflictModal(innerW, innerH int) string {
+	isKo := m.tr.Lang == "ko"
+	n := len(m.modal.Conflicts)
+	idx := 0
+	var selected *git.ConflictFile
+	if n > 0 {
+		idx = clamp(m.modal.ConflictCursor, 0, n-1)
+		m.modal.ConflictCursor = idx
+		selected = &m.modal.Conflicts[idx]
 	} else {
-		content := strings.Split(strings.TrimRight(f.Content, "\n"), "\n")
-		limit := clamp(m.height-13, 3, 12)
-		for i, line := range content {
-			if i >= limit {
-				lines = append(lines, "… more lines …")
+		m.modal.ConflictCursor = 0
+	}
+
+	// 1. Header Row (Y = 0)
+	refreshLbl := "Refresh"
+	titleText := fmt.Sprintf("⚠ Merge Conflicts (%d files)", n)
+	if n == 1 {
+		titleText = "⚠ Merge Conflicts (1 file)"
+	}
+	if isKo {
+		refreshLbl = "새로고침"
+		titleText = fmt.Sprintf("⚠ 병합 충돌 (%d개 파일)", n)
+	}
+
+	refreshBtn := renderToolbarPill("↻", refreshLbl, ColorBlue, false)
+	closeBtn := lipgloss.NewStyle().
+		Background(ColorButtonBg).
+		Foreground(ColorTextMuted).
+		Render(" ✕ ")
+	refreshW := lipgloss.Width(refreshBtn)
+	closeW := lipgloss.Width(closeBtn)
+	sp := lipgloss.NewStyle().Background(ColorSidebarBg).Render(" ")
+	rightHdrW := refreshW + 1 + closeW
+	if innerW < rightHdrW+16 {
+		refreshBtn = renderToolbarPill("↻", "", ColorBlue, false)
+		refreshW = lipgloss.Width(refreshBtn)
+		rightHdrW = refreshW + 1 + closeW
+	}
+	m.modal.RelHits = append(m.modal.RelHits,
+		modalHit{X1: innerW - rightHdrW, X2: innerW - closeW - 1, Y: 0, ID: "conflict:refresh"},
+		modalHit{X1: innerW - closeW, X2: innerW, Y: 0, ID: "modal:close"},
+	)
+
+	availLeftHdr := max(8, innerW-rightHdrW-1)
+	titleStr := StyleModalTitle.Foreground(ColorYellow).Background(ColorSidebarBg).Bold(true).
+		Render(truncateText(titleText, availLeftHdr))
+	leftHdr := titleStr
+	if selected != nil {
+		rem := availLeftHdr - lipgloss.Width(titleStr) - 2
+		if rem >= 8 {
+			badgeTxt := truncateText(selected.Path, rem-2)
+			badge := lipgloss.NewStyle().
+				Background(ColorPanelHeaderBg).
+				Foreground(ColorCyan).
+				Bold(true).
+				Render(" " + badgeTxt + " ")
+			leftHdr += lipgloss.NewStyle().Background(ColorSidebarBg).Render("  ") + badge
+		}
+	}
+	hdrGapW := max(1, innerW-lipgloss.Width(leftHdr)-rightHdrW)
+	hdrRow := leftHdr + lipgloss.NewStyle().Background(ColorSidebarBg).Render(strings.Repeat(" ", hdrGapW)) + refreshBtn + sp + closeBtn
+
+	lines := make([]string, 0, innerH)
+	lines = append(lines, padStyledRight(hdrRow, innerW, ColorSidebarBg), m.modalDashDiv(innerW))
+
+	// 2. Prepare Footer Action Bar first so bodyH fits exact innerH
+	type pillBtn struct {
+		id       string
+		render   string
+		width    int
+		joinPrev bool
+	}
+	makePill := func(id, render string) pillBtn {
+		return pillBtn{id: id, render: render, width: lipgloss.Width(render)}
+	}
+
+	prevLbl, nextLbl := "← Prev", "Next →"
+	fixLbl := "Fix with Assistant"
+	oursLbl, theirsLbl, bothLbl := "Ours", "Theirs", "Both"
+	editorLbl, stageLbl, abortLbl, completeLbl := "Editor", "Stage", "Abort", "Complete"
+	if isKo {
+		prevLbl, nextLbl = "← 이전", "다음 →"
+		fixLbl = "Assistant로 해결"
+		oursLbl, theirsLbl, bothLbl = "현재 적용", "수신 적용", "둘 다"
+		editorLbl, stageLbl, abortLbl, completeLbl = "편집기", "스테이지", "병합 중단", "병합 완료"
+	}
+
+	canPrev := n > 1 && idx > 0
+	canNext := n > 1 && idx < n-1
+	prevFg := ColorButtonFg
+	if !canPrev {
+		prevFg = ColorTextMuted
+	}
+	nextFg := ColorButtonFg
+	if !canNext {
+		nextFg = ColorTextMuted
+	}
+	prevBtn := makePill("conflict:prev_file", renderConflictActionPill("", prevLbl, prevFg, ColorButtonBg, false))
+	nextBtn := makePill("conflict:next_file", renderConflictActionPill("", nextLbl, nextFg, ColorButtonBg, false))
+
+	var fixBtn pillBtn
+	hasAI := !m.isAIDisabled()
+	if hasAI {
+		fixBtn = makePill("conflict:fix_ai", renderToolbarPill("✦", fixLbl, ColorPurple, false))
+	}
+
+	canChooseSide := selected != nil
+	canBoth := selected != nil && !selected.Binary
+	oursFg, theirsFg, bothFg := ColorGreen, ColorRed, ColorBlue
+	if !canChooseSide {
+		oursFg, theirsFg = ColorTextMuted, ColorTextMuted
+	}
+	if !canBoth {
+		bothFg = ColorTextMuted
+	}
+	openFg, stageFg := ColorButtonFg, ColorCyan
+	if selected == nil {
+		openFg, stageFg = ColorTextMuted, ColorTextMuted
+	}
+
+	nextBtn.joinPrev = true
+	oursBtn := makePill("conflict:ours", renderConflictActionPill("", oursLbl, oursFg, ColorButtonBg, canChooseSide))
+	theirsBtn := makePill("conflict:theirs", renderConflictActionPill("", theirsLbl, theirsFg, ColorButtonBg, canChooseSide))
+	theirsBtn.joinPrev = true
+	bothBtn := makePill("conflict:both", renderConflictActionPill("", bothLbl, bothFg, ColorButtonBg, canBoth))
+	bothBtn.joinPrev = true
+	openBtn := makePill("conflict:open", renderConflictActionPill("", editorLbl, openFg, ColorButtonBg, false))
+	stageBtn := makePill("conflict:stage", renderConflictActionPill("+", stageLbl, stageFg, ColorButtonBg, selected != nil))
+	stageBtn.joinPrev = true
+	abortBtn := makePill("conflict:abort", renderConflictActionPill("✕", abortLbl, ColorRed, ColorButtonBg, true))
+
+	allResolved := n == 0
+	compFg := ColorTextMuted
+	if allResolved {
+		compFg = ColorSelectionFg
+	}
+	completeBtn := makePill("conflict:complete", renderToolbarPill("✓", completeLbl, compFg, allResolved))
+	completeBtn.joinPrev = true
+
+	leftAll := []pillBtn{prevBtn, nextBtn}
+	if hasAI {
+		leftAll = append(leftAll, fixBtn)
+	}
+	rightAll := []pillBtn{openBtn, stageBtn, oursBtn, theirsBtn, bothBtn, abortBtn, completeBtn}
+
+	measureGroup := func(bs []pillBtn) int {
+		w := 0
+		for i, b := range bs {
+			if i > 0 {
+				w++
+			}
+			w += b.width
+		}
+		return w
+	}
+
+	oneRowFooter := measureGroup(leftAll)+2+measureGroup(rightAll) <= innerW
+	footerRows := 2
+	if oneRowFooter {
+		footerRows = 1
+	}
+
+	// 3. Column Sizing & Subheader (Y = 2, 3)
+	treeW := clamp(innerW/4, 20, 30)
+	if innerW-treeW-2 < 17 {
+		treeW = max(12, innerW-19)
+	}
+	diffAreaW := max(10, innerW-treeW-2)
+	leftPaneW := max(4, (diffAreaW-1)/2)
+	rightPaneW := max(4, diffAreaW-1-leftPaneW)
+
+	treeHdrLbl := "Conflicted Files"
+	oursHdrLbl := "Current · HEAD"
+	theirsHdrLbl := "Incoming · Theirs"
+	if isKo {
+		treeHdrLbl = "충돌 파일"
+		oursHdrLbl = "현재 · HEAD"
+		theirsHdrLbl = "수신 · Incoming"
+	}
+
+	vSep := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorBorder).Render("│")
+	sbBlank := lipgloss.NewStyle().Background(ColorSidebarBg).Render(" ")
+	subHdrY := len(lines)
+	pickLbl := "Select"
+	if isKo {
+		pickLbl = "선택"
+	}
+	renderPaneSubHdr := func(label string, fg lipgloss.Color, paneW, paneStartX int, hitID string) string {
+		if canChooseSide {
+			pickPill := renderConflictActionPill("✓", pickLbl, fg, ColorButtonBg, true)
+			pickW := lipgloss.Width(pickPill)
+			if paneW >= pickW+8 {
+				maxLblW := max(2, paneW-pickW-3)
+				lblPart := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(fg).Bold(true).
+					Render(" " + truncateText(label, maxLblW))
+				lblW := lipgloss.Width(lblPart)
+				gapW := max(1, paneW-lblW-pickW-1)
+				btnX := paneStartX + lblW + gapW
+				m.modal.RelHits = append(m.modal.RelHits, modalHit{
+					X1: btnX, X2: btnX + pickW, Y: subHdrY, ID: hitID,
+				})
+				gapPart := lipgloss.NewStyle().Background(ColorSidebarBg).Render(strings.Repeat(" ", gapW))
+				tailSp := lipgloss.NewStyle().Background(ColorSidebarBg).Render(" ")
+				return padStyledRight(lblPart+gapPart+pickPill+tailSp, paneW, ColorSidebarBg)
+			}
+		}
+		return padStyledRight(
+			lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(fg).Bold(true).
+				Render(" "+truncateText(label, max(2, paneW-2))),
+			paneW, ColorSidebarBg,
+		)
+	}
+	treeHdrCell := padStyledRight(
+		lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextBright).Bold(true).
+			Render(" "+truncateText(treeHdrLbl, max(2, treeW-2))),
+		treeW, ColorSidebarBg,
+	)
+	oursHdrCell := renderPaneSubHdr(oursHdrLbl, ColorGreen, leftPaneW, treeW+1, "conflict:ours")
+	theirsHdrCell := renderPaneSubHdr(theirsHdrLbl, ColorRed, rightPaneW, treeW+1+leftPaneW+1, "conflict:theirs")
+	lines = append(lines, treeHdrCell+vSep+oursHdrCell+vSep+theirsHdrCell+sbBlank)
+
+	subDiv := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorBorder).Render(
+		strings.Repeat("╌", treeW) + "┼" + strings.Repeat("╌", leftPaneW) + "┼" + strings.Repeat("╌", rightPaneW) + "╌",
+	)
+	lines = append(lines, subDiv)
+
+	// 4. Body Rows (3 Columns)
+	bodyH := max(4, innerH-5-footerRows)
+	bodyTopY := len(lines)
+	m.modal.ConflictTopY = bodyTopY
+	m.modal.ConflictViewH = bodyH
+	m.modal.ConflictTreeW = treeW
+	m.modal.ConflictDiffX1 = treeW + 1
+	m.modal.ConflictSBRelX = innerW - 1
+
+	if m.modal.ConflictTreeExpanded == nil {
+		m.modal.ConflictTreeExpanded = make(map[string]bool)
+	}
+	treeRows := buildConflictTreeRows(m.modal.Conflicts, m.modal.ConflictTreeExpanded)
+	m.modal.ConflictTreeTotal = len(treeRows)
+	maxTreeOff := max(0, len(treeRows)-bodyH)
+	m.modal.ConflictTreeOffset = clamp(m.modal.ConflictTreeOffset, 0, maxTreeOff)
+
+	hasTreeSB := len(treeRows) > bodyH
+	treeContentW := treeW
+	var treeSB []string
+	if hasTreeSB {
+		treeContentW = max(6, treeW-1)
+		treeSB = renderModalScrollbar(bodyH, len(treeRows), m.modal.ConflictTreeOffset)
+	}
+
+	treeLines := make([]string, bodyH)
+	for r := 0; r < bodyH; r++ {
+		if n == 0 && r == 0 {
+			lbl := " All resolved"
+			if isKo {
+				lbl = " 모두 해결됨"
+			}
+			cell := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorGreen).Bold(true).
+				Render(truncateText(lbl, treeW))
+			treeLines[r] = padStyledRight(cell, treeW, ColorSidebarBg)
+			continue
+		}
+		ti := m.modal.ConflictTreeOffset + r
+		if ti >= len(treeRows) {
+			if hasTreeSB {
+				treeLines[r] = padStyledRight("", treeContentW, ColorSidebarBg) + treeSB[r]
+			} else {
+				treeLines[r] = padStyledRight("", treeW, ColorSidebarBg)
+			}
+			continue
+		}
+		tr := treeRows[ti]
+		y := bodyTopY + r
+		if tr.IsDir {
+			arrow := "▸ "
+			if m.modal.ConflictTreeExpanded[tr.FullPath] {
+				arrow = "▾ "
+			}
+			pfx := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorBorder).Render(" " + tr.TreePrefix)
+			arw := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorBlue).Bold(true).Render(arrow)
+			avail := max(2, treeContentW-lipgloss.Width(pfx)-lipgloss.Width(arw))
+			name := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextBright).Bold(true).
+				Render(truncateText(tr.Name+"/", avail))
+			cell := padStyledRight(pfx+arw+name, treeContentW, ColorSidebarBg)
+			if hasTreeSB {
+				cell += treeSB[r]
+			}
+			treeLines[r] = cell
+			m.modal.RelHits = append(m.modal.RelHits, modalHit{
+				X1: 0, X2: treeW, Y: y, ID: "conflict:dir:" + tr.FullPath,
+			})
+		} else {
+			isSel := selected != nil && tr.ConflictIdx == idx
+			rowBg := ColorSidebarBg
+			nameFg := ColorText
+			pfxFg := ColorBorder
+			bangFg := ColorYellow
+			if isSel {
+				rowBg = ColorSelectionBg
+				nameFg = ColorSelectionFg
+				pfxFg = ColorSelectionFg
+				bangFg = ColorSelectionFg
+			}
+			pfx := lipgloss.NewStyle().Background(rowBg).Foreground(pfxFg).Render(" " + tr.TreePrefix)
+			bang := lipgloss.NewStyle().Background(rowBg).Foreground(bangFg).Bold(true).Render("! ")
+			avail := max(2, treeContentW-lipgloss.Width(pfx)-lipgloss.Width(bang))
+			name := lipgloss.NewStyle().Background(rowBg).Foreground(nameFg).Bold(isSel).
+				Render(truncateText(tr.Name, avail))
+			cell := padStyledRight(pfx+bang+name, treeContentW, rowBg)
+			if hasTreeSB {
+				cell += treeSB[r]
+			}
+			treeLines[r] = cell
+			m.modal.RelHits = append(m.modal.RelHits, modalHit{
+				X1: 0, X2: treeW, Y: y, ID: fmt.Sprintf("conflict:file:%d", tr.ConflictIdx),
+			})
+		}
+	}
+
+	// Render right 2-pane diff area
+	midSep := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorBorder).Render("│")
+	renderBlankDiffHalf := func(w int) string {
+		return lipgloss.NewStyle().Background(ColorBg).Render(strings.Repeat(" ", max(0, w)))
+	}
+
+	var diffRows []string
+	if n == 0 {
+		msg := "✓ No unresolved conflicts remain. Press [Complete] or c to complete the merge."
+		if isKo {
+			msg = "✓ 해결되지 않은 충돌 파일이 없습니다. [병합 완료] 또는 c 키를 눌러 병합을 완료하세요."
+		}
+		m.modal.ConflictTotal = 0
+		m.modal.ConflictScroll = 0
+		wrapped := wrapPlainLines(msg, max(12, diffAreaW-4))
+		for i := 0; i < bodyH; i++ {
+			if i == 1 && len(wrapped) > 0 {
+				txt := lipgloss.NewStyle().Background(ColorBg).Foreground(ColorGreen).Bold(true).Render("  " + wrapped[0])
+				diffRows = append(diffRows, padStyledRight(txt, diffAreaW, ColorBg))
+			} else if i >= 2 && i-1 < len(wrapped) {
+				txt := lipgloss.NewStyle().Background(ColorBg).Foreground(ColorGreen).Bold(true).Render("  " + wrapped[i-1])
+				diffRows = append(diffRows, padStyledRight(txt, diffAreaW, ColorBg))
+			} else {
+				diffRows = append(diffRows, padStyledRight("", diffAreaW, ColorBg))
+			}
+		}
+	} else if selected != nil && selected.Binary {
+		msg := "[Binary file: choose Ours/Theirs below, or resolve in an external editor and stage]"
+		if isKo {
+			msg = "[바이너리 파일: 하단의 '현재 적용' / '수신 적용'으로 선택하거나 외부 편집기에서 해결하세요]"
+		}
+		m.modal.ConflictTotal = 1
+		m.modal.ConflictScroll = 0
+		txt := lipgloss.NewStyle().Background(ColorBg).Foreground(ColorYellow).Bold(true).
+			Render("  " + truncateText(msg, max(8, diffAreaW-4)))
+		diffRows = append(diffRows, padStyledRight(txt, diffAreaW, ColorBg))
+	} else if selected != nil && selected.Content == "" {
+		msg := "[File is missing or empty: resolve or remove it, then stage]"
+		if isKo {
+			msg = "[파일이 없거나 비어 있습니다: 해결 또는 삭제 후 스테이지하세요]"
+		}
+		m.modal.ConflictTotal = 1
+		m.modal.ConflictScroll = 0
+		txt := lipgloss.NewStyle().Background(ColorBg).Foreground(ColorYellow).Bold(true).
+			Render("  " + truncateText(msg, max(8, diffAreaW-4)))
+		diffRows = append(diffRows, padStyledRight(txt, diffAreaW, ColorBg))
+	} else if selected != nil {
+		parsed := parseConflictSideBySide(selected.Content, isKo)
+		renderHalf := func(num, text string, kind sbsKind, w int, isRight bool) []string {
+			if kind == sbsEmpty {
+				return []string{renderBlankDiffHalf(w)}
+			}
+			bg := ColorBg
+			numFg := ColorTextDim
+			txtFg := ColorText
+			prefix := " "
+			switch kind {
+			case sbsAdd:
+				bg = ColorDiffAddBg
+				numFg = ColorGreen
+				txtFg = ColorGreen
+				prefix = "+"
+			case sbsDel:
+				bg = ColorDiffDelBg
+				numFg = ColorRed
+				txtFg = ColorRed
+				if isRight {
+					prefix = ">"
+				}
+			}
+			numW := 5
+			if w < 18 {
+				numW = 0
+			}
+			txtAvail := max(4, w-numW-1)
+			var sub []string
+			if m.wordWrap {
+				sub = wrapPlainLines(text, txtAvail)
+			} else {
+				sub = []string{truncateText(text, txtAvail)}
+			}
+			out := make([]string, len(sub))
+			numSt := lipgloss.NewStyle().Background(bg).Foreground(numFg)
+			txtSt := lipgloss.NewStyle().Background(bg).Foreground(txtFg)
+			for si, sl := range sub {
+				numPart := ""
+				if numW > 0 {
+					if si == 0 {
+						numPart = numSt.Render(padLeft(num, numW-1) + " ")
+					} else {
+						numPart = numSt.Render(strings.Repeat(" ", numW))
+					}
+				}
+				pfx := " "
+				if si == 0 {
+					pfx = prefix
+				}
+				out[si] = padStyledRight(numPart+txtSt.Render(pfx+sl), w, bg)
+			}
+			return out
+		}
+
+		visRows := make([]string, 0, len(parsed))
+		for _, pr := range parsed {
+			if pr.IsHunk {
+				lHunk := padStyledRight(
+					lipgloss.NewStyle().Background(ColorDiffHunkBg).Foreground(ColorYellow).Bold(true).
+						Render(" "+truncateText(pr.HunkLabel, max(4, leftPaneW-2))),
+					leftPaneW, ColorDiffHunkBg,
+				)
+				rHunk := padStyledRight(
+					lipgloss.NewStyle().Background(ColorDiffHunkBg).Foreground(ColorYellow).Bold(true).
+						Render(" "+truncateText(pr.HunkLabel, max(4, rightPaneW-2))),
+					rightPaneW, ColorDiffHunkBg,
+				)
+				visRows = append(visRows, lHunk+midSep+rHunk)
+				continue
+			}
+			lRows := renderHalf(pr.LeftNum, pr.LeftText, pr.LeftKind, leftPaneW, false)
+			rRows := renderHalf(pr.RightNum, pr.RightText, pr.RightKind, rightPaneW, true)
+			rowN := max(len(lRows), len(rRows))
+			for k := 0; k < rowN; k++ {
+				lStr := renderBlankDiffHalf(leftPaneW)
+				if k < len(lRows) {
+					lStr = lRows[k]
+				}
+				rStr := renderBlankDiffHalf(rightPaneW)
+				if k < len(rRows) {
+					rStr = rRows[k]
+				}
+				visRows = append(visRows, lStr+midSep+rStr)
+			}
+		}
+		m.modal.ConflictTotal = len(visRows)
+		maxOff := max(0, len(visRows)-bodyH)
+		m.modal.ConflictScroll = clamp(m.modal.ConflictScroll, 0, maxOff)
+		diffRows = visRows
+	}
+
+	totalDiffRows := m.modal.ConflictTotal
+	sb := renderModalScrollbar(bodyH, totalDiffRows, m.modal.ConflictScroll)
+	isSpecialEmpty := selected != nil && (selected.Binary || selected.Content == "")
+	for r := 0; r < bodyH; r++ {
+		var diffCell string
+		if n == 0 {
+			diffCell = diffRows[r]
+		} else if isSpecialEmpty {
+			if r == 0 {
+				diffCell = diffRows[0]
+			} else {
+				diffCell = padStyledRight("", diffAreaW, ColorBg)
+			}
+		} else {
+			di := m.modal.ConflictScroll + r
+			if di < len(diffRows) {
+				diffCell = diffRows[di]
+			} else {
+				diffCell = renderBlankDiffHalf(leftPaneW) + midSep + renderBlankDiffHalf(rightPaneW)
+			}
+		}
+		lines = append(lines, treeLines[r]+vSep+diffCell+sb[r])
+	}
+
+	// 5. Bottom Divider & Action Bar
+	lines = append(lines, m.modalDashDiv(innerW))
+	renderFooterRow := func(leftBtns, rightBtns []pillBtn, extraLeft string) {
+		y := len(lines)
+		gapBg := lipgloss.NewStyle().Background(ColorSidebarBg).Render(" ")
+		groupSep := lipgloss.NewStyle().Background(ColorButtonBg).Foreground(ColorBorder).Render("│")
+		curX := 0
+		var row strings.Builder
+		for i, b := range leftBtns {
+			if curX+b.width > innerW {
 				break
 			}
-			lines = append(lines, wrapPlainLines(line, max(10, innerW-3))...)
+			if i > 0 {
+				if curX+1+b.width > innerW {
+					break
+				}
+				if b.joinPrev {
+					row.WriteString(groupSep)
+				} else {
+					row.WriteString(gapBg)
+				}
+				curX++
+			}
+			m.modal.RelHits = append(m.modal.RelHits, modalHit{
+				X1: curX, X2: curX + b.width, Y: y, ID: b.id,
+			})
+			row.WriteString(b.render)
+			curX += b.width
 		}
+		if extraLeft != "" {
+			ew := lipgloss.Width(extraLeft)
+			rw := measureGroup(rightBtns)
+			if curX+ew+1+rw <= innerW {
+				row.WriteString(extraLeft)
+				curX += ew
+			}
+		}
+
+		// Fit right buttons from the right edge (if tight, keep highest-priority right buttons without overflow)
+		fitRight := rightBtns
+		for len(fitRight) > 0 && curX+1+measureGroup(fitRight) > innerW {
+			fitRight = fitRight[1:]
+		}
+		rightW := measureGroup(fitRight)
+		gapW := max(1, innerW-curX-rightW)
+		if curX+gapW+rightW > innerW {
+			gapW = max(0, innerW-curX-rightW)
+		}
+		if gapW > 0 {
+			row.WriteString(lipgloss.NewStyle().Background(ColorSidebarBg).Render(strings.Repeat(" ", gapW)))
+			curX += gapW
+		}
+		for i, b := range fitRight {
+			if i > 0 {
+				if b.joinPrev {
+					row.WriteString(groupSep)
+				} else {
+					row.WriteString(gapBg)
+				}
+				curX++
+			}
+			m.modal.RelHits = append(m.modal.RelHits, modalHit{
+				X1: curX, X2: curX + b.width, Y: y, ID: b.id,
+			})
+			row.WriteString(b.render)
+			curX += b.width
+		}
+		lines = append(lines, padStyledRight(row.String(), innerW, ColorSidebarBg))
 	}
-	lines = append(lines, "", "↑/↓ file   o open file externally   s stage   c complete   a confirm abort   q close")
+
+	posStr := ""
+	if n > 0 {
+		posStr = lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextMuted).
+			Render(fmt.Sprintf(" %d/%d", idx+1, n))
+	}
+	if oneRowFooter {
+		renderFooterRow(leftAll, rightAll, posStr)
+	} else {
+		renderFooterRow([]pillBtn{prevBtn, nextBtn}, []pillBtn{openBtn, stageBtn, oursBtn, theirsBtn, bothBtn}, posStr)
+		var row2Left []pillBtn
+		if hasAI {
+			row2Left = []pillBtn{fixBtn}
+		}
+		renderFooterRow(row2Left, []pillBtn{abortBtn, completeBtn}, "")
+	}
+
 	return strings.Join(lines, "\n")
 }

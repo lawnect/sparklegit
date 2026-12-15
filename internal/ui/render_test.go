@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -4947,23 +4948,212 @@ func TestBulkCommitChecksLoadedAndRender(t *testing.T) {
 
 func TestPullConflictResultOpensMergeResolutionScreen(t *testing.T) {
 	app := makeTestApp()
+	app.cfg.AIAgent = "claude"
 	app.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
-	app.Update(gitOpDoneMsg{repoPath: app.activeRepoPath(), action: "Pull", err: errors.New("merge conflict"), conflicts: []git.ConflictFile{{Path: "src/main.go", Content: "<<<<<<< HEAD\nlocal\n=======\nremote\n>>>>>>> origin/main\n"}}})
+
+	longLines := make([]string, 0, 45)
+	longLines = append(longLines, "package main", "<<<<<<< HEAD", "localA", "localB", "||||||| base", "baseLine", "=======", "remoteA", ">>>>>>> origin/main")
+	for i := 1; i <= 30; i++ {
+		longLines = append(longLines, fmt.Sprintf("ctxLine%02d()", i))
+	}
+
+	conflicts := []git.ConflictFile{
+		{Path: "src/main.go", Content: strings.Join(longLines, "\n") + "\n"},
+		{Path: "pkg/util.go", Content: "<<<<<<< HEAD\noursUtil\n=======\ntheirsUtil\n>>>>>>> origin/main\n"},
+	}
+
+	app.Update(gitOpDoneMsg{repoPath: app.activeRepoPath(), action: "Pull", err: errors.New("merge conflict"), conflicts: conflicts})
 	if app.modal.Kind != ModalMergeConflict {
 		t.Fatalf("expected merge resolution screen, got %v", app.modal.Kind)
 	}
-	plain := ansi.Strip(app.View())
-	for _, want := range []string{"src/main.go", "Current file content", "open file externally", "stage", "complete", "confirm abort", "<<<<<<< HEAD"} {
-		if !strings.Contains(plain, want) {
-			t.Fatalf("expected %q in conflict view:\n%s", want, plain)
+
+	assertNoWidthOverflow := func(label string, view string) string {
+		t.Helper()
+		plain := ansi.Strip(view)
+		for i, ln := range strings.Split(plain, "\n") {
+			if w := ansi.StringWidth(ln); w > app.width {
+				t.Fatalf("%s line %d width=%d exceeds %d: %q", label, i, w, app.width, ln)
+			}
+		}
+		return plain
+	}
+
+	// 1. Korean 3-column layout & hit regions
+	koPlain := assertNoWidthOverflow("ko_conflict", app.View())
+	for _, want := range []string{
+		"병합 충돌 (2개 파일)", "src/main.go", "충돌 파일", "현재 · HEAD", "수신 · Incoming",
+		"충돌 #1", "localA", "remoteA", "← 이전", "다음 →", "Assistant로 해결",
+		"현재 적용", "수신 적용", "둘 다", "편집기", "스테이지", "병합 중단", "병합 완료", "새로고침",
+	} {
+		if !strings.Contains(koPlain, want) {
+			t.Fatalf("expected %q in Korean conflict view:\n%s", want, koPlain)
 		}
 	}
+	if strings.Contains(koPlain, "baseLine") {
+		t.Fatalf("did not expect diff3 base marker content in side-by-side panes:\n%s", koPlain)
+	}
+
+	wantIDs := []string{
+		"conflict:refresh", "modal:close",
+		"conflict:prev_file", "conflict:next_file", "conflict:fix_ai",
+		"conflict:ours", "conflict:theirs", "conflict:both",
+		"conflict:open", "conflict:stage", "conflict:abort", "conflict:complete",
+		"conflict:dir:src", "conflict:file:0", "conflict:dir:pkg", "conflict:file:1",
+	}
+	hitMap := make(map[string]modalHit)
+	for _, h := range app.modal.RelHits {
+		hitMap[h.ID] = h
+	}
+	for _, id := range wantIDs {
+		if _, ok := hitMap[id]; !ok {
+			t.Fatalf("expected hit region %q, got %+v", id, app.modal.RelHits)
+		}
+	}
+
+	// 2. Folder collapse/expand and file click selection
+	app.handleModalAction("conflict:dir:src")
+	_ = app.View()
+	for _, h := range app.modal.RelHits {
+		if h.ID == "conflict:file:0" {
+			t.Fatalf("expected src/main.go to be hidden when dir src is collapsed")
+		}
+	}
+	app.handleModalAction("conflict:dir:src")
+	_ = app.View()
+
+	// 3. Prev/Next file switching & diff scrolling
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}})
+	if app.modal.ConflictCursor != 1 {
+		t.Fatalf("expected ']' to switch to file 1, got %d", app.modal.ConflictCursor)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'['}})
+	if app.modal.ConflictCursor != 0 {
+		t.Fatalf("expected '[' to switch back to file 0, got %d", app.modal.ConflictCursor)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if app.modal.ConflictScroll != 1 {
+		t.Fatalf("expected 'j' to scroll diff down to 1, got %d", app.modal.ConflictScroll)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyPgDown})
+	if app.modal.ConflictScroll <= 1 {
+		t.Fatalf("expected PgDown to advance diff scroll, got %d", app.modal.ConflictScroll)
+	}
+
+	// Mouse wheel over tree scrolls tree; over diff scrolls diff
+	app.Update(tea.MouseMsg{X: app.modal.ConflictDiffX1 + 2, Y: app.modal.ContentY + app.modal.ConflictTopY, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelUp})
+	prevScroll := app.modal.ConflictScroll
+	app.Update(tea.MouseMsg{X: app.modal.ConflictDiffX1 - 2, Y: app.modal.ContentY + app.modal.ConflictTopY, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown})
+	if app.modal.ConflictScroll != prevScroll {
+		t.Fatalf("expected wheel over left tree not to change ConflictScroll")
+	}
+
+	// 4. Localized Abort confirm dialog (Korean & English)
 	app.handleModalKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
-	if app.modal.Kind != ModalConfirm || app.modal.Confirm.Action != "abort_merge" {
-		t.Fatalf("expected abort confirmation, got kind=%v action=%q", app.modal.Kind, app.modal.Confirm.Action)
+	if app.modal.Kind != ModalConfirm || app.modal.Confirm.Action != "abort_merge" || app.modal.Confirm.Title != "병합 중단" {
+		t.Fatalf("expected Korean abort confirmation, got kind=%v action=%q title=%q", app.modal.Kind, app.modal.Confirm.Action, app.modal.Confirm.Title)
 	}
 	app.handleModalAction("confirm:cancel")
-	if app.modal.Kind != ModalMergeConflict || len(app.modal.Conflicts) != 1 {
+	if app.modal.Kind != ModalMergeConflict || len(app.modal.Conflicts) != 2 {
 		t.Fatalf("cancelling abort should restore conflict screen, got kind=%v files=%d", app.modal.Kind, len(app.modal.Conflicts))
+	}
+
+	app.SetLanguage("en")
+	enPlain := assertNoWidthOverflow("en_conflict", app.View())
+	for _, want := range []string{
+		"Merge Conflicts (2 files)", "Conflicted Files", "Current · HEAD", "Incoming · Theirs",
+		"Conflict #1", "Fix with Assistant", "Ours", "Theirs", "Both", "Editor", "Stage", "Abort", "Complete", "Refresh",
+	} {
+		if !strings.Contains(enPlain, want) {
+			t.Fatalf("expected %q in English conflict view:\n%s", want, enPlain)
+		}
+	}
+	app.handleModalAction("conflict:abort")
+	if app.modal.Kind != ModalConfirm || app.modal.Confirm.Title != "Abort merge?" {
+		t.Fatalf("expected English abort confirmation, got kind=%v title=%q", app.modal.Kind, app.modal.Confirm.Title)
+	}
+	app.handleModalAction("confirm:cancel")
+
+	// 5. Fix with Assistant button opens AI chat and hides when AI disabled
+	app.handleModalAction("conflict:fix_ai")
+	if app.modal.Kind != ModalNone || !app.aiPanelOpen {
+		t.Fatalf("expected conflict:fix_ai to close modal and open AI panel, got modal=%v aiOpen=%v", app.modal.Kind, app.aiPanelOpen)
+	}
+	app.cfg.AIAgent = ai.AgentOff
+	app.openConflictModal(conflicts)
+	_ = app.View()
+	for _, h := range app.modal.RelHits {
+		if h.ID == "conflict:fix_ai" {
+			t.Fatalf("expected conflict:fix_ai hidden when AI disabled")
+		}
+	}
+
+	// 6. End-to-end 1-click ResolveConflict("ours") -> Stage -> CompleteMerge in a real temp git repo
+	repoDir := t.TempDir()
+	runGitCmd := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGitCmd("init")
+	runGitCmd("config", "user.name", "Test User")
+	runGitCmd("config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(repoDir, "app.go"), []byte("package main\nvar x = 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd("add", ".")
+	runGitCmd("commit", "-m", "base")
+	runGitCmd("checkout", "-b", "side")
+	if err := os.WriteFile(filepath.Join(repoDir, "app.go"), []byte("package main\nvar x = 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd("add", ".")
+	runGitCmd("commit", "-m", "side")
+	runGitCmd("checkout", "-")
+	if err := os.WriteFile(filepath.Join(repoDir, "app.go"), []byte("package main\nvar x = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd("add", ".")
+	runGitCmd("commit", "-m", "main")
+	if out, err := exec.Command("git", "-C", repoDir, "merge", "side").CombinedOutput(); err == nil {
+		t.Fatalf("expected merge conflict, got success: %s", string(out))
+	}
+
+	cfg := &config.Config{OpenRepos: []string{repoDir}, ActiveRepo: 0, Theme: "sparkle-dark", Language: "en"}
+	realApp := NewApp(cfg, repoDir)
+	realApp.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+	c := git.NewClient(repoDir, "")
+	realApp.gitClient = c
+	realApp.repoInfo = &git.RepoInfo{Name: filepath.Base(repoDir), RootPath: repoDir, CurrentBranch: "main"}
+	realFiles, err := c.ConflictFiles()
+	if err != nil || len(realFiles) != 1 {
+		t.Fatalf("expected 1 real conflict file, got %v err=%v", realFiles, err)
+	}
+	realApp.openConflictModal(realFiles)
+	resolveCmd := realApp.handleModalAction("conflict:ours")
+	if resolveCmd == nil {
+		t.Fatal("expected resolveConflictCmd")
+	}
+	resolveMsg := resolveCmd()
+	realApp.Update(resolveMsg)
+	if len(realApp.modal.Conflicts) != 0 {
+		t.Fatalf("expected 0 remaining conflicts after conflict:ours, got %+v", realApp.modal.Conflicts)
+	}
+	gotContent, err := os.ReadFile(filepath.Join(repoDir, "app.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotContent) != "package main\nvar x = 1\n" {
+		t.Fatalf("expected ours content after conflict:ours, got %q", string(gotContent))
+	}
+	completeCmd := realApp.handleModalAction("conflict:complete")
+	if completeCmd == nil {
+		t.Fatal("expected completeMergeCmd")
+	}
+	completeMsg := completeCmd()
+	realApp.Update(completeMsg)
+	if realApp.modal.Kind != ModalNone {
+		t.Fatalf("expected conflict modal to close after completeMerge, got %v (err=%q)", realApp.modal.Kind, realApp.statusErr)
 	}
 }

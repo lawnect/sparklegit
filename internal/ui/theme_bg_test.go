@@ -460,6 +460,38 @@ func TestAllComponentsOpaqueLightNoBlackHoles(t *testing.T) {
 	app.cfg.AIAgent = "claude"
 	app.closeModal()
 
+	app.cfg.AIAgent = "claude"
+	app.openConflictModal([]git.ConflictFile{
+		{
+			Path: "internal/ui/app.go",
+			Content: strings.Join([]string{
+				"package ui",
+				"<<<<<<< HEAD",
+				"const mode = \"ours\"",
+				"||||||| base",
+				"const mode = \"base\"",
+				"=======",
+				"const mode = \"theirs\"",
+				">>>>>>> origin/main",
+				"func ok() {}",
+			}, "\n"),
+		},
+		{
+			Path:   "assets/icon.bin",
+			Binary: true,
+		},
+	})
+	check("ModalMergeConflict(files+ai)")
+	app.modal.ConflictCursor = 1
+	check("ModalMergeConflict(binary)")
+	app.cfg.AIAgent = ai.AgentOff
+	app.modal.ConflictCursor = 0
+	check("ModalMergeConflict(ai_off)")
+	app.openConflictModal(nil)
+	check("ModalMergeConflict(resolved)")
+	app.cfg.AIAgent = "claude"
+	app.closeModal()
+
 	// Right-anchored floating AI Overlay Drawer in Vertical and Horizontal split (empty + chat)
 	app.activeView = ViewCommits
 	app.layoutMode = "vertical"
