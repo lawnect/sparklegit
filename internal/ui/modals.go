@@ -14,6 +14,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/papership/sparklegit/internal/ai"
 	"github.com/papership/sparklegit/internal/config"
+	"github.com/papership/sparklegit/internal/git"
 	"github.com/papership/sparklegit/internal/github"
 )
 
@@ -44,6 +45,7 @@ const (
 	ModalFilePreview
 	ModalQuickPreview
 	ModalGitError
+	ModalMergeConflict
 )
 
 type modalHit struct {
@@ -68,19 +70,22 @@ type pushModalState struct {
 }
 
 type confirmState struct {
-	Title    string
-	Message  string
-	Danger   bool
-	Action   string
-	Payload  string
-	Payload2 string
-	Flag     bool
-	Index    int
-	Cursor   int // 0 = Cancel, 1 = Confirm
+	Title         string
+	Message       string
+	Danger        bool
+	Action        string
+	Payload       string
+	Payload2      string
+	Flag          bool
+	Index         int
+	Cursor        int // 0 = Cancel, 1 = Confirm
+	ConflictFiles []git.ConflictFile
 }
 
 type modalState struct {
-	Kind modalKind
+	Kind           modalKind
+	Conflicts      []git.ConflictFile
+	ConflictCursor int
 
 	// GitHub Auth modal (Quick Sign-In via gh CLI / PAT, or OAuth Device Flow)
 	AuthTab       int // 0 = Quick Sign-In (gh CLI / Token), 1 = OAuth Device Flow
@@ -650,6 +655,8 @@ func (m *App) renderModalOverlay(bgView string) string {
 		content = m.renderQuickPreviewModal(innerW, innerH)
 	case ModalGitError:
 		content = m.renderGitErrorModal(innerW)
+	case ModalMergeConflict:
+		content = m.renderMergeConflictModal(innerW)
 	}
 
 	// Paint every line of modal content to exact solid ColorSidebarBg width so background never bleeds through.
@@ -3688,5 +3695,39 @@ func (m *App) renderGitErrorModal(innerW int) string {
 		curX += b.width
 	}
 	lines = append(lines, padStyledRight(row.String(), innerW, ColorSidebarBg))
+	return strings.Join(lines, "\n")
+}
+
+func (m *App) renderMergeConflictModal(innerW int) string {
+	lines := []string{m.renderModalHeader("⚠ Merge conflicts", StyleModalTitle.Foreground(ColorYellow), innerW), m.modalDashDiv(innerW)}
+	if len(m.modal.Conflicts) == 0 {
+		return strings.Join(append(lines, "No unresolved files remain. Press c to complete the merge."), "\n")
+	}
+	idx := clamp(m.modal.ConflictCursor, 0, len(m.modal.Conflicts)-1)
+	for i, f := range m.modal.Conflicts {
+		prefix := "  "
+		if i == idx {
+			prefix = "› "
+		}
+		lines = append(lines, prefix+f.Path)
+	}
+	f := m.modal.Conflicts[idx]
+	lines = append(lines, m.modalDashDiv(innerW), "Current file content (edit externally with o, return here, then press s to stage):")
+	if f.Binary {
+		lines = append(lines, "[Binary file; resolve it in an external editor]")
+	} else if f.Content == "" {
+		lines = append(lines, "[File is missing; resolve or remove it, then stage]")
+	} else {
+		content := strings.Split(strings.TrimRight(f.Content, "\n"), "\n")
+		limit := clamp(m.height-13, 3, 12)
+		for i, line := range content {
+			if i >= limit {
+				lines = append(lines, "… more lines …")
+				break
+			}
+			lines = append(lines, wrapPlainLines(line, max(10, innerW-3))...)
+		}
+	}
+	lines = append(lines, "", "↑/↓ file   o open file externally   s stage   c complete   a confirm abort   q close")
 	return strings.Join(lines, "\n")
 }

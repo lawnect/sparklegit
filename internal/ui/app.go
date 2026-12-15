@@ -67,10 +67,10 @@ type App struct {
 	width  int
 	height int
 
-	cfg       *config.Config
-	cache     *config.CacheStore
-	gitClient *git.Client
-	ghClient  *github.Client
+	cfg             *config.Config
+	cache           *config.CacheStore
+	gitClient       *git.Client
+	ghClient        *github.Client
 	analytics       *analytics.Client
 	lastTrackedView string
 
@@ -380,11 +380,18 @@ type sbsStageDoneMsg struct {
 }
 
 type gitOpDoneMsg struct {
+	repoPath  string
+	action    string
+	message   string
+	err       error
+	reload    bool
+	conflicts []git.ConflictFile
+}
+
+type mergeConflictRefreshMsg struct {
 	repoPath string
-	action   string
-	message  string
+	files    []git.ConflictFile
 	err      error
-	reload   bool
 }
 
 type commitChecksLoadedMsg struct {
@@ -565,15 +572,15 @@ func NewApp(cfg *config.Config, initialRepoPath string) *App {
 	}
 
 	app := &App{
-		width:                  120,
-		height:                 36,
-		cfg:                    cfg,
-		cache:                  config.NewCacheStore(""),
-		analytics:              analytics.NewClient(clientID, AppVersion, cfg.IsTelemetryEnabled()),
-		activeView:             ViewCommits,
-		focus:                  FocusMain,
-		layoutMode:             layoutMode,
-		hoveredTabIdx:          -1,
+		width:         120,
+		height:        36,
+		cfg:           cfg,
+		cache:         config.NewCacheStore(""),
+		analytics:     analytics.NewClient(clientID, AppVersion, cfg.IsTelemetryEnabled()),
+		activeView:    ViewCommits,
+		focus:         FocusMain,
+		layoutMode:    layoutMode,
+		hoveredTabIdx: -1,
 		toolbar: toolbarState{
 			CenterPillX1:  -1,
 			CenterPillX2:  -1,
@@ -1394,6 +1401,11 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busy = false
 		m.busyAction = ""
 		if msg.err != nil {
+			if msg.action == "Pull" && len(msg.conflicts) > 0 {
+				m.openConflictModal(msg.conflicts)
+				m.statusErr = "Pull paused for merge conflicts"
+				return m, nil
+			}
 			m.statusErr = fmt.Sprintf("%s failed: %v", msg.action, msg.err)
 			m.openGitErrorModal(msg.action+" failed", msg.err.Error())
 			return m, nil
@@ -1409,6 +1421,21 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.loadRepoCmd()
 		}
 		return m, nil
+
+	case mergeConflictRefreshMsg:
+		if msg.repoPath != m.activeRepoPath() {
+			return m, nil
+		}
+		m.busy = false
+		m.busyAction = ""
+		if msg.err != nil {
+			m.openGitErrorModal("Merge resolution failed", msg.err.Error())
+			return m, nil
+		}
+		m.modal.Kind = ModalMergeConflict
+		m.modal.Conflicts = msg.files
+		m.modal.ConflictCursor = clamp(m.modal.ConflictCursor, 0, max(0, len(msg.files)-1))
+		return m, m.loadRepoCmd()
 
 	case commitChecksLoadedMsg:
 		delete(m.commitChecksInFlight, msg.sha)
@@ -3489,6 +3516,25 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch m.modal.Kind {
+	case ModalMergeConflict:
+		switch key {
+		case "up", "k":
+			m.modal.ConflictCursor = clamp(m.modal.ConflictCursor-1, 0, max(0, len(m.modal.Conflicts)-1))
+		case "down", "j":
+			m.modal.ConflictCursor = clamp(m.modal.ConflictCursor+1, 0, max(0, len(m.modal.Conflicts)-1))
+		case "o":
+			return m, m.openConflictFileCmd()
+		case "s":
+			return m, m.stageConflictCmd()
+		case "c":
+			return m, m.completeMergeCmd()
+		case "a":
+			m.openConfirm("Abort merge?", "Git will restore the pre-merge state and discard conflict resolutions made during this merge.", true, "abort_merge", "", "", false, 0)
+			m.modal.Confirm.ConflictFiles = append([]git.ConflictFile(nil), m.modal.Conflicts...)
+		case "q":
+			m.closeModal()
+		}
+		return m, nil
 	case ModalSettings:
 		maxRow := max(0, len(m.settingsRowIDs())-1)
 		switch key {
@@ -5070,7 +5116,13 @@ func (m *App) cycleWorkspaceFocus(dir int) tea.Cmd {
 
 func (m *App) handleModalAction(id string) tea.Cmd {
 	switch id {
-	case "modal:close", "confirm:cancel", "fp:close", "qp:close", "git_err:close":
+	case "confirm:cancel":
+		if m.modal.Confirm.Action == "abort_merge" {
+			m.openConflictModal(m.modal.Confirm.ConflictFiles)
+		} else {
+			m.dismissActiveModal()
+		}
+	case "modal:close", "fp:close", "qp:close", "git_err:close":
 		m.dismissActiveModal()
 	case "git_err:fix_ai":
 		return m.fixGitErrorWithAssistant()
@@ -5433,6 +5485,8 @@ func (m *App) executeConfirmedAction() tea.Cmd {
 			return nil
 		}
 		return m.pullCmd()
+	case "abort_merge":
+		return m.abortMergeCmd()
 	case "push":
 		if m.gitClient == nil {
 			return nil
@@ -9661,7 +9715,90 @@ func (m *App) pullCmd() tea.Cmd {
 	m.statusMsg = m.tr.StatusPulling
 	return func() tea.Msg {
 		out, err := client.Pull()
-		return gitOpDoneMsg{repoPath: repoPath, action: "Pull", message: firstLine(out, "Pulled latest changes"), err: err, reload: true}
+		msg := gitOpDoneMsg{repoPath: repoPath, action: "Pull", message: firstLine(out, "Pulled latest changes"), err: err, reload: true}
+		if err != nil {
+			msg.conflicts, _ = client.ConflictFiles()
+		}
+		return msg
+	}
+}
+
+func (m *App) openConflictModal(files []git.ConflictFile) {
+	m.closeModal()
+	m.modal.Kind = ModalMergeConflict
+	m.modal.Conflicts = files
+	m.modal.ConflictCursor = 0
+}
+
+func (m *App) stageConflictCmd() tea.Cmd {
+	if m.gitClient == nil || len(m.modal.Conflicts) == 0 {
+		return nil
+	}
+	c := m.gitClient
+	repo := c.RepoPath
+	path := m.modal.Conflicts[clamp(m.modal.ConflictCursor, 0, len(m.modal.Conflicts)-1)].Path
+	m.busy = true
+	m.busyAction = "stage conflict"
+	return func() tea.Msg {
+		err := c.StageFile(path)
+		files, readErr := c.ConflictFiles()
+		if err == nil {
+			err = readErr
+		}
+		return mergeConflictRefreshMsg{repoPath: repo, files: files, err: err}
+	}
+}
+
+func (m *App) completeMergeCmd() tea.Cmd {
+	if m.gitClient == nil {
+		return nil
+	}
+	c := m.gitClient
+	repo := c.RepoPath
+	m.busy = true
+	m.busyAction = "complete merge"
+	return func() tea.Msg {
+		err := c.CompleteMerge()
+		if err != nil {
+			files, _ := c.ConflictFiles()
+			if len(files) > 0 {
+				return mergeConflictRefreshMsg{repoPath: repo, files: files, err: err}
+			}
+		}
+		return gitOpDoneMsg{repoPath: repo, action: "Merge", message: "Merge completed", err: err, reload: true}
+	}
+}
+
+func (m *App) abortMergeCmd() tea.Cmd {
+	if m.gitClient == nil {
+		return nil
+	}
+	c := m.gitClient
+	repo := c.RepoPath
+	m.busy = true
+	m.busyAction = "abort merge"
+	return func() tea.Msg {
+		err := c.AbortMerge()
+		return gitOpDoneMsg{repoPath: repo, action: "Abort merge", message: "Merge aborted", err: err, reload: true}
+	}
+}
+
+func (m *App) openConflictFileCmd() tea.Cmd {
+	if m.gitClient == nil || len(m.modal.Conflicts) == 0 {
+		return nil
+	}
+	c := m.gitClient
+	repo := c.RepoPath
+	f := m.modal.Conflicts[clamp(m.modal.ConflictCursor, 0, len(m.modal.Conflicts)-1)]
+	return func() tea.Msg {
+		abs, err := c.ConflictFilePath(f.Path)
+		if err != nil {
+			return gitOpDoneMsg{repoPath: repo, action: "Open conflict file", err: err}
+		}
+		if err := openLocalFileDefault(abs); err != nil {
+			return gitOpDoneMsg{repoPath: repo, action: "Open conflict file", err: err}
+		}
+		return nil
 	}
 }
 

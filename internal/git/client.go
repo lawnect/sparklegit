@@ -265,6 +265,37 @@ func safeRepoPath(repoRoot, relPath string) (string, error) {
 	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.HasPrefix(rel, "../") {
 		return "", fmt.Errorf("path %q escapes repository root", relPath)
 	}
+	rootAbs, err := filepath.Abs(cleanRoot)
+	if err != nil {
+		return "", err
+	}
+	resolvedRoot, rootErr := filepath.EvalSymlinks(rootAbs)
+	if rootErr == nil {
+		resolvedRoot, err = filepath.Abs(resolvedRoot)
+		if err != nil {
+			return "", err
+		}
+		ancestor := absPath
+		for {
+			resolved, evalErr := filepath.EvalSymlinks(ancestor)
+			if evalErr == nil {
+				resolvedAbs, absErr := filepath.Abs(resolved)
+				if absErr != nil {
+					return "", absErr
+				}
+				relResolved, relErr := filepath.Rel(resolvedRoot, resolvedAbs)
+				if relErr != nil || relResolved == ".." || strings.HasPrefix(relResolved, ".."+string(filepath.Separator)) {
+					return "", fmt.Errorf("path %q escapes repository through symlink", relPath)
+				}
+				break
+			}
+			parent := filepath.Dir(ancestor)
+			if parent == ancestor {
+				return "", evalErr
+			}
+			ancestor = parent
+		}
+	}
 	return absPath, nil
 }
 
