@@ -141,6 +141,8 @@ build_app() {
   <string>${SHORT_VERSION}</string>
   <key>CFBundleVersion</key>
   <string>${SHORT_VERSION}</string>
+  <key>NSHumanReadableCopyright</key>
+  <string>© 2026 Lawnect Inc.</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>

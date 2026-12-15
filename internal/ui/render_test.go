@@ -4532,3 +4532,135 @@ func TestCommitListClickDetailToggleAndQuickPreview(t *testing.T) {
 	}
 	assertNoMissingBg(t, "DoubleClickFromHidden_horizontal", app.View())
 }
+
+func TestStandaloneAppFontSettingInSettingsModal(t *testing.T) {
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prevProfile)
+	prevMode := TransparentMode
+	defer func() { TransparentMode = prevMode }()
+
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	// 1. With SPARKLEGIT_APP unset, Font / 글꼴 row must NOT be shown in ModalSettings.
+	t.Setenv("SPARKLEGIT_APP", "")
+	t.Setenv("SPARKLEGIT_APP_FONT", "")
+	t.Setenv("SPARKLEGIT_APP_FONT_FILE", "")
+
+	nonApp := makeTestApp()
+	nonApp.SetTransparent(false)
+	if !nonApp.SetTheme("sparkle-light") {
+		t.Fatalf("failed to apply sparkle-light theme")
+	}
+	nonApp.SetLanguage("en")
+	nonApp.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	nonApp.welcome.Active = false
+	nonApp.openSettingsModal()
+	nonAppSettingsEN := ansi.Strip(nonApp.View())
+	if strings.Contains(nonAppSettingsEN, "JetBrainsMono") || strings.Contains(nonAppSettingsEN, "Aa  Font") {
+		t.Fatalf("did not expect Font row when SPARKLEGIT_APP is unset:\n%s", nonAppSettingsEN)
+	}
+	nonApp.SetLanguage("ko")
+	nonAppSettingsKO := ansi.Strip(nonApp.View())
+	if strings.Contains(nonAppSettingsKO, "글꼴") {
+		t.Fatalf("did not expect Korean 글꼴 row when SPARKLEGIT_APP is unset:\n%s", nonAppSettingsKO)
+	}
+
+	// 2. With SPARKLEGIT_APP=1 and SPARKLEGIT_APP_FONT_FILE=tempPath, Font row is shown and interactive.
+	tempPath := filepath.Join(t.TempDir(), "app_font.json")
+	t.Setenv("SPARKLEGIT_APP", "1")
+	t.Setenv("SPARKLEGIT_APP_FONT", "")
+	t.Setenv("SPARKLEGIT_APP_FONT_SIZE", "")
+	t.Setenv("SPARKLEGIT_APP_FONT_FILE", tempPath)
+
+	app := makeTestApp()
+	app.SetTransparent(false)
+	if !app.SetTheme("sparkle-light") {
+		t.Fatalf("failed to apply sparkle-light theme")
+	}
+	app.SetLanguage("en")
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	app.welcome.Active = false
+
+	app.openSettingsModal()
+	enView := app.View()
+	assertNoMissingBg(t, "ModalSettingsWithFontEN", enView)
+	enPlain := ansi.Strip(enView)
+	if !strings.Contains(enPlain, "Font") || !strings.Contains(enPlain, "Default (JetBrainsMono)") {
+		t.Fatalf("expected English Font row in ModalSettings:\n%s", enPlain)
+	}
+
+	// Korean localization
+	app.SetLanguage("ko")
+	koView := app.View()
+	assertNoMissingBg(t, "ModalSettingsWithFontKO", koView)
+	koPlain := ansi.Strip(koView)
+	if !strings.Contains(koPlain, "글꼴") || !strings.Contains(koPlain, "기본 (JetBrainsMono)") {
+		t.Fatalf("expected Korean 글꼴 row in ModalSettings:\n%s", koPlain)
+	}
+
+	// Click settings:item:11 (Font row) -> opens ModalAppFont
+	var fontHit *modalHit
+	for i := range app.modal.RelHits {
+		if app.modal.RelHits[i].ID == "settings:item:11" {
+			fontHit = &app.modal.RelHits[i]
+			break
+		}
+	}
+	if fontHit == nil {
+		t.Fatalf("expected settings:item:11 hit for Font row, got %+v", app.modal.RelHits)
+	}
+	app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + fontHit.X1 + 1,
+		Y:      app.modal.ContentY + fontHit.Y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	if app.modal.Kind != ModalAppFont || !app.modal.ReturnToSettings {
+		t.Fatalf("expected clicking Font row to open ModalAppFont with ReturnToSettings=true, got kind=%v return=%v", app.modal.Kind, app.modal.ReturnToSettings)
+	}
+
+	fontModalView := app.View()
+	assertNoMissingBg(t, "ModalAppFont", fontModalView)
+
+	// Enter "D2Coding" and press Enter -> writes JSON and returns to ModalSettings
+	for _, r := range "D2Coding" {
+		app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+
+	if app.appFontName != "D2Coding" {
+		t.Fatalf("expected app.appFontName == %q, got %q", "D2Coding", app.appFontName)
+	}
+	if app.modal.Kind != ModalSettings {
+		t.Fatalf("expected Enter in ModalAppFont to return to ModalSettings, got %v", app.modal.Kind)
+	}
+
+	raw, err := os.ReadFile(tempPath)
+	if err != nil {
+		t.Fatalf("expected %s to be written: %v", tempPath, err)
+	}
+	if !strings.Contains(string(raw), `"font_name":"D2Coding"`) {
+		t.Fatalf("expected JSON to contain %q, got %s", `"font_name":"D2Coding"`, string(raw))
+	}
+	var payload appFontWritePayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("failed to unmarshal %s: %v", tempPath, err)
+	}
+	if payload.FontName != "D2Coding" || payload.FontSize != 13.5 {
+		t.Fatalf("unexpected payload: %+v", payload)
+	}
+
+	// Settings modal now displays D2Coding in the Font row
+	updatedSettings := ansi.Strip(app.View())
+	if !strings.Contains(updatedSettings, "D2Coding ▸") {
+		t.Fatalf("expected Settings Font row to display %q:\n%s", "D2Coding ▸", updatedSettings)
+	}
+
+	// Open Source Licenses remains accessible at row 12 when standalone Font row is present
+	app.activateSettingsRow(12)
+	if app.modal.Kind != ModalLicenses || !app.modal.ReturnToSettings {
+		t.Fatalf("expected row 12 in standalone Settings to open ModalLicenses, got kind=%v return=%v", app.modal.Kind, app.modal.ReturnToSettings)
+	}
+}

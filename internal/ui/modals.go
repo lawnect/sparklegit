@@ -38,6 +38,7 @@ const (
 	ModalModelPicker
 	ModalHelp
 	ModalLicenses
+	ModalAppFont
 	ModalConfirm
 	ModalSideBySideDiff
 	ModalFilePreview
@@ -189,6 +190,11 @@ type modalState struct {
 	LicensesViewH  int
 	LicensesTotal  int
 
+	// App Font modal (standalone macOS app)
+	FontNameInput  textinput.Model
+	FontSizeInput  textinput.Model
+	FontFieldFocus int // 0=name, 1=size
+
 	// Push modal
 	Push pushModalState
 
@@ -304,6 +310,16 @@ func newModalState() modalState {
 	stash.CharLimit = 120
 	stash.Width = 44
 
+	fontName := newUnifiedTextInput()
+	fontName.Placeholder = "JetBrainsMono Nerd Font Mono"
+	fontName.CharLimit = 120
+	fontName.Width = 44
+
+	fontSize := newUnifiedTextInput()
+	fontSize.Placeholder = "13.5"
+	fontSize.CharLimit = 10
+	fontSize.Width = 16
+
 	return modalState{
 		Kind:             ModalNone,
 		TokenInput:       tok,
@@ -324,6 +340,8 @@ func newModalState() modalState {
 		EditTitleInput:   editTitle,
 		EditBodyInput:    editBody,
 		StashInput:       stash,
+		FontNameInput:    fontName,
+		FontSizeInput:    fontSize,
 	}
 }
 
@@ -350,6 +368,7 @@ func (m *App) closeModal() {
 	m.modal.LicensesTopY = 0
 	m.modal.LicensesViewH = 0
 	m.modal.LicensesTotal = 0
+	m.modal.FontFieldFocus = 0
 	m.modal.ReturnToSettings = false
 	m.modal.Kind = ModalNone
 	m.hoverTooltip = tooltipState{}
@@ -369,6 +388,8 @@ func (m *App) closeModal() {
 	m.modal.EditTitleInput.Blur()
 	m.modal.EditBodyInput.Blur()
 	m.modal.StashInput.Blur()
+	m.modal.FontNameInput.Blur()
+	m.modal.FontSizeInput.Blur()
 	m.aiChat.Input.Blur()
 }
 
@@ -459,7 +480,7 @@ func (m *App) modalInnerWidthForKind() int {
 			}
 		}
 		boxW = clamp(want, 42, 54)
-	case ModalCreateBranch, ModalCreateTag, ModalStash, ModalPush, ModalThemePicker, ModalLangPicker, ModalModelPicker, ModalSettings:
+	case ModalCreateBranch, ModalCreateTag, ModalStash, ModalPush, ModalThemePicker, ModalLangPicker, ModalModelPicker, ModalSettings, ModalAppFont:
 		boxW = clamp(m.width-6, 44, 52)
 	case ModalAgentPicker:
 		boxW = clamp(m.width-6, 56, 72)
@@ -592,6 +613,8 @@ func (m *App) renderModalOverlay(bgView string) string {
 		content = m.renderHelpModal(innerW)
 	case ModalLicenses:
 		content = m.renderLicensesModal(innerW)
+	case ModalAppFont:
+		content = m.renderAppFontModal(innerW)
 	case ModalConfirm:
 		content = m.renderConfirmModal(innerW)
 	case ModalSideBySideDiff:
@@ -2284,19 +2307,27 @@ func (m *App) renderSettingsModal(innerW int) string {
 		valFg  lipgloss.Color
 		action string
 	}
-	rows := []settingRow{
-		{icon: "◫", label: m.tr.SettingLayout, value: layoutVal, valFg: ColorBlue, action: "settings:item:0"},
-		{icon: "◐", label: m.tr.BtnTheme, value: m.theme.DisplayName + " ›", valFg: ColorTextMuted, action: "settings:item:1"},
-		{icon: "◌", label: m.tr.WelcomeTransparent, value: bgVal, valFg: bgColor, action: "settings:item:2"},
-		{icon: "⇄", label: m.tr.WelcomeLanguage, value: LangNativeName(m.lang) + " ›", valFg: ColorTextMuted, action: "settings:item:3"},
-		{icon: "●", label: m.tr.SettingGitHub, value: ghVal, valFg: ghColor, action: "settings:item:4"},
-		{icon: "✦", label: m.aiText("setting_agent"), value: agentVal, valFg: agentColor, action: "settings:item:5"},
-		{icon: "\ue5ff", label: m.defaultFolderLabel(), value: dirVal, valFg: ColorTextMuted, action: "settings:item:6"},
-		{icon: "↺", label: m.restoreSessionLabel(), value: restoreVal, valFg: restoreColor, action: "settings:item:7"},
-		{icon: "◇", label: m.compactTagsLabel(), value: compactVal, valFg: compactColor, action: "settings:item:8"},
-		{icon: "↩", label: m.wordWrapLabel(), value: wrapVal, valFg: wrapColor, action: "settings:item:9"},
-		{icon: "◔", label: m.telemetryLabel(), value: telemetryVal, valFg: telemetryColor, action: "settings:item:10"},
-		{icon: "§", label: m.licensesLabel(), value: licensesVal, valFg: ColorBlue, action: "settings:item:11"},
+	rowByID := map[settingsRowID]settingRow{
+		settingsRowLayout:         {icon: "◫", label: m.tr.SettingLayout, value: layoutVal, valFg: ColorBlue},
+		settingsRowTheme:          {icon: "◐", label: m.tr.BtnTheme, value: m.theme.DisplayName + " ›", valFg: ColorTextMuted},
+		settingsRowTransparent:    {icon: "◌", label: m.tr.WelcomeTransparent, value: bgVal, valFg: bgColor},
+		settingsRowLanguage:       {icon: "⇄", label: m.tr.WelcomeLanguage, value: LangNativeName(m.lang) + " ›", valFg: ColorTextMuted},
+		settingsRowGitHub:         {icon: "●", label: m.tr.SettingGitHub, value: ghVal, valFg: ghColor},
+		settingsRowAgent:          {icon: "✦", label: m.aiText("setting_agent"), value: agentVal, valFg: agentColor},
+		settingsRowDefaultDir:     {icon: "\ue5ff", label: m.defaultFolderLabel(), value: dirVal, valFg: ColorTextMuted},
+		settingsRowRestoreSession: {icon: "↺", label: m.restoreSessionLabel(), value: restoreVal, valFg: restoreColor},
+		settingsRowCompactTags:    {icon: "◇", label: m.compactTagsLabel(), value: compactVal, valFg: compactColor},
+		settingsRowWordWrap:       {icon: "↩", label: m.wordWrapLabel(), value: wrapVal, valFg: wrapColor},
+		settingsRowTelemetry:      {icon: "◔", label: m.telemetryLabel(), value: telemetryVal, valFg: telemetryColor},
+		settingsRowAppFont:        {icon: "Aa", label: m.appFontRowLabel(), value: m.appFontRowValue(max(10, innerW/2-4)), valFg: ColorTextMuted},
+		settingsRowLicenses:       {icon: "§", label: m.licensesLabel(), value: licensesVal, valFg: ColorBlue},
+	}
+	ids := m.settingsRowIDs()
+	rows := make([]settingRow, 0, len(ids))
+	for i, id := range ids {
+		r := rowByID[id]
+		r.action = fmt.Sprintf("settings:item:%d", i)
+		rows = append(rows, r)
 	}
 
 	m.modal.SettingsCursor = clamp(m.modal.SettingsCursor, 0, len(rows)-1)
@@ -2311,7 +2342,11 @@ func (m *App) renderSettingsModal(innerW int) string {
 		valSt := lipgloss.NewStyle().Background(bg).Foreground(r.valFg).Bold(true).Render(r.value)
 		valW := lipgloss.Width(valSt)
 		availLeft := max(8, innerW-valW-4)
-		leftTxt := lipgloss.NewStyle().Background(bg).Foreground(ColorBlue).Render("  "+r.icon+"  ") +
+		iconTrail := "  "
+		if lipgloss.Width(r.icon) >= 2 {
+			iconTrail = " "
+		}
+		leftTxt := lipgloss.NewStyle().Background(bg).Foreground(ColorBlue).Render("  "+r.icon+iconTrail) +
 			lipgloss.NewStyle().Background(bg).Foreground(fg).Bold(isSel).Render(truncateText(r.label, max(4, availLeft-5)))
 		leftW := lipgloss.Width(leftTxt)
 		gapW := max(1, innerW-leftW-valW-2)
@@ -2358,6 +2393,168 @@ func (m *App) licensesLabel() string {
 	default:
 		return "Open Source Licenses"
 	}
+}
+
+func (m *App) appFontRowLabel() string {
+	switch m.tr.Lang {
+	case "ko":
+		return "글꼴"
+	case "ja":
+		return "フォント"
+	case "zh-CN":
+		return "字体"
+	case "zh-TW":
+		return "字體"
+	default:
+		return "Font"
+	}
+}
+
+func (m *App) appFontRowValue(maxW int) string {
+	name := strings.TrimSpace(m.appFontName)
+	if name == "" {
+		if m.tr.Lang == "ko" {
+			return "기본 (JetBrainsMono) ▸"
+		}
+		return "Default (JetBrainsMono) ▸"
+	}
+	return truncateText(name, max(6, maxW)) + " ▸"
+}
+
+func (m *App) appFontText(key string) string {
+	switch m.tr.Lang {
+	case "ko":
+		switch key {
+		case "title":
+			return "앱 글꼴 설정"
+		case "name_label":
+			return "글꼴 이름:"
+		case "name_hint":
+			return "예: D2Coding, MesloLGS NF · 비워두면 기본 JetBrainsMono"
+		case "size_label":
+			return "글꼴 크기 (9–28):"
+		case "reset":
+			return "기본값"
+		case "apply":
+			return "적용"
+		case "invalid_size":
+			return "글꼴 크기는 9에서 28 사이의 숫자여야 합니다."
+		case "updated":
+			return "글꼴이 적용되었습니다"
+		}
+	case "ja":
+		switch key {
+		case "title":
+			return "アプリフォント設定"
+		case "name_label":
+			return "フォント名:"
+		case "name_hint":
+			return "例: D2Coding, MesloLGS NF · 空欄で既定フォント"
+		case "size_label":
+			return "フォントサイズ (9–28):"
+		case "reset":
+			return "リセット"
+		case "apply":
+			return "適用"
+		case "invalid_size":
+			return "フォントサイズは 9〜28 の数値で指定してください。"
+		case "updated":
+			return "フォントを適用しました"
+		}
+	case "zh-CN":
+		switch key {
+		case "title":
+			return "应用字体设置"
+		case "name_label":
+			return "字体名称："
+		case "name_hint":
+			return "如 D2Coding, MesloLGS NF · 留空使用内置 JetBrainsMono"
+		case "size_label":
+			return "字体大小 (9–28)："
+		case "reset":
+			return "恢复默认"
+		case "apply":
+			return "应用"
+		case "invalid_size":
+			return "字体大小必须是 9 到 28 之间的数字。"
+		case "updated":
+			return "字体已更新"
+		}
+	case "zh-TW":
+		switch key {
+		case "title":
+			return "應用字體設定"
+		case "name_label":
+			return "字體名稱："
+		case "name_hint":
+			return "如 D2Coding, MesloLGS NF · 留空使用內建 JetBrainsMono"
+		case "size_label":
+			return "字體大小 (9–28)："
+		case "reset":
+			return "恢復預設"
+		case "apply":
+			return "套用"
+		case "invalid_size":
+			return "字體大小必須是 9 到 28 之間的數字。"
+		case "updated":
+			return "字體已套用"
+		}
+	}
+	switch key {
+	case "title":
+		return "App Font"
+	case "name_label":
+		return "Font Name:"
+	case "name_hint":
+		return "e.g. D2Coding, MesloLGS NF · empty = JetBrainsMono"
+	case "size_label":
+		return "Font Size (9–28):"
+	case "reset":
+		return "Reset"
+	case "apply":
+		return "Apply"
+	case "invalid_size":
+		return "Font size must be a number between 9 and 28."
+	case "updated":
+		return "Font updated"
+	default:
+		return key
+	}
+}
+
+func (m *App) renderAppFontModal(innerW int) string {
+	lines := make([]string, 0, 16)
+	lines = append(lines, m.renderModalHeader("Aa "+m.appFontText("title"), StyleModalTitle, innerW), m.modalDashDiv(innerW))
+	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
+
+	lblSt := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextBright).Bold(true)
+	lines = append(lines, padStyledRight(lblSt.Render("  "+m.appFontText("name_label")), innerW, ColorSidebarBg))
+	nameStart := len(lines)
+	lines = append(lines, renderModalInputBoxFocus(&m.modal.FontNameInput, "Aa ", "JetBrainsMono Nerd Font Mono", innerW, m.modal.FontFieldFocus == 0)...)
+	for y := nameStart; y < len(lines); y++ {
+		m.modal.RelHits = append(m.modal.RelHits, modalHit{X1: 0, X2: innerW, Y: y, ID: "font:focus:0"})
+	}
+
+	hintSt := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextDim)
+	for _, wl := range wrapPlainLines(m.appFontText("name_hint"), max(16, innerW-4)) {
+		lines = append(lines, padStyledRight(hintSt.Render("  "+wl), innerW, ColorSidebarBg))
+	}
+	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
+
+	lines = append(lines, padStyledRight(lblSt.Render("  "+m.appFontText("size_label")), innerW, ColorSidebarBg))
+	sizeStart := len(lines)
+	lines = append(lines, renderModalInputBoxFocus(&m.modal.FontSizeInput, "# ", "13.5", innerW, m.modal.FontFieldFocus == 1)...)
+	for y := sizeStart; y < len(lines); y++ {
+		m.modal.RelHits = append(m.modal.RelHits, modalHit{X1: 0, X2: innerW, Y: y, ID: "font:focus:1"})
+	}
+	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
+
+	leftBtn := &modalBtnSpec{ID: "font:reset", Label: m.appFontText("reset")}
+	m.appendModalFooterRight(&lines, innerW, leftBtn, []modalBtnSpec{
+		{ID: m.modalCancelHitID(), Label: m.tr.ConfirmCancelBtn},
+		{ID: "font:apply", Label: "✓ " + m.appFontText("apply"), Primary: true},
+	})
+	return strings.Join(lines, "\n")
 }
 
 func (m *App) telemetryLabel() string {

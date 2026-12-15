@@ -15,6 +15,7 @@ private enum FontConfig {
     static let step: CGFloat = 1.0
     static let primaryPostScriptName = "JetBrainsMonoNFM-Regular"
     static let fallbackFamilyName = "JetBrainsMono Nerd Font Mono"
+    static let syncPollInterval: TimeInterval = 0.35
 }
 
 private enum ThemeColor {
@@ -97,6 +98,59 @@ private func resolveTerminalFont(size: CGFloat) -> NSFont {
     return NSFont.monospacedSystemFont(ofSize: clamped, weight: .regular)
 }
 
+@MainActor
+private func formatFontSize(_ size: CGFloat) -> String {
+    let clamped = Double(clampFontSize(size))
+    if clamped.rounded() == clamped {
+        return String(format: "%.0f", clamped)
+    }
+    return String(format: "%.1f", clamped)
+}
+
+private struct AppFontSyncPayload: Codable {
+    var fontName: String?
+    var fontSize: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case fontName = "font_name"
+        case fontSize = "font_size"
+    }
+}
+
+private enum AppFontSync {
+    static func fileURL() -> URL {
+        let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        let appDir = baseDir.appendingPathComponent("sparklegit", isDirectory: true)
+        try? FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        return appDir.appendingPathComponent("app_font.json", isDirectory: false)
+    }
+
+    static func modificationDate(for url: URL) -> Date? {
+        var mutableURL = url
+        mutableURL.removeAllCachedResourceValues()
+        return (try? mutableURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+    }
+
+    @MainActor
+    @discardableResult
+    static func writeCurrentFont() -> Date? {
+        let url = fileURL()
+        let payload = AppFontSyncPayload(
+            fontName: savedFontName() ?? FontConfig.fallbackFamilyName,
+            fontSize: Double(clampFontSize(savedFontSize()))
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(payload) else {
+            return nil
+        }
+        try? data.write(to: url, options: [.atomic])
+        return modificationDate(for: url)
+    }
+}
+
+@MainActor
 private enum ShellEnvironmentBuilder {
     private static let cachedLoginPath: String? = resolveLoginZshPath()
 
@@ -107,6 +161,7 @@ private enum ShellEnvironmentBuilder {
         let homeDir = FileManager.default.homeDirectoryForCurrentUser.path
         let userName = env["USER"].flatMap { $0.isEmpty ? nil : $0 } ?? NSUserName()
         let shellPath = env["SHELL"].flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/zsh"
+        let fontFileURL = AppFontSync.fileURL()
 
         env["HOME"] = homeDir
         env["USER"] = userName
@@ -115,6 +170,10 @@ private enum ShellEnvironmentBuilder {
         env["COLORTERM"] = "truecolor"
         env["LANG"] = resolveUTF8Locale(existing: env["LANG"])
         env["PATH"] = buildEnrichedPath(homeDir: homeDir, existingPath: env["PATH"])
+        env["SPARKLEGIT_APP"] = "1"
+        env["SPARKLEGIT_APP_FONT"] = savedFontName() ?? FontConfig.fallbackFamilyName
+        env["SPARKLEGIT_APP_FONT_SIZE"] = formatFontSize(savedFontSize())
+        env["SPARKLEGIT_APP_FONT_FILE"] = fontFileURL.path
 
         return env
             .sorted { $0.key < $1.key }
@@ -370,6 +429,8 @@ final class SparkleGitWindowController: NSWindowController, LocalProcessTerminal
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var windowControllers: [SparkleGitWindowController] = []
     private var handledOpenURLs = false
+    private var fontSyncTimer: Timer?
+    private var lastFontFileModificationDate: Date?
 
     func application(_ sender: NSApplication, open urls: [URL]) {
         handledOpenURLs = true
@@ -388,11 +449,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSFontManager.shared.target = self
         NSApp.setActivationPolicy(.regular)
         setupMainMenu()
+        lastFontFileModificationDate = AppFontSync.writeCurrentFont()
+        startFontSyncWatcher()
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             guard let self, !self.handledOpenURLs, self.windowControllers.isEmpty else { return }
             self.openWindow(in: self.homeDirectory())
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        fontSyncTimer?.invalidate()
+        fontSyncTimer = nil
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -406,6 +474,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - Menu Actions
+
+    @objc func showAboutPanel(_ sender: Any?) {
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.alignment = .center
+
+        let credits = NSMutableAttributedString(
+            string: "Lawnect Inc.",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+                .paragraphStyle: paragraphStyle
+            ]
+        )
+        if let url = URL(string: "https://inc.lawnect.com") {
+            credits.addAttribute(.link, value: url, range: NSRange(location: 0, length: credits.length))
+        }
+
+        NSApp.orderFrontStandardAboutPanel(options: [
+            .credits: credits
+        ])
+    }
 
     @objc func newWindow(_ sender: Any?) {
         openWindow(in: homeDirectory())
@@ -464,7 +552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let trimmed = inputField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
                 UserDefaults.standard.removeObject(forKey: DefaultsKey.fontName)
-                applyFontToAllWindows()
+                applyAndSyncFontChange()
                 return
             }
 
@@ -479,7 +567,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             UserDefaults.standard.set(trimmed, forKey: DefaultsKey.fontName)
-            applyFontToAllWindows()
+            applyAndSyncFontChange()
 
         case .alertSecondButtonReturn:
             let fontManager = NSFontManager.shared
@@ -495,7 +583,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func resetFont(_ sender: Any?) {
         UserDefaults.standard.removeObject(forKey: DefaultsKey.fontName)
         UserDefaults.standard.set(Double(FontConfig.defaultSize), forKey: DefaultsKey.fontSize)
-        applyFontToAllWindows()
+        applyAndSyncFontChange()
     }
 
     @objc func changeFont(_ sender: Any?) {
@@ -506,7 +594,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         UserDefaults.standard.set(converted.fontName, forKey: DefaultsKey.fontName)
         UserDefaults.standard.set(Double(clampedSize), forKey: DefaultsKey.fontSize)
-        applyFontToAllWindows()
+        applyAndSyncFontChange()
     }
 
     // MARK: - Helpers
@@ -514,7 +602,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func adjustFontSize(to rawSize: CGFloat) {
         let clamped = clampFontSize(rawSize)
         UserDefaults.standard.set(Double(clamped), forKey: DefaultsKey.fontSize)
+        applyAndSyncFontChange()
+    }
+
+    private func applyAndSyncFontChange() {
         applyFontToAllWindows()
+        lastFontFileModificationDate = AppFontSync.writeCurrentFont()
     }
 
     private func applyFontToAllWindows() {
@@ -523,6 +616,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             controller.updateFont(font)
         }
         NSFontManager.shared.setSelectedFont(font, isMultiple: false)
+    }
+
+    private func startFontSyncWatcher() {
+        fontSyncTimer?.invalidate()
+        let timer = Timer(
+            timeInterval: FontConfig.syncPollInterval,
+            target: self,
+            selector: #selector(handleFontSyncTimer(_:)),
+            userInfo: nil,
+            repeats: true
+        )
+        RunLoop.main.add(timer, forMode: .common)
+        fontSyncTimer = timer
+    }
+
+    @objc private func handleFontSyncTimer(_ timer: Timer) {
+        pollAppFontSyncFile()
+    }
+
+    private func pollAppFontSyncFile() {
+        let url = AppFontSync.fileURL()
+        guard let modDate = AppFontSync.modificationDate(for: url) else {
+            return
+        }
+        if let lastMod = lastFontFileModificationDate, modDate == lastMod {
+            return
+        }
+        lastFontFileModificationDate = modDate
+
+        guard let data = try? Data(contentsOf: url),
+              let payload = try? JSONDecoder().decode(AppFontSyncPayload.self, from: data) else {
+            return
+        }
+
+        var didChange = false
+        if let rawSize = payload.fontSize, rawSize > 0 {
+            let clamped = clampFontSize(CGFloat(rawSize))
+            UserDefaults.standard.set(Double(clamped), forKey: DefaultsKey.fontSize)
+            didChange = true
+        }
+
+        if let rawName = payload.fontName {
+            let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                UserDefaults.standard.removeObject(forKey: DefaultsKey.fontName)
+                didChange = true
+            } else if lookupFont(named: trimmed, size: savedFontSize()) != nil {
+                UserDefaults.standard.set(trimmed, forKey: DefaultsKey.fontName)
+                didChange = true
+            }
+        }
+
+        if didChange {
+            applyFontToAllWindows()
+        }
     }
 
     private func openWindow(in directory: String) {
@@ -575,7 +723,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         appMenu.addItem(
             withTitle: "About SparkleGit",
-            action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
+            action: #selector(showAboutPanel(_:)),
             keyEquivalent: ""
         )
         appMenu.addItem(.separator())

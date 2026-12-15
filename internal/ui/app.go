@@ -137,6 +137,10 @@ type App struct {
 	lang        string
 	tr          I18n
 
+	// Standalone macOS app font state
+	appFontName string
+	appFontSize float64
+
 	// Sub-component states
 	welcome           welcomeState
 	toolbar           toolbarState
@@ -608,6 +612,7 @@ func NewApp(cfg *config.Config, initialRepoPath string) *App {
 		statusMsg:              tr.StatusReady,
 	}
 
+	app.loadAppFontState()
 	app.syncInputPlaceholders()
 
 	themeName := cfg.Theme
@@ -3425,11 +3430,12 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	switch m.modal.Kind {
 	case ModalSettings:
+		maxRow := max(0, len(m.settingsRowIDs())-1)
 		switch key {
 		case "up", "k":
-			m.modal.SettingsCursor = clamp(m.modal.SettingsCursor-1, 0, 11)
+			m.modal.SettingsCursor = clamp(m.modal.SettingsCursor-1, 0, maxRow)
 		case "down", "j":
-			m.modal.SettingsCursor = clamp(m.modal.SettingsCursor+1, 0, 11)
+			m.modal.SettingsCursor = clamp(m.modal.SettingsCursor+1, 0, maxRow)
 		case "enter", " ":
 			return m, m.activateSettingsRow(m.modal.SettingsCursor)
 		}
@@ -3898,6 +3904,28 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.modal.StashInput, cmd = m.modal.StashInput.Update(msg)
 		return m, cmd
+
+	case ModalAppFont:
+		switch key {
+		case "tab", "shift+tab":
+			m.modal.FontFieldFocus = 1 - m.modal.FontFieldFocus
+			m.modal.FontNameInput.Blur()
+			m.modal.FontSizeInput.Blur()
+			if m.modal.FontFieldFocus == 0 {
+				return m, m.modal.FontNameInput.Focus()
+			}
+			return m, m.modal.FontSizeInput.Focus()
+		case "enter", "ctrl+s":
+			return m, m.applyAppFontModal()
+		default:
+			var cmd tea.Cmd
+			if m.modal.FontFieldFocus == 0 {
+				m.modal.FontNameInput, cmd = m.modal.FontNameInput.Update(msg)
+			} else {
+				m.modal.FontSizeInput, cmd = m.modal.FontSizeInput.Update(msg)
+			}
+			return m, cmd
+		}
 
 	case ModalPush:
 		maxCur := 3
@@ -5074,8 +5102,19 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 	default:
 		if strings.HasPrefix(id, "settings:item:") {
 			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "settings:item:")); err == nil {
-				m.modal.SettingsCursor = clamp(idx, 0, 11)
+				maxRow := max(0, len(m.settingsRowIDs())-1)
+				m.modal.SettingsCursor = clamp(idx, 0, maxRow)
 				return m.activateSettingsRow(idx)
+			}
+		} else if strings.HasPrefix(id, "font:focus:") {
+			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "font:focus:")); err == nil {
+				m.modal.FontFieldFocus = clamp(idx, 0, 1)
+				m.modal.FontNameInput.Blur()
+				m.modal.FontSizeInput.Blur()
+				if m.modal.FontFieldFocus == 0 {
+					return m.modal.FontNameInput.Focus()
+				}
+				return m.modal.FontSizeInput.Focus()
 			}
 		} else if strings.HasPrefix(id, "agent:pick:") {
 			agents := m.modal.Agents
@@ -5232,6 +5271,12 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 			models = []string{ai.ModelDefault}
 		}
 		return m.applyModelPicker(models[clamp(m.modal.ModelCursor, 0, len(models)-1)])
+	case "font:reset":
+		m.modal.FontNameInput.SetValue("")
+		m.modal.FontSizeInput.SetValue("13.5")
+		return m.applyAppFontModal()
+	case "font:apply":
+		return m.applyAppFontModal()
 	}
 	return nil
 }
@@ -7301,53 +7346,269 @@ func (m *App) runToolbarAction(id string) tea.Cmd {
 	return nil
 }
 
+type settingsRowID string
+
+const (
+	settingsRowLayout         settingsRowID = "layout"
+	settingsRowTheme          settingsRowID = "theme"
+	settingsRowTransparent    settingsRowID = "transparent"
+	settingsRowLanguage       settingsRowID = "language"
+	settingsRowGitHub         settingsRowID = "github"
+	settingsRowAgent          settingsRowID = "agent"
+	settingsRowDefaultDir     settingsRowID = "default_dir"
+	settingsRowRestoreSession settingsRowID = "restore_session"
+	settingsRowCompactTags    settingsRowID = "compact_tags"
+	settingsRowWordWrap       settingsRowID = "word_wrap"
+	settingsRowTelemetry      settingsRowID = "telemetry"
+	settingsRowAppFont        settingsRowID = "app_font"
+	settingsRowLicenses       settingsRowID = "licenses"
+)
+
+func (m *App) isStandaloneApp() bool {
+	return os.Getenv("SPARKLEGIT_APP") == "1"
+}
+
+type appFontReadPayload struct {
+	FontName *string `json:"font_name"`
+	FontSize float64 `json:"font_size"`
+}
+
+type appFontWritePayload struct {
+	FontName string  `json:"font_name"`
+	FontSize float64 `json:"font_size"`
+}
+
+func appFontFilePath() string {
+	if p := strings.TrimSpace(os.Getenv("SPARKLEGIT_APP_FONT_FILE")); p != "" {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".config", "sparklegit", "app_font.json")
+}
+
+func clampAppFontSize(sz float64) float64 {
+	if sz < 9.0 {
+		return 9.0
+	}
+	if sz > 28.0 {
+		return 28.0
+	}
+	return sz
+}
+
+func formatAppFontSize(sz float64) string {
+	if sz <= 0 {
+		sz = 13.5
+	}
+	sz = clampAppFontSize(sz)
+	if sz == float64(int(sz)) {
+		return strconv.Itoa(int(sz))
+	}
+	return strconv.FormatFloat(sz, 'f', 1, 64)
+}
+
+func (m *App) loadAppFontState() {
+	name := strings.TrimSpace(os.Getenv("SPARKLEGIT_APP_FONT"))
+	size := 13.5
+	if rawSz := strings.TrimSpace(os.Getenv("SPARKLEGIT_APP_FONT_SIZE")); rawSz != "" {
+		if parsed, err := strconv.ParseFloat(rawSz, 64); err == nil && parsed > 0 {
+			size = clampAppFontSize(parsed)
+		}
+	}
+	m.appFontName = name
+	m.appFontSize = size
+	m.refreshAppFontFromFileIfExists()
+}
+
+func (m *App) refreshAppFontFromFileIfExists() {
+	path := strings.TrimSpace(os.Getenv("SPARKLEGIT_APP_FONT_FILE"))
+	if path == "" && m.isStandaloneApp() {
+		path = appFontFilePath()
+	}
+	if path == "" {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var payload appFontReadPayload
+	if json.Unmarshal(data, &payload) != nil {
+		return
+	}
+	if payload.FontName != nil {
+		m.appFontName = strings.TrimSpace(*payload.FontName)
+	}
+	if payload.FontSize > 0 {
+		m.appFontSize = clampAppFontSize(payload.FontSize)
+	}
+}
+
+func writeAppFontFileAtomic(targetPath, fontName string, fontSize float64) error {
+	if strings.TrimSpace(targetPath) == "" {
+		return nil
+	}
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	data, err := json.Marshal(appFontWritePayload{
+		FontName: fontName,
+		FontSize: fontSize,
+	})
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".app_font-*.json.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func (m *App) settingsRowIDs() []settingsRowID {
+	ids := []settingsRowID{
+		settingsRowLayout,
+		settingsRowTheme,
+		settingsRowTransparent,
+		settingsRowLanguage,
+		settingsRowGitHub,
+		settingsRowAgent,
+		settingsRowDefaultDir,
+		settingsRowRestoreSession,
+		settingsRowCompactTags,
+		settingsRowWordWrap,
+		settingsRowTelemetry,
+	}
+	if m.isStandaloneApp() {
+		ids = append(ids, settingsRowAppFont)
+	}
+	ids = append(ids, settingsRowLicenses)
+	return ids
+}
+
 func (m *App) openSettingsModal() tea.Cmd {
 	m.closeModal()
+	if m.isStandaloneApp() {
+		m.refreshAppFontFromFileIfExists()
+	}
 	m.modal.Kind = ModalSettings
 	return nil
 }
 
 func (m *App) activateSettingsRow(idx int) tea.Cmd {
-	switch idx {
-	case 0:
+	ids := m.settingsRowIDs()
+	if idx < 0 || idx >= len(ids) {
+		return nil
+	}
+	switch ids[idx] {
+	case settingsRowLayout:
 		m.toggleLayoutMode(true)
-	case 1:
+	case settingsRowTheme:
 		cmd := m.openThemePickerModal()
 		m.modal.ReturnToSettings = true
 		return cmd
-	case 2:
+	case settingsRowTransparent:
 		m.ToggleTransparent(true)
-	case 3:
+	case settingsRowLanguage:
 		cmd := m.openLangPickerModal()
 		m.modal.ReturnToSettings = true
 		return cmd
-	case 4:
+	case settingsRowGitHub:
 		cmd := m.openGitHubAuthModal()
 		m.modal.ReturnToSettings = true
 		return cmd
-	case 5:
+	case settingsRowAgent:
 		cmd := m.openAgentPickerModal()
 		m.modal.ReturnToSettings = true
 		return cmd
-	case 6:
+	case settingsRowDefaultDir:
 		cmd := m.openQuickLaunchModal()
 		m.modal.ReturnToSettings = true
 		return cmd
-	case 7:
+	case settingsRowRestoreSession:
 		return m.toggleRestoreLastSession()
-	case 8:
+	case settingsRowCompactTags:
 		return m.toggleCompactTags()
-	case 9:
+	case settingsRowWordWrap:
 		return m.toggleWordWrap()
-	case 10:
+	case settingsRowTelemetry:
 		m.toggleTelemetry()
 		return nil
-	case 11:
+	case settingsRowAppFont:
+		cmd := m.openAppFontModal()
+		m.modal.ReturnToSettings = true
+		return cmd
+	case settingsRowLicenses:
 		cmd := m.openLicensesModal()
 		m.modal.ReturnToSettings = true
 		return cmd
 	}
 	return nil
+}
+
+func (m *App) openAppFontModal() tea.Cmd {
+	m.closeModal()
+	m.refreshAppFontFromFileIfExists()
+	m.modal.Kind = ModalAppFont
+	m.modal.FontFieldFocus = 0
+	m.modal.FontNameInput.SetValue(m.appFontName)
+	m.modal.FontNameInput.CursorEnd()
+	m.modal.FontSizeInput.SetValue(formatAppFontSize(m.appFontSize))
+	m.modal.FontSizeInput.CursorEnd()
+	m.modal.FontSizeInput.Blur()
+	return m.modal.FontNameInput.Focus()
+}
+
+func (m *App) applyAppFontModal() tea.Cmd {
+	trimmedName := strings.TrimSpace(m.modal.FontNameInput.Value())
+	size := m.appFontSize
+	if size <= 0 {
+		size = 13.5
+	}
+	rawSize := strings.TrimSpace(m.modal.FontSizeInput.Value())
+	if rawSize == "" {
+		size = 13.5
+	} else {
+		parsed, err := strconv.ParseFloat(rawSize, 64)
+		if err != nil || parsed <= 0 {
+			m.statusErr = m.appFontText("invalid_size")
+			return nil
+		}
+		size = clampAppFontSize(parsed)
+	}
+	if err := writeAppFontFileAtomic(appFontFilePath(), trimmedName, size); err != nil {
+		m.statusErr = err.Error()
+		return nil
+	}
+	m.appFontName = trimmedName
+	m.appFontSize = size
+	m.statusErr = ""
+	msg := m.appFontText("updated")
+	m.statusMsg = msg
+	m.finishModalOrReturn()
+	return m.showToast(msg)
 }
 
 func (m *App) openLicensesModal() tea.Cmd {
