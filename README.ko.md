@@ -1,6 +1,8 @@
 <div align="center">
 
-<h1>✦ SparkleGit</h1>
+<img src="docs/icon.png" alt="SparkleGit 아이콘" width="112" />
+
+<h1>SparkleGit</h1>
 
 <p><em>통합 AI 어시스턴트, TrueColor 구문 강조, 완벽한 마우스 + 키보드 제어를 갖춘 빠르고 모던한 Git &amp; GitHub TUI 클라이언트입니다.</em></p>
 

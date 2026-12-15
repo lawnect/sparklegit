@@ -1,6 +1,8 @@
 <div align="center">
 
-<h1>✦ SparkleGit</h1>
+<img src="docs/icon.png" alt="SparkleGit Icon" width="112" />
+
+<h1>SparkleGit</h1>
 
 <p><em>A fast, modern Git &amp; GitHub TUI client with an integrated AI Assistant, TrueColor syntax highlighting, and full mouse + keyboard control.</em></p>
 
