@@ -347,8 +347,25 @@ type I18n struct {
 	StatusCopiedCode  string
 
 	// Settings Modal
-	ModalSettingsTitle string
-	SettingLayout      string
+	ModalSettingsTitle    string
+	SettingLayout             string
+	SettingRandomTheme        string
+	SettingShowWelcome        string
+	SettingAutoUpdate         string
+	SettingAutoFetch      string
+	SettingAutoFetchOff   string
+	SettingAutoFetchEvery string
+	SettingUpdateAvail        string
+	SettingUpdateOpen         string
+	SettingUpdateBrew         string
+	SettingUpdateBrewRunning  string
+	SettingUpdateDone         string
+	SettingUpdateDoneNoVer    string
+	StatusUpdatingBrew        string
+	StatusUpdateComplete      string
+	StatusUpdateCompleteNoVer string
+	BtnRestart                string
+	TooltipRestart            string
 	LayoutVertical     string
 	LayoutHorizontal   string
 	SettingGitHub      string
@@ -745,8 +762,25 @@ func enMessages() I18n {
 		ModalGHOpenDevice: "↗ Open Browser",
 		StatusCopiedCode:  "Copied code: %s",
 
-		ModalSettingsTitle: "Settings",
-		SettingLayout:      "Layout",
+		ModalSettingsTitle:    "Settings",
+		SettingLayout:             "Layout",
+		SettingRandomTheme:        "Random Theme (Day/Night)",
+		SettingShowWelcome:        "Show Welcome on Startup",
+		SettingAutoUpdate:         "Auto-check Updates",
+		SettingAutoFetch:      "Auto-Fetch",
+		SettingAutoFetchOff:   "Off",
+		SettingAutoFetchEvery: "Every %dm",
+		SettingUpdateAvail:        "Update available: %s",
+		SettingUpdateOpen:         "Open ↗",
+		SettingUpdateBrew:         "Update to %s (Homebrew)",
+		SettingUpdateBrewRunning:  "Updating via Homebrew...",
+		SettingUpdateDone:         "Updated to %s · Restart",
+		SettingUpdateDoneNoVer:    "Update complete · Restart",
+		StatusUpdatingBrew:        "Updating via Homebrew...",
+		StatusUpdateComplete:      "✓ Updated to %s — click Restart",
+		StatusUpdateCompleteNoVer: "✓ Update complete — click Restart",
+		BtnRestart:                "Restart",
+		TooltipRestart:            "Restart SparkleGit to apply update",
 		LayoutVertical:     "Vertical Split",
 		LayoutHorizontal:   "Horizontal Split",
 		SettingGitHub:      "GitHub Account",
@@ -1054,8 +1088,25 @@ func koMessages() I18n {
 		ModalGHOpenDevice: "↗ 브라우저에서 열기",
 		StatusCopiedCode:  "코드 복사됨: %s",
 
-		ModalSettingsTitle: "설정",
-		SettingLayout:      "레이아웃",
+		ModalSettingsTitle:    "설정",
+		SettingLayout:             "레이아웃",
+		SettingRandomTheme:        "시작 시 랜덤 테마 (낮/밤)",
+		SettingShowWelcome:        "시작 시 웰컴 보기",
+		SettingAutoUpdate:         "자동 업데이트 확인",
+		SettingAutoFetch:      "자동 Fetch",
+		SettingAutoFetchOff:   "꺼짐",
+		SettingAutoFetchEvery: "%d분마다",
+		SettingUpdateAvail:        "새 버전 %s 사용 가능",
+		SettingUpdateOpen:         "열기 ↗",
+		SettingUpdateBrew:         "새 버전 %s 업데이트 (Homebrew)",
+		SettingUpdateBrewRunning:  "Homebrew 업데이트 중...",
+		SettingUpdateDone:         "%s 업데이트 완료 · 다시 시작",
+		SettingUpdateDoneNoVer:    "업데이트 완료 · 다시 시작",
+		StatusUpdatingBrew:        "Homebrew로 업데이트 중...",
+		StatusUpdateComplete:      "✓ %s 업데이트 완료 — 우하단 다시 시작을 누르세요",
+		StatusUpdateCompleteNoVer: "✓ 업데이트 완료 — 우하단 다시 시작을 누르세요",
+		BtnRestart:                "다시 시작",
+		TooltipRestart:            "새 버전 적용을 위해 SparkleGit 다시 시작",
 		LayoutVertical:     "세로 분할",
 		LayoutHorizontal:   "가로 분할",
 		SettingGitHub:      "GitHub 계정",
@@ -1277,6 +1328,23 @@ func jaMessages() I18n {
 	m.StatusCopiedCode = "コードをコピーしました: %s"
 	m.ModalSettingsTitle = "設定"
 	m.SettingLayout = "レイアウト"
+	m.SettingRandomTheme = "起動時ランダムテーマ (昼/夜)"
+	m.SettingShowWelcome = "起動時にウェルカム画面を表示"
+	m.SettingAutoUpdate = "自動アップデート確認"
+	m.SettingAutoFetch = "自動 Fetch"
+	m.SettingAutoFetchOff = "オフ"
+	m.SettingAutoFetchEvery = "%d分ごと"
+	m.SettingUpdateAvail = "新バージョン %s"
+	m.SettingUpdateOpen = "開く ↗"
+	m.SettingUpdateBrew = "%s へアップデート (Homebrew)"
+	m.SettingUpdateBrewRunning = "Homebrew でアップデート中..."
+	m.SettingUpdateDone = "%s へアップデート完了 · 再起動"
+	m.SettingUpdateDoneNoVer = "アップデート完了 · 再起動"
+	m.StatusUpdatingBrew = "Homebrew でアップデート中..."
+	m.StatusUpdateComplete = "✓ %s へアップデート完了 — 右下の再起動をクリック"
+	m.StatusUpdateCompleteNoVer = "✓ アップデート完了 — 右下の再起動をクリック"
+	m.BtnRestart = "再起動"
+	m.TooltipRestart = "SparkleGit を再起動して更新を適用"
 	m.LayoutVertical = "縦分割"
 	m.LayoutHorizontal = "横分割"
 	m.SettingGitHub = "GitHub アカウント"
@@ -1464,6 +1532,23 @@ func zhCNMessages() I18n {
 	m.StatusCopiedCode = "已复制验证码: %s"
 	m.ModalSettingsTitle = "设置"
 	m.SettingLayout = "布局"
+	m.SettingRandomTheme = "启动时随机主题 (昼/夜)"
+	m.SettingShowWelcome = "启动时显示欢迎页"
+	m.SettingAutoUpdate = "自动检查更新"
+	m.SettingAutoFetch = "自动 Fetch"
+	m.SettingAutoFetchOff = "关闭"
+	m.SettingAutoFetchEvery = "每 %d 分钟"
+	m.SettingUpdateAvail = "新版本 %s 可用"
+	m.SettingUpdateOpen = "打开 ↗"
+	m.SettingUpdateBrew = "更新到 %s (Homebrew)"
+	m.SettingUpdateBrewRunning = "正在通过 Homebrew 更新..."
+	m.SettingUpdateDone = "已更新到 %s · 重启"
+	m.SettingUpdateDoneNoVer = "更新完成 · 重启"
+	m.StatusUpdatingBrew = "正在通过 Homebrew 更新..."
+	m.StatusUpdateComplete = "✓ 已更新到 %s — 点击右下角重启"
+	m.StatusUpdateCompleteNoVer = "✓ 更新完成 — 点击右下角重启"
+	m.BtnRestart = "重启"
+	m.TooltipRestart = "重启 SparkleGit 以应用更新"
 	m.LayoutVertical = "左右分栏"
 	m.LayoutHorizontal = "上下分栏"
 	m.SettingGitHub = "GitHub 账号"
@@ -1642,6 +1727,23 @@ func esMessages() I18n {
 	m.StatusCopiedCode = "Código copiado: %s"
 	m.ModalSettingsTitle = "Ajustes"
 	m.SettingLayout = "Diseño"
+	m.SettingRandomTheme = "Tema aleatorio (Día/Noche)"
+	m.SettingShowWelcome = "Mostrar bienvenida al iniciar"
+	m.SettingAutoUpdate = "Buscar actualizaciones"
+	m.SettingAutoFetch = "Auto-Fetch"
+	m.SettingAutoFetchOff = "Desactivado"
+	m.SettingAutoFetchEvery = "Cada %dm"
+	m.SettingUpdateAvail = "Actualización: %s"
+	m.SettingUpdateOpen = "Abrir ↗"
+	m.SettingUpdateBrew = "Actualizar a %s (Homebrew)"
+	m.SettingUpdateBrewRunning = "Actualizando vía Homebrew..."
+	m.SettingUpdateDone = "Actualizado a %s · Reiniciar"
+	m.SettingUpdateDoneNoVer = "Actualización lista · Reiniciar"
+	m.StatusUpdatingBrew = "Actualizando vía Homebrew..."
+	m.StatusUpdateComplete = "✓ Actualizado a %s — haz clic en Reiniciar"
+	m.StatusUpdateCompleteNoVer = "✓ Actualización lista — haz clic en Reiniciar"
+	m.BtnRestart = "Reiniciar"
+	m.TooltipRestart = "Reiniciar SparkleGit para aplicar la actualización"
 	m.LayoutVertical = "División vertical"
 	m.LayoutHorizontal = "División horizontal"
 	m.SettingGitHub = "Cuenta GitHub"
@@ -1820,6 +1922,23 @@ func frMessages() I18n {
 	m.StatusCopiedCode = "Code copié : %s"
 	m.ModalSettingsTitle = "Paramètres"
 	m.SettingLayout = "Disposition"
+	m.SettingRandomTheme = "Thème aléatoire (Jour/Nuit)"
+	m.SettingShowWelcome = "Afficher l'accueil au démarrage"
+	m.SettingAutoUpdate = "Mises à jour auto"
+	m.SettingAutoFetch = "Auto-Fetch"
+	m.SettingAutoFetchOff = "Désactivé"
+	m.SettingAutoFetchEvery = "Toutes les %dm"
+	m.SettingUpdateAvail = "Mise à jour : %s"
+	m.SettingUpdateOpen = "Ouvrir ↗"
+	m.SettingUpdateBrew = "Mettre à jour %s (Homebrew)"
+	m.SettingUpdateBrewRunning = "Mise à jour via Homebrew..."
+	m.SettingUpdateDone = "Mis à jour %s · Redémarrer"
+	m.SettingUpdateDoneNoVer = "Mise à jour prête · Redémarrer"
+	m.StatusUpdatingBrew = "Mise à jour via Homebrew..."
+	m.StatusUpdateComplete = "✓ Mis à jour vers %s — cliquez sur Redémarrer"
+	m.StatusUpdateCompleteNoVer = "✓ Mise à jour prête — cliquez sur Redémarrer"
+	m.BtnRestart = "Redémarrer"
+	m.TooltipRestart = "Redémarrer SparkleGit pour appliquer la mise à jour"
 	m.LayoutVertical = "Vue verticale"
 	m.LayoutHorizontal = "Vue horizontale"
 	m.SettingGitHub = "Compte GitHub"
@@ -1993,6 +2112,23 @@ func deMessages() I18n {
 	m.StatusCopiedCode = "Code kopiert: %s"
 	m.ModalSettingsTitle = "Einstellungen"
 	m.SettingLayout = "Layout"
+	m.SettingRandomTheme = "Zufälliges Design (Tag/Nacht)"
+	m.SettingShowWelcome = "Willkommen beim Start anzeigen"
+	m.SettingAutoUpdate = "Automatische Updates"
+	m.SettingAutoFetch = "Auto-Fetch"
+	m.SettingAutoFetchOff = "Aus"
+	m.SettingAutoFetchEvery = "Alle %dm"
+	m.SettingUpdateAvail = "Update verfügbar: %s"
+	m.SettingUpdateOpen = "Öffnen ↗"
+	m.SettingUpdateBrew = "Auf %s aktualisieren (Homebrew)"
+	m.SettingUpdateBrewRunning = "Aktualisiere über Homebrew..."
+	m.SettingUpdateDone = "Auf %s aktualisiert · Neustart"
+	m.SettingUpdateDoneNoVer = "Update bereit · Neustart"
+	m.StatusUpdatingBrew = "Aktualisiere über Homebrew..."
+	m.StatusUpdateComplete = "✓ Auf %s aktualisiert — Neustart klicken"
+	m.StatusUpdateCompleteNoVer = "✓ Update bereit — Neustart klicken"
+	m.BtnRestart = "Neustart"
+	m.TooltipRestart = "SparkleGit neu starten, um das Update anzuwenden"
 	m.LayoutVertical = "Vertikal"
 	m.LayoutHorizontal = "Horizontal"
 	m.SettingGitHub = "GitHub-Konto"

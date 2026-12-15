@@ -1017,6 +1017,10 @@ func (m *App) applyWelcomeScrollbarDrag(mouseY int) {
 }
 
 func (m *App) welcomeFooterTooltipAt(mouseX, mouseY int) tooltipState {
+	if m.updateCompleted && m.restartChipX1 >= 0 && mouseY == m.restartChipY &&
+		mouseX >= m.restartChipX1 && mouseX < m.restartChipX2 {
+		return tooltipState{Active: true, X: mouseX, Y: max(0, mouseY-1), Text: m.tr.TooltipRestart}
+	}
 	for _, h := range m.welcome.Hits {
 		if mouseY == h.Y && mouseX >= h.X1 && mouseX < h.X2 {
 			switch h.Kind {
@@ -1089,6 +1093,11 @@ func (m *App) handleWelcomeMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
 		return m, nil
+	}
+
+	if m.updateCompleted && m.restartChipX1 >= 0 && msg.Y == m.restartChipY &&
+		msg.X >= m.restartChipX1 && msg.X < m.restartChipX2 {
+		return m, m.requestRestartCmd()
 	}
 
 	if msg.X == m.welcome.RightSbX && msg.Y >= m.welcome.ListTopY && msg.Y < m.welcome.ListTopY+m.welcome.ListH {
@@ -1323,21 +1332,18 @@ func (m *App) renderWelcomeScreen() string {
 		)
 	}
 	canvasH := max(1, h-1)
-	var telFullTxt string
 	telemetryEnabled := m.cfg.IsTelemetryEnabled()
+	telLabel := "Anonymous usage stats "
 	if m.lang == "ko" {
-		if telemetryEnabled {
-			telFullTxt = "익명 이용 통계 ☑"
-		} else {
-			telFullTxt = "익명 이용 통계 ☐"
-		}
-	} else {
-		if telemetryEnabled {
-			telFullTxt = "Anonymous usage stats ☑"
-		} else {
-			telFullTxt = "Anonymous usage stats ☐"
-		}
+		telLabel = "익명 이용 통계 "
 	}
+	telBox := "□"
+	telBoxFg := ColorTextMuted
+	if telemetryEnabled {
+		telBox = "■"
+		telBoxFg = ColorGreen
+	}
+	telFullTxt := telLabel + telBox
 	telAvailW := max(12, min(containerW-4, w-2))
 	telemetryLine := ""
 	telActionX1, telActionX2 := -1, -1
@@ -1346,8 +1352,10 @@ func (m *App) renderWelcomeScreen() string {
 		padL := max(0, (containerW-telW)/2)
 		padR := max(0, containerW-telW-padL)
 		dimSt := surfaceStyle(ColorTextDim, ColorBg)
+		boxSt := surfaceStyle(telBoxFg, ColorBg).Bold(telemetryEnabled)
 		telemetryLine = dimSt.Render(strings.Repeat(" ", padL)) +
-			dimSt.Render(telFullTxt) +
+			dimSt.Render(telLabel) +
+			boxSt.Render(telBox) +
 			dimSt.Render(strings.Repeat(" ", padR))
 		telActionX1 = padX + padL
 		telActionX2 = telActionX1 + telW

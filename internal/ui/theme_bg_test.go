@@ -2,7 +2,9 @@ package ui
 
 import (
 	"fmt"
+	"io"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1618,5 +1620,127 @@ func TestAIChatHistoryDropdownPersistenceProviderBadgeAndStationarySidebar(t *te
 	app2.Update(tea.MouseMsg{X: app2.aiChat.ScreenX + provHit2.X1, Y: app2.aiChat.ScreenY + provHit2.Y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	if app2.modal.Kind != ModalAgentPicker {
 		t.Fatalf("expected clicking provider badge to open ModalAgentPicker, got %v", app2.modal.Kind)
+	}
+}
+
+func TestThemeTerminalBackgroundHex(t *testing.T) {
+	builtins := BuiltinThemes()
+	findTheme := func(name string) Theme {
+		for _, th := range builtins {
+			if th.Name == name {
+				return th
+			}
+		}
+		t.Fatalf("missing built-in theme %q", name)
+		return Theme{}
+	}
+
+	dusk := findTheme("sparkle-dusk")
+	if got := themeTerminalBackgroundHex(dusk); got != dusk.HeaderBg || got == "" {
+		t.Fatalf("sparkle-dusk: got %q, want %q", got, dusk.HeaderBg)
+	}
+
+	light := findTheme("sparkle-light")
+	if got := themeTerminalBackgroundHex(light); got != light.HeaderBg || got == "" {
+		t.Fatalf("sparkle-light: got %q, want %q", got, light.HeaderBg)
+	}
+
+	bgOnly := Theme{Name: "bg-only", Bg: "#123456"}
+	if got := themeTerminalBackgroundHex(bgOnly); got != "#123456" {
+		t.Fatalf("bg-only fallback: got %q, want #123456", got)
+	}
+
+	empty := Theme{Name: "empty", HeaderBg: "  ", Bg: ""}
+	if got := themeTerminalBackgroundHex(empty); got != "" {
+		t.Fatalf("empty/transparent theme: got %q, want empty string", got)
+	}
+}
+
+func TestSyncAppBackgroundCmd(t *testing.T) {
+	captureStdoutCmd := func(cmd tea.Cmd) string {
+		t.Helper()
+		if cmd == nil {
+			t.Fatalf("expected non-nil tea.Cmd")
+		}
+		origStdout := os.Stdout
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe: %v", err)
+		}
+		os.Stdout = w
+		defer func() {
+			os.Stdout = origStdout
+		}()
+
+		var execBatch func(tea.Cmd)
+		execBatch = func(c tea.Cmd) {
+			if c == nil {
+				return
+			}
+			msg := c()
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				for _, sub := range batch {
+					execBatch(sub)
+				}
+			}
+		}
+		execBatch(cmd)
+
+		_ = w.Close()
+		out, err := io.ReadAll(r)
+		_ = r.Close()
+		if err != nil {
+			t.Fatalf("io.ReadAll: %v", err)
+		}
+		return string(out)
+	}
+
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("SPARKLEGIT_APP", "")
+	if cmd := syncAppBackgroundCmd(Theme{HeaderBg: "#4c566a"}); cmd != nil {
+		t.Fatalf("expected nil cmd when SPARKLEGIT_APP is unset")
+	}
+
+	t.Setenv("SPARKLEGIT_APP", "1")
+	if got := captureStdoutCmd(syncAppBackgroundCmd(Theme{HeaderBg: "#4c566a", Bg: "#434c5e"})); got != "\x1b]11;#4c566a\x07" {
+		t.Fatalf("expected OSC 11 sequence for HeaderBg, got %q", got)
+	}
+	if got := captureStdoutCmd(syncAppBackgroundCmd(Theme{Bg: "#ffffff"})); got != "\x1b]11;#ffffff\x07" {
+		t.Fatalf("expected OSC 11 fallback sequence for Bg, got %q", got)
+	}
+	if got := captureStdoutCmd(syncAppBackgroundCmd(Theme{})); got != "\x1b]111\x07" {
+		t.Fatalf("expected OSC 111 reset sequence for empty theme, got %q", got)
+	}
+
+	app := makeTestApp()
+	if !app.SetTheme("sparkle-dusk") {
+		t.Fatalf("failed to set sparkle-dusk")
+	}
+	if got := captureStdoutCmd(app.Init()); !strings.Contains(got, "\x1b]11;#4c566a\x07") {
+		t.Fatalf("expected App.Init() to emit sparkle-dusk OSC 11, got %q", got)
+	}
+
+	app.openThemePickerModal()
+	lightIdx := -1
+	for i, th := range app.themes {
+		if th.Name == "sparkle-light" {
+			lightIdx = i
+			break
+		}
+	}
+	if lightIdx < 0 {
+		t.Fatalf("sparkle-light not found in app.themes")
+	}
+	if got := captureStdoutCmd(app.previewThemeAt(lightIdx)); got != "\x1b]11;#eef1f5\x07" {
+		t.Fatalf("expected previewThemeAt(sparkle-light) OSC 11, got %q", got)
+	}
+	if got := captureStdoutCmd(app.dismissModalBackOrClose()); got != "\x1b]11;#4c566a\x07" {
+		t.Fatalf("expected dismissModalBackOrClose to restore sparkle-dusk OSC 11, got %q", got)
+	}
+
+	app.openThemePickerModal()
+	app.modal.ThemeCursor = lightIdx
+	if got := captureStdoutCmd(app.applyThemePicker()); got != "\x1b]11;#eef1f5\x07" {
+		t.Fatalf("expected applyThemePicker(sparkle-light) OSC 11, got %q", got)
 	}
 }

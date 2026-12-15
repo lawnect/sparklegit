@@ -32,9 +32,14 @@ type toolbarState struct {
 	StatusBrandX2     int
 	LastRepoClickPath string
 	LastRepoClickTime time.Time
+	ShowUpdateBadge   bool
 }
 
 func renderToolbarPill(icon, label string, iconColor lipgloss.Color, accent bool) string {
+	return renderToolbarPillWithBadge(icon, label, "", iconColor, "", accent)
+}
+
+func renderToolbarPillWithBadge(icon, label, badge string, iconColor, badgeColor lipgloss.Color, accent bool) string {
 	bg := ColorButtonBg
 	fg := ColorButtonFg
 	icFg := iconColor
@@ -45,17 +50,30 @@ func renderToolbarPill(icon, label string, iconColor lipgloss.Color, accent bool
 	}
 	pad := lipgloss.NewStyle().Background(bg).Render(" ")
 	txtSt := lipgloss.NewStyle().Background(bg).Foreground(fg).Bold(accent)
-	if icon != "" && label != "" {
-		icSt := lipgloss.NewStyle().Background(bg).Foreground(icFg).Bold(true)
-		icStr := paintSolidBg(icSt.Render(icon), bg)
-		return pad + icStr + pad + txtSt.Render(label) + pad
-	}
+	parts := []string{pad}
 	if icon != "" {
 		icSt := lipgloss.NewStyle().Background(bg).Foreground(icFg).Bold(true)
-		icStr := paintSolidBg(icSt.Render(icon), bg)
-		return pad + icStr + pad
+		parts = append(parts, paintSolidBg(icSt.Render(icon), bg))
+		if label != "" || badge != "" {
+			parts = append(parts, pad)
+		}
 	}
-	return pad + txtSt.Render(label) + pad
+	if label != "" {
+		parts = append(parts, txtSt.Render(label))
+		if badge != "" {
+			parts = append(parts, pad)
+		}
+	}
+	if badge != "" {
+		bFg := badgeColor
+		if bFg == "" {
+			bFg = ColorRed
+		}
+		badgeSt := lipgloss.NewStyle().Background(bg).Foreground(bFg).Bold(true)
+		parts = append(parts, badgeSt.Render(badge))
+	}
+	parts = append(parts, pad)
+	return strings.Join(parts, "")
 }
 
 func (m *App) renderToolbar(width int) string {
@@ -108,11 +126,13 @@ func (m *App) renderToolbar(width int) string {
 	}
 
 	type btnSpec struct {
-		id     string
-		icon   string
-		label  string
-		icFg   lipgloss.Color
-		accent bool
+		id      string
+		icon    string
+		label   string
+		badge   string
+		icFg    lipgloss.Color
+		badgeFg lipgloss.Color
+		accent  bool
 	}
 	var rightSpecs []btnSpec
 	if m.detailHidden && (m.activeView == ViewCommits || m.activeView == ViewIssues || m.activeView == ViewPullRequests) {
@@ -133,13 +153,25 @@ func (m *App) renderToolbar(width int) string {
 		}
 		rightSpecs = append(rightSpecs, btnSpec{id: "ai_helper", icon: aiIcon, label: aiLabel, icFg: ColorPurple, accent: m.aiPanelOpen && m.activeView != ViewLocalChanges})
 	}
-	rightSpecs = append(rightSpecs, btnSpec{id: "settings", icon: "⚙", label: settingsLabel, icFg: settingsIconFg, accent: false})
+	settingsBadge := ""
+	if m.toolbar.ShowUpdateBadge {
+		settingsBadge = "N"
+	}
+	rightSpecs = append(rightSpecs, btnSpec{
+		id:      "settings",
+		icon:    "⚙",
+		label:   settingsLabel,
+		badge:   settingsBadge,
+		icFg:    settingsIconFg,
+		badgeFg: ColorRed,
+		accent:  false,
+	})
 
 	rightRendered := make([]string, 0, len(rightSpecs))
 	rightWidths := make([]int, 0, len(rightSpecs))
 	totalRightW := 2 // right margin
 	for i, spec := range rightSpecs {
-		r := renderToolbarPill(spec.icon, spec.label, spec.icFg, spec.accent)
+		r := renderToolbarPillWithBadge(spec.icon, spec.label, spec.badge, spec.icFg, spec.badgeFg, spec.accent)
 		w := lipgloss.Width(r)
 		rightRendered = append(rightRendered, r)
 		rightWidths = append(rightWidths, w)

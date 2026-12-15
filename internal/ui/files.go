@@ -729,6 +729,99 @@ func openLocalFileDefault(absPath string) error {
 	return nil
 }
 
+var knownGUIEditors = map[string]bool{
+	"code":     true,
+	"cursor":   true,
+	"zed":      true,
+	"subl":     true,
+	"windsurf": true,
+	"agy":      true,
+	"idea":     true,
+	"goland":   true,
+	"nova":     true,
+	"bbedit":   true,
+	"mate":     true,
+	"fleet":    true,
+}
+
+func resolveGUIEditorCmd(absPath string) (string, []string, bool) {
+	for _, envKey := range []string{"VISUAL", "EDITOR"} {
+		raw := strings.TrimSpace(os.Getenv(envKey))
+		if raw == "" {
+			continue
+		}
+		var bin string
+		var extraArgs []string
+		if info, err := os.Stat(raw); err == nil && !info.IsDir() {
+			bin = raw
+		} else {
+			fields := strings.Fields(raw)
+			if len(fields) == 0 {
+				continue
+			}
+			bin = fields[0]
+			extraArgs = fields[1:]
+		}
+		base := strings.ToLower(filepath.Base(bin))
+		if !knownGUIEditors[base] {
+			continue
+		}
+		resolved, err := exec.LookPath(bin)
+		if err != nil {
+			continue
+		}
+		args := make([]string, 0, len(extraArgs)+1)
+		args = append(args, extraArgs...)
+		args = append(args, absPath)
+		return resolved, args, true
+	}
+	return "", nil, false
+}
+
+func openLocalFileInEditor(absPath string) error {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		return fmt.Errorf("unsupported platform %q", runtime.GOOS)
+	}
+	if bin, args, ok := resolveGUIEditorCmd(absPath); ok {
+		cmd := exec.Command(bin, args...)
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		go func() {
+			_ = cmd.Wait()
+		}()
+		return nil
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		out, err := exec.Command("open", "-t", absPath).CombinedOutput()
+		if err == nil {
+			return nil
+		}
+		out2, err2 := exec.Command("open", absPath).CombinedOutput()
+		if err2 == nil {
+			return nil
+		}
+		if msg := strings.TrimSpace(string(out2)); msg != "" {
+			return fmt.Errorf("%w: %s", err2, msg)
+		}
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return fmt.Errorf("%w: %s", err2, msg)
+		}
+		return err2
+	case "linux":
+		cmd := exec.Command("xdg-open", absPath)
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		go func() {
+			_ = cmd.Wait()
+		}()
+		return nil
+	}
+	return nil
+}
+
 func revealLocalPathInFinder(absPath string, isDir bool) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {

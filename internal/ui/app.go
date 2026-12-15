@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -23,6 +26,7 @@ import (
 	"github.com/papership/sparklegit/internal/config"
 	"github.com/papership/sparklegit/internal/git"
 	"github.com/papership/sparklegit/internal/github"
+	"github.com/papership/sparklegit/internal/update"
 )
 
 // MainViewKind selects which view is shown in the top-right main pane.
@@ -202,9 +206,44 @@ type App struct {
 	lastStatusSeen    string
 	toastText         string
 	toastGen          uint64
+
+	// Automatic update check & Homebrew upgrade state
+	updateAvailable       bool
+	latestVersion         string
+	latestReleaseURL      string
+	brewInstall           update.BrewInstallKind
+	updateInProgress      bool
+	updateCompleted       bool
+	updatedVersion        string
+	restartRequested      bool
+	brewUpgradeHook       func(context.Context, update.BrewInstallKind) (string, error)
+	settingsAutoFetchOpen bool
+	restartChipX1         int
+	restartChipX2         int
+	restartChipY          int
+
+	// Silent background auto-fetch state
+	autoFetchInFlight      map[string]bool
+	autoFetchGen           int
+	autoFetchTickScheduled bool
 }
 
+var (
+	autoFetchRunHook     func(repoPath, token string) error
+	autoFetchTickHook    func(d time.Duration, fn func(time.Time) tea.Msg) tea.Cmd
+	launchAppRestartHook func(appPath string) error
+)
+
 // --- Async tea.Msg types ---
+
+type autoFetchTickMsg struct {
+	gen int
+}
+
+type autoFetchDoneMsg struct {
+	repoPath string
+	err      error
+}
 
 type commitCheckRunsLoadedMsg struct {
 	repoPath string
@@ -220,6 +259,17 @@ type toastClearMsg struct {
 
 type statusClearMsg struct {
 	gen uint64
+}
+
+type updateCheckResultMsg struct {
+	result update.Result
+	err    error
+}
+
+type brewUpgradeDoneMsg struct {
+	version string
+	output  string
+	err     error
 }
 
 type repoLoadSpinnerMsg struct {
@@ -386,12 +436,15 @@ type gitOpDoneMsg struct {
 	err       error
 	reload    bool
 	conflicts []git.ConflictFile
+	staged    []string
 }
 
 type mergeConflictRefreshMsg struct {
-	repoPath string
-	files    []git.ConflictFile
-	err      error
+	repoPath   string
+	files      []git.ConflictFile
+	staged     []string
+	selectPath string
+	err        error
 }
 
 type commitChecksLoadedMsg struct {
@@ -519,38 +572,51 @@ func NewApp(cfg *config.Config, initialRepoPath string) *App {
 		singleRepoMode = true
 		singleRepoPath = filepath.Clean(initialRepoPath)
 		cfg.AddRecentRepo(singleRepoPath)
-	} else if cfg.RestoreLastSession && len(cfg.OpenRepos) > 0 {
-		var prevActiveClean string
-		if cfg.ActiveRepo >= 0 && cfg.ActiveRepo < len(cfg.OpenRepos) {
-			prevActiveClean = filepath.Clean(cfg.OpenRepos[cfg.ActiveRepo])
-		}
-		valid := make([]string, 0, len(cfg.OpenRepos))
-		newActive := 0
-		pruned := false
-		for _, p := range cfg.OpenRepos {
-			clean := filepath.Clean(p)
-			if info, err := os.Stat(clean); err == nil && info.IsDir() {
-				if clean == prevActiveClean {
-					newActive = len(valid)
-				}
-				valid = append(valid, clean)
-			} else {
-				pruned = true
-			}
-		}
-		if pruned || len(valid) != len(cfg.OpenRepos) {
-			cfg.OpenRepos = valid
-			if len(cfg.OpenRepos) == 0 {
-				cfg.ActiveRepo = 0
-			} else {
-				cfg.ActiveRepo = clamp(newActive, 0, len(cfg.OpenRepos)-1)
-			}
-			_ = config.Save(cfg)
-		}
+	} else if !cfg.IsShowWelcomeOnStartup() {
 		if len(cfg.OpenRepos) > 0 {
-			idx := clamp(cfg.ActiveRepo, 0, len(cfg.OpenRepos)-1)
-			initialRepoPath = cfg.OpenRepos[idx]
-			restoredFromSession = true
+			var prevActiveClean string
+			if cfg.ActiveRepo >= 0 && cfg.ActiveRepo < len(cfg.OpenRepos) {
+				prevActiveClean = filepath.Clean(cfg.OpenRepos[cfg.ActiveRepo])
+			}
+			valid := make([]string, 0, len(cfg.OpenRepos))
+			newActive := 0
+			pruned := false
+			for _, p := range cfg.OpenRepos {
+				clean := filepath.Clean(p)
+				if info, err := os.Stat(clean); err == nil && info.IsDir() {
+					if clean == prevActiveClean {
+						newActive = len(valid)
+					}
+					valid = append(valid, clean)
+				} else {
+					pruned = true
+				}
+			}
+			if pruned || len(valid) != len(cfg.OpenRepos) {
+				cfg.OpenRepos = valid
+				if len(cfg.OpenRepos) == 0 {
+					cfg.ActiveRepo = 0
+				} else {
+					cfg.ActiveRepo = clamp(newActive, 0, len(cfg.OpenRepos)-1)
+				}
+				_ = config.Save(cfg)
+			}
+			if len(cfg.OpenRepos) > 0 {
+				idx := clamp(cfg.ActiveRepo, 0, len(cfg.OpenRepos)-1)
+				initialRepoPath = cfg.OpenRepos[idx]
+				restoredFromSession = true
+			}
+		} else if cfg.ShowWelcomeOnStartup != nil && !*cfg.ShowWelcomeOnStartup && len(cfg.RecentRepos) > 0 {
+			for _, p := range cfg.RecentRepos {
+				clean := filepath.Clean(p)
+				if info, err := os.Stat(clean); err == nil && info.IsDir() {
+					initialRepoPath = clean
+					cfg.OpenRepos = []string{clean}
+					cfg.ActiveRepo = 0
+					restoredFromSession = true
+					break
+				}
+			}
 		}
 	}
 
@@ -569,6 +635,11 @@ func NewApp(cfg *config.Config, initialRepoPath string) *App {
 	clientID := ""
 	if cfg != nil {
 		clientID = cfg.EnsureTelemetryClientID()
+	}
+
+	brewInstall := update.BrewInstallNone
+	if !testing.Testing() {
+		brewInstall = update.DetectBrewInstall()
 	}
 
 	app := &App{
@@ -602,6 +673,7 @@ func NewApp(cfg *config.Config, initialRepoPath string) *App {
 		ghInlineCommentInput:   newUnifiedTextarea(),
 		detailImageCache:       make(map[imageCacheKey]string),
 		detailImageLoading:     make(map[imageCacheKey]bool),
+		autoFetchInFlight:      make(map[string]bool),
 		themes:                 LoadThemes(),
 		transparent:            cfg.TransparentBg,
 		compactTags:            cfg.CompactTags,
@@ -622,6 +694,10 @@ func NewApp(cfg *config.Config, initialRepoPath string) *App {
 		modal:                  newModalState(),
 		aiChat:                 newAIHelperState(),
 		hoverDwellRow:          -1,
+		brewInstall:            brewInstall,
+		restartChipX1:          -1,
+		restartChipX2:          -1,
+		restartChipY:           -1,
 		spinner:                sp,
 		statusMsg:              tr.StatusReady,
 	}
@@ -629,13 +705,7 @@ func NewApp(cfg *config.Config, initialRepoPath string) *App {
 	app.loadAppFontState()
 	app.syncInputPlaceholders()
 
-	themeName := cfg.Theme
-	if themeName == "" {
-		themeName = "sparkle-dark"
-	}
-	if !app.SetTheme(themeName) && len(app.themes) > 0 {
-		app.applyTheme(app.themes[0])
-	}
+	app.applyStartupTheme(time.Now(), !testing.Testing())
 
 	if cfg.GitHub.AccessToken != "" {
 		app.ghClient = github.NewClient(cfg.GitHub.AccessToken)
@@ -836,6 +906,33 @@ func (m *App) syncInputPlaceholders() {
 	m.modal.StashInput.Placeholder = strings.TrimSuffix(strings.TrimSpace(m.tr.ModalStashLabel), ":")
 }
 
+func (m *App) applyRandomThemeForTime(now time.Time) bool {
+	if chosen, ok := PickRandomThemeForTime(m.themes, now, nil); ok {
+		if isLightHex(chosen.Bg) && m.transparent {
+			m.transparent = false
+		}
+		m.applyTheme(chosen)
+		return true
+	}
+	return false
+}
+
+func (m *App) applyStartupTheme(now time.Time, allowRandom bool) {
+	if allowRandom && m.cfg.IsRandomThemeOnStartup() && m.applyRandomThemeForTime(now) {
+		return
+	}
+	themeName := ""
+	if m.cfg != nil {
+		themeName = m.cfg.Theme
+	}
+	if themeName == "" {
+		themeName = "sparkle-dark"
+	}
+	if !m.SetTheme(themeName) && len(m.themes) > 0 {
+		m.applyTheme(m.themes[0])
+	}
+}
+
 // SetTheme switches the active theme by name (case-insensitive) and rebuilds styles.
 func (m *App) SetTheme(name string) bool {
 	target := strings.ToLower(strings.TrimSpace(name))
@@ -916,6 +1013,20 @@ func (m *App) windowTitleCmd() tea.Cmd {
 	return tea.SetWindowTitle(title)
 }
 
+func syncAppBackgroundCmd(t Theme) tea.Cmd {
+	if os.Getenv("SPARKLEGIT_APP") != "1" {
+		return nil
+	}
+	seq := "\x1b]111\x07"
+	if hex := themeTerminalBackgroundHex(t); hex != "" {
+		seq = "\x1b]11;" + hex + "\x07"
+	}
+	return func() tea.Msg {
+		_, _ = io.WriteString(os.Stdout, seq)
+		return nil
+	}
+}
+
 // Init kicks off initial repository load, workspace repo discovery, and spinner tick.
 func (m *App) Init() tea.Cmd {
 	m.trackEvent("app_open", map[string]any{
@@ -926,7 +1037,23 @@ func (m *App) Init() tea.Cmd {
 	cmds := []tea.Cmd{
 		m.spinner.Tick,
 		m.windowTitleCmd(),
+		syncAppBackgroundCmd(m.theme),
 		m.loadNearbyReposCmd(),
+	}
+	if m.cfg.IsAutoUpdateCheckEnabled() {
+		if m.cfg != nil && !m.cfg.ShouldCheckUpdateNow(time.Now()) {
+			if update.IsNewer(m.cfg.CachedLatestVersion, AppVersion) {
+				m.updateAvailable = true
+				m.latestVersion = strings.TrimSpace(m.cfg.CachedLatestVersion)
+				m.latestReleaseURL = strings.TrimSpace(m.cfg.CachedReleaseURL)
+				if m.latestReleaseURL == "" {
+					m.latestReleaseURL = update.DefaultReleasesHTMLURL
+				}
+				m.toolbar.ShowUpdateBadge = m.shouldShowUpdateBadge()
+			}
+		} else if cmd := m.checkUpdateCmd(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	}
 	if m.gitClient != nil {
 		m.busy = true
@@ -938,6 +1065,14 @@ func (m *App) Init() tea.Cmd {
 			loadCmd,
 			tea.Tick(500*time.Millisecond, func(time.Time) tea.Msg { return repoLoadSpinnerMsg{gen: gen} }),
 		)
+		if m.cfg.IsAutoFetchEnabled() {
+			if cmd := m.triggerAutoFetchCmd(m.activeRepoPath()); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			if cmd := m.scheduleAutoFetchTickCmd(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
 	}
 	return tea.Batch(cmds...)
 }
@@ -1068,6 +1203,87 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case toastClearMsg:
 		if msg.gen == m.toastGen {
 			m.toastText = ""
+		}
+		return m, nil
+
+	case updateCheckResultMsg:
+		if msg.err == nil && m.cfg != nil {
+			m.cfg.LastUpdateCheckUnix = time.Now().Unix()
+			m.cfg.CachedLatestVersion = strings.TrimSpace(msg.result.LatestVersion)
+			m.cfg.CachedReleaseURL = strings.TrimSpace(msg.result.ReleaseURL)
+			m.saveConfig()
+		}
+		if m.updateCompleted || m.updateInProgress {
+			return m, nil
+		}
+		if msg.err == nil && m.cfg.IsAutoUpdateCheckEnabled() {
+			if msg.result.Available && msg.result.LatestVersion != "" {
+				m.updateAvailable = true
+				m.latestVersion = msg.result.LatestVersion
+				m.latestReleaseURL = msg.result.ReleaseURL
+				if m.latestReleaseURL == "" {
+					m.latestReleaseURL = update.DefaultReleasesHTMLURL
+				}
+			} else {
+				m.updateAvailable = false
+				m.latestVersion = ""
+				m.latestReleaseURL = ""
+			}
+			m.toolbar.ShowUpdateBadge = m.shouldShowUpdateBadge()
+		}
+		return m, nil
+
+	case brewUpgradeDoneMsg:
+		m.updateInProgress = false
+		if msg.err != nil {
+			m.openGitErrorModal("Homebrew Update", fmt.Sprintf("%v\n\n%s", msg.err, msg.output))
+			return m, nil
+		}
+		ver := strings.TrimSpace(msg.version)
+		if ver == "" {
+			ver = strings.TrimSpace(m.latestVersion)
+		}
+		m.updateCompleted = true
+		m.updatedVersion = ver
+		m.updateAvailable = false
+		m.toolbar.ShowUpdateBadge = false
+		m.statusErr = ""
+		if ver != "" {
+			m.statusMsg = fmt.Sprintf(m.tr.StatusUpdateComplete, ver)
+		} else {
+			m.statusMsg = m.tr.StatusUpdateCompleteNoVer
+		}
+		return m, nil
+
+	case autoFetchTickMsg:
+		if msg.gen != m.autoFetchGen || !m.cfg.IsAutoFetchEnabled() {
+			return m, nil
+		}
+		var cmds []tea.Cmd
+		if tickCmd := m.scheduleAutoFetchTickCmd(); tickCmd != nil {
+			cmds = append(cmds, tickCmd)
+		}
+		for _, repoPath := range m.openAutoFetchRepoPaths() {
+			if fetchCmd := m.triggerAutoFetchCmd(repoPath); fetchCmd != nil {
+				cmds = append(cmds, fetchCmd)
+			}
+		}
+		if len(cmds) == 0 {
+			return m, nil
+		}
+		return m, tea.Batch(cmds...)
+
+	case autoFetchDoneMsg:
+		cleanPath := filepath.Clean(msg.repoPath)
+		if m.autoFetchInFlight != nil {
+			delete(m.autoFetchInFlight, cleanPath)
+		}
+		if msg.err != nil {
+			return m, nil
+		}
+		active := strings.TrimSpace(m.activeRepoPath())
+		if active != "" && filepath.Clean(active) == cleanPath && m.gitClient != nil && m.busyAction == "" && m.modal.Kind != ModalMergeConflict {
+			return m, m.loadRepoCmd()
 		}
 		return m, nil
 
@@ -1402,7 +1618,7 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busyAction = ""
 		if msg.err != nil {
 			if msg.action == "Pull" && len(msg.conflicts) > 0 {
-				m.openConflictModal(msg.conflicts)
+				m.openConflictModalWithStaged(msg.conflicts, msg.staged)
 				m.statusErr = "Pull paused for merge conflicts"
 				return m, nil
 			}
@@ -1436,15 +1652,41 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		prevPath := ""
+		prevContent := ""
 		if len(m.modal.Conflicts) > 0 {
-			prevPath = m.modal.Conflicts[clamp(m.modal.ConflictCursor, 0, len(m.modal.Conflicts)-1)].Path
+			prev := m.modal.Conflicts[clamp(m.modal.ConflictCursor, 0, len(m.modal.Conflicts)-1)]
+			prevPath = prev.Path
+			prevContent = prev.Content
 		}
 		m.statusErr = ""
+		wasConflict := m.modal.Kind == ModalMergeConflict
 		m.modal.Kind = ModalMergeConflict
+		if !wasConflict {
+			m.modal.ConflictFocus = 0
+		} else {
+			m.modal.ConflictFocus = clamp(m.modal.ConflictFocus, 0, 1)
+		}
 		m.modal.Conflicts = msg.files
+		m.modal.ConflictTrackedPaths = recordTrackedConflictPaths(m.modal.ConflictTrackedPaths, msg.files)
+		m.modal.ConflictStaged = mergeStagedList(msg.staged, m.modal.ConflictTrackedPaths, msg.files)
+		if msg.selectPath != "" {
+			wantPath := filepath.ToSlash(msg.selectPath)
+			for i, f := range msg.files {
+				if filepath.ToSlash(f.Path) == wantPath {
+					m.modal.ConflictCursor = i
+					break
+				}
+			}
+		}
 		m.modal.ConflictCursor = clamp(m.modal.ConflictCursor, 0, max(0, len(msg.files)-1))
 		if len(msg.files) == 0 || msg.files[m.modal.ConflictCursor].Path != prevPath {
 			m.modal.ConflictScroll = 0
+		}
+		if !wasConflict || len(msg.files) == 0 || msg.files[m.modal.ConflictCursor].Path != prevPath || msg.files[m.modal.ConflictCursor].Content != prevContent {
+			m.initConflictHunkChoices()
+		}
+		if msg.selectPath != "" && len(msg.files) > 0 {
+			m.selectConflictFile(m.modal.ConflictCursor)
 		}
 		return m, m.loadRepoCmd()
 
@@ -3522,8 +3764,12 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
 	if key == "esc" {
-		m.dismissModalBackOrClose()
-		return m, nil
+		if m.modal.Kind == ModalSettings && m.settingsAutoFetchOpen {
+			m.settingsAutoFetchOpen = false
+			m.moveSettingsCursorTo(settingsRowAutoFetch)
+			return m, nil
+		}
+		return m, m.dismissModalBackOrClose()
 	}
 
 	switch m.modal.Kind {
@@ -3531,22 +3777,60 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		viewH := max(1, m.modal.ConflictViewH)
 		maxOff := max(0, m.modal.ConflictTotal-viewH)
 		switch key {
+		case "tab", "shift+tab":
+			m.modal.ConflictFocus = 1 - m.modal.ConflictFocus
 		case "[", "shift+up", "alt+up", "ctrl+up":
 			m.stepConflictFile(-1)
 		case "]", "shift+down", "alt+down", "ctrl+down":
 			m.stepConflictFile(1)
+		case "left", "h":
+			m.modal.ConflictFocus = 0
+		case "right", "l":
+			m.modal.ConflictFocus = 1
 		case "up", "k":
-			m.modal.ConflictScroll = clamp(m.modal.ConflictScroll-1, 0, maxOff)
+			if m.modal.ConflictFocus == 0 {
+				m.stepConflictFile(-1)
+			} else {
+				m.modal.ConflictScroll = clamp(m.modal.ConflictScroll-1, 0, maxOff)
+			}
 		case "down", "j":
-			m.modal.ConflictScroll = clamp(m.modal.ConflictScroll+1, 0, maxOff)
+			if m.modal.ConflictFocus == 0 {
+				m.stepConflictFile(1)
+			} else {
+				m.modal.ConflictScroll = clamp(m.modal.ConflictScroll+1, 0, maxOff)
+			}
 		case "pgup", "ctrl+u":
-			m.modal.ConflictScroll = clamp(m.modal.ConflictScroll-max(1, viewH/2), 0, maxOff)
+			if m.modal.ConflictFocus == 0 {
+				treeH := m.modal.ConflictTreeH
+				if treeH <= 0 {
+					treeH = viewH
+				}
+				m.stepConflictFile(-max(1, treeH/2))
+			} else {
+				m.modal.ConflictScroll = clamp(m.modal.ConflictScroll-max(1, viewH/2), 0, maxOff)
+			}
 		case "pgdown", "ctrl+d":
-			m.modal.ConflictScroll = clamp(m.modal.ConflictScroll+max(1, viewH/2), 0, maxOff)
+			if m.modal.ConflictFocus == 0 {
+				treeH := m.modal.ConflictTreeH
+				if treeH <= 0 {
+					treeH = viewH
+				}
+				m.stepConflictFile(max(1, treeH/2))
+			} else {
+				m.modal.ConflictScroll = clamp(m.modal.ConflictScroll+max(1, viewH/2), 0, maxOff)
+			}
 		case "g", "home":
-			m.modal.ConflictScroll = 0
+			if m.modal.ConflictFocus == 0 {
+				m.selectConflictFile(0)
+			} else {
+				m.modal.ConflictScroll = 0
+			}
 		case "G", "end":
-			m.modal.ConflictScroll = maxOff
+			if m.modal.ConflictFocus == 0 {
+				m.selectConflictFile(max(0, len(m.modal.Conflicts)-1))
+			} else {
+				m.modal.ConflictScroll = maxOff
+			}
 		case "1":
 			return m, m.resolveConflictCmd(git.ResolveConflictOurs)
 		case "2":
@@ -3706,18 +3990,17 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case ModalThemePicker:
 		if len(m.themes) == 0 {
-			m.dismissModalBackOrClose()
-			return m, nil
+			return m, m.dismissModalBackOrClose()
 		}
 		switch key {
 		case "up", "k":
 			m.modal.ThemeCursor = clamp(m.modal.ThemeCursor-1, 0, len(m.themes)-1)
 			m.modal.ThemeSnap = true
-			m.previewThemeAt(m.modal.ThemeCursor)
+			return m, m.previewThemeAt(m.modal.ThemeCursor)
 		case "down", "j":
 			m.modal.ThemeCursor = clamp(m.modal.ThemeCursor+1, 0, len(m.themes)-1)
 			m.modal.ThemeSnap = true
-			m.previewThemeAt(m.modal.ThemeCursor)
+			return m, m.previewThemeAt(m.modal.ThemeCursor)
 		case "B", "b":
 			m.ToggleTransparent(true)
 		case "enter":
@@ -3748,7 +4031,7 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "G", "end":
 			m.modal.LicensesOffset = maxOff
 		case "enter", "q":
-			m.dismissModalBackOrClose()
+			return m, m.dismissModalBackOrClose()
 		}
 		return m, nil
 
@@ -3871,14 +4154,14 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "tab", "shift+tab":
 			m.modal.Confirm.Cursor = 1 - m.modal.Confirm.Cursor
 		case "n", "N":
-			m.closeModal()
+			return m, m.dismissActiveModal()
 		case "y", "Y":
 			return m, m.executeConfirmedAction()
 		case "enter", " ":
 			if m.modal.Confirm.Cursor == 0 {
 				return m, m.executeConfirmedAction()
 			}
-			m.closeModal()
+			return m, m.dismissActiveModal()
 		}
 		return m, nil
 
@@ -4268,15 +4551,16 @@ func (m *App) applyLangPicker(chosen LangOption) tea.Cmd {
 	return nil
 }
 
-func (m *App) previewThemeAt(idx int) {
+func (m *App) previewThemeAt(idx int) tea.Cmd {
 	if idx < 0 || idx >= len(m.themes) {
-		return
+		return nil
 	}
 	chosen := m.themes[idx]
 	if IsLightTheme(chosen.Name) && m.transparent {
 		m.transparent = false
 	}
 	m.applyTheme(chosen)
+	return syncAppBackgroundCmd(m.theme)
 }
 
 func (m *App) applyThemePicker() tea.Cmd {
@@ -4302,7 +4586,7 @@ func (m *App) applyThemePicker() tea.Cmd {
 		})
 	}
 	m.finishModalOrReturn()
-	return nil
+	return syncAppBackgroundCmd(m.theme)
 }
 
 func (m *App) applyAgentAndModelPicker() tea.Cmd {
@@ -4769,24 +5053,38 @@ func (m *App) submitEditGHItem() tea.Cmd {
 	return m.updateGHItemCmd(m.repoInfo.GitHubOwner, m.repoInfo.GitHubRepo, m.modal.EditTargetNumber, m.modal.EditTargetIsPR, title, body)
 }
 
-func (m *App) dismissActiveModal() {
+func (m *App) revertThemePreviewIfNeeded() tea.Cmd {
 	if m.modal.Kind == ModalThemePicker && m.modal.ThemePrevName != "" {
 		m.transparent = m.modal.ThemePrevTrans
-		m.SetTheme(m.modal.ThemePrevName)
+		if m.SetTheme(m.modal.ThemePrevName) {
+			return syncAppBackgroundCmd(m.theme)
+		}
 	}
-	m.closeModal()
+	return nil
 }
 
-func (m *App) dismissModalBackOrClose() {
-	if m.modal.Kind == ModalThemePicker && m.modal.ThemePrevName != "" {
-		m.transparent = m.modal.ThemePrevTrans
-		m.SetTheme(m.modal.ThemePrevName)
+func (m *App) dismissActiveModal() tea.Cmd {
+	if m.modal.Kind == ModalConfirm && m.modal.Confirm.ConflictReturn != nil {
+		m.restoreConflictModal(m.modal.Confirm.ConflictReturn)
+		return nil
 	}
+	cmd := m.revertThemePreviewIfNeeded()
+	m.closeModal()
+	return cmd
+}
+
+func (m *App) dismissModalBackOrClose() tea.Cmd {
+	if m.modal.Kind == ModalConfirm && m.modal.Confirm.ConflictReturn != nil {
+		m.restoreConflictModal(m.modal.Confirm.ConflictReturn)
+		return nil
+	}
+	cmd := m.revertThemePreviewIfNeeded()
 	if m.modal.ReturnToSettings {
 		_ = m.openSettingsModal()
-		return
+		return cmd
 	}
 	m.closeModal()
+	return cmd
 }
 
 func (m *App) finishModalOrReturn() {
@@ -4929,8 +5227,17 @@ func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		}
 		if m.modal.Kind == ModalMergeConflict {
 			if msg.X < m.modal.ConflictDiffX1 {
-				maxTreeOff := max(0, m.modal.ConflictTreeTotal-max(1, m.modal.ConflictViewH))
-				m.modal.ConflictTreeOffset = clamp(m.modal.ConflictTreeOffset+delta, 0, maxTreeOff)
+				if m.modal.ConflictStagedH > 0 && relY >= m.modal.ConflictStagedTopY && relY < m.modal.ConflictStagedTopY+m.modal.ConflictStagedH {
+					maxStagedOff := max(0, m.modal.ConflictStagedTotal-m.modal.ConflictStagedH)
+					m.modal.ConflictStagedOffset = clamp(m.modal.ConflictStagedOffset+delta, 0, maxStagedOff)
+				} else {
+					treeH := m.modal.ConflictTreeH
+					if treeH <= 0 {
+						treeH = max(1, m.modal.ConflictViewH)
+					}
+					maxTreeOff := max(0, m.modal.ConflictTreeTotal-treeH)
+					m.modal.ConflictTreeOffset = clamp(m.modal.ConflictTreeOffset+delta, 0, maxTreeOff)
+				}
 			} else {
 				maxOff := max(0, m.modal.ConflictTotal-max(1, m.modal.ConflictViewH))
 				m.modal.ConflictScroll = clamp(m.modal.ConflictScroll+delta, 0, maxOff)
@@ -5017,8 +5324,7 @@ func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
 		// Backdrop click outside modal box dismisses cleanly
 		if msg.X < m.modal.BoxX1 || msg.X >= m.modal.BoxX2 || msg.Y < m.modal.BoxY1 || msg.Y >= m.modal.BoxY2 {
-			m.dismissActiveModal()
-			return m, nil
+			return m, m.dismissActiveModal()
 		}
 		if m.modal.Kind == ModalSideBySideDiff && relX >= m.modal.SBSDiff.SBRelX && relY >= m.modal.SBSDiff.BodyTopY && relY < m.modal.SBSDiff.BodyTopY+m.modal.SBSDiff.BodyH {
 			m.draggingScrollbar = "sbs_diff"
@@ -5030,6 +5336,7 @@ func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.modal.Kind == ModalMergeConflict && m.modal.ConflictViewH > 0 && m.modal.ConflictTotal > m.modal.ConflictViewH && relX >= m.modal.ConflictSBRelX && relY >= m.modal.ConflictTopY && relY < m.modal.ConflictTopY+m.modal.ConflictViewH {
+			m.modal.ConflictFocus = 1
 			m.draggingScrollbar = "conflict"
 			viewH := max(1, m.modal.ConflictViewH)
 			y := clamp(relY-m.modal.ConflictTopY, 0, viewH-1)
@@ -5117,6 +5424,14 @@ func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				return m, m.handleModalAction(h.ID)
 			}
 		}
+		if m.modal.Kind == ModalMergeConflict && m.modal.ConflictViewH > 0 && relY >= m.modal.ConflictTopY-2 && relY < m.modal.ConflictTopY+m.modal.ConflictViewH {
+			if relX >= 0 && relX < m.modal.ConflictTreeW {
+				m.modal.ConflictFocus = 0
+			} else if msg.X >= m.modal.ConflictDiffX1 && relX <= m.modal.ConflictSBRelX {
+				m.modal.ConflictFocus = 1
+			}
+			return m, nil
+		}
 	}
 	return m, nil
 }
@@ -5176,17 +5491,13 @@ func (m *App) cycleWorkspaceFocus(dir int) tea.Cmd {
 func (m *App) handleModalAction(id string) tea.Cmd {
 	switch id {
 	case "confirm:cancel":
-		if m.modal.Confirm.Action == "abort_merge" {
-			m.openConflictModal(m.modal.Confirm.ConflictFiles)
-		} else {
-			m.dismissActiveModal()
-		}
+		return m.dismissActiveModal()
 	case "modal:close", "fp:close", "qp:close", "git_err:close":
-		m.dismissActiveModal()
+		return m.dismissActiveModal()
 	case "git_err:fix_ai":
 		return m.fixGitErrorWithAssistant()
 	case "modal:back":
-		m.dismissModalBackOrClose()
+		return m.dismissModalBackOrClose()
 	case "sbs:prev_file":
 		return m.stepSideBySideFile(-1)
 	case "sbs:next_file":
@@ -5202,11 +5513,11 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 	case "conflict:refresh":
 		return m.refreshConflictCmd()
 	case "conflict:ours":
-		return m.resolveConflictCmd(git.ResolveConflictOurs)
+		m.openResolveConflictConfirm(git.ResolveConflictOurs)
 	case "conflict:theirs":
-		return m.resolveConflictCmd(git.ResolveConflictTheirs)
+		m.openResolveConflictConfirm(git.ResolveConflictTheirs)
 	case "conflict:both":
-		return m.resolveConflictCmd(git.ResolveConflictBoth)
+		m.openResolveConflictConfirm(git.ResolveConflictBoth)
 	case "conflict:open":
 		return m.openConflictFileCmd()
 	case "conflict:stage":
@@ -5346,16 +5657,58 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 		return m.submitAIHelperPrompt()
 	default:
 		if strings.HasPrefix(id, "conflict:file:") {
+			m.modal.ConflictFocus = 0
 			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "conflict:file:")); err == nil && idx >= 0 && idx < len(m.modal.Conflicts) {
 				m.selectConflictFile(idx)
 			}
 			return nil
 		} else if strings.HasPrefix(id, "conflict:dir:") {
+			m.modal.ConflictFocus = 0
 			dirPath := strings.TrimPrefix(id, "conflict:dir:")
 			if m.modal.ConflictTreeExpanded == nil {
 				m.modal.ConflictTreeExpanded = make(map[string]bool)
 			}
 			m.modal.ConflictTreeExpanded[dirPath] = !m.modal.ConflictTreeExpanded[dirPath]
+			return nil
+		} else if strings.HasPrefix(id, "conflict:staged_dir:") {
+			m.modal.ConflictFocus = 0
+			dirPath := strings.TrimPrefix(id, "conflict:staged_dir:")
+			if m.modal.ConflictStagedExpanded == nil {
+				m.modal.ConflictStagedExpanded = make(map[string]bool)
+			}
+			m.modal.ConflictStagedExpanded[dirPath] = !m.modal.ConflictStagedExpanded[dirPath]
+			return nil
+		} else if strings.HasPrefix(id, "conflict:reopen:") {
+			m.modal.ConflictFocus = 0
+			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "conflict:reopen:")); err == nil && idx >= 0 && idx < len(m.modal.ConflictStaged) {
+				return m.reopenConflictFileCmd(m.modal.ConflictStaged[idx])
+			}
+			return nil
+		} else if strings.HasPrefix(id, "conflict:hunk_ours:") {
+			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "conflict:hunk_ours:")); err == nil && idx >= 0 && idx < len(m.modal.ConflictHunkChoices) {
+				m.modal.ConflictFocus = 1
+				ch := &m.modal.ConflictHunkChoices[idx]
+				if ch.UseOurs {
+					ch.UseOurs = false
+				} else {
+					ch.UseOurs = true
+					ch.UseTheirs = false
+				}
+				m.statusErr = ""
+			}
+			return nil
+		} else if strings.HasPrefix(id, "conflict:hunk_theirs:") {
+			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "conflict:hunk_theirs:")); err == nil && idx >= 0 && idx < len(m.modal.ConflictHunkChoices) {
+				m.modal.ConflictFocus = 1
+				ch := &m.modal.ConflictHunkChoices[idx]
+				if ch.UseTheirs {
+					ch.UseTheirs = false
+				} else {
+					ch.UseTheirs = true
+					ch.UseOurs = false
+				}
+				m.statusErr = ""
+			}
 			return nil
 		}
 		if strings.HasPrefix(id, "settings:item:") {
@@ -5441,7 +5794,7 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 					return m.applyThemePicker()
 				}
 				m.modal.ThemeCursor = idx
-				m.previewThemeAt(idx)
+				return m.previewThemeAt(idx)
 			}
 		} else if strings.HasPrefix(id, "lang:pick:") {
 			langs := SupportedLanguages()
@@ -5581,6 +5934,9 @@ func (m *App) executeConfirmedAction() tea.Cmd {
 		return m.pullCmd()
 	case "abort_merge":
 		return m.abortMergeCmd()
+	case "resolve_conflict":
+		m.restoreConflictModal(c.ConflictReturn)
+		return m.resolveConflictForPathCmd(c.Payload, c.Payload2)
 	case "push":
 		if m.gitClient == nil {
 			return nil
@@ -5986,6 +6342,10 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if msg.Y == m.height-1 && m.toolbar.StatusBrandX1 >= 0 &&
 		msg.X >= m.toolbar.StatusBrandX1 && msg.X < m.toolbar.StatusBrandX2 {
 		return m, m.runToolbarAction("open_sparklegit_gh")
+	}
+	if m.updateCompleted && m.restartChipX1 >= 0 && msg.Y == m.restartChipY &&
+		msg.X >= m.restartChipX1 && msg.X < m.restartChipX2 {
+		return m, m.requestRestartCmd()
 	}
 
 	if m.isTabBarVisible() && (msg.Y == 3 || msg.Y == 4) {
@@ -7610,6 +7970,7 @@ func (m *App) runToolbarAction(id string) tea.Cmd {
 type settingsRowID string
 
 const (
+	settingsRowUpdate         settingsRowID = "update"
 	settingsRowLayout         settingsRowID = "layout"
 	settingsRowTheme          settingsRowID = "theme"
 	settingsRowTransparent    settingsRowID = "transparent"
@@ -7621,8 +7982,17 @@ const (
 	settingsRowCompactTags    settingsRowID = "compact_tags"
 	settingsRowWordWrap       settingsRowID = "word_wrap"
 	settingsRowTelemetry      settingsRowID = "telemetry"
+	settingsRowShowWelcome    settingsRowID = "show_welcome"
+	settingsRowRandomTheme    settingsRowID = "random_theme"
 	settingsRowAppFont        settingsRowID = "app_font"
 	settingsRowLicenses       settingsRowID = "licenses"
+	settingsRowAutoUpdate     settingsRowID = "auto_update"
+	settingsRowAutoFetch      settingsRowID = "auto_fetch"
+	settingsRowAutoFetchOpt0  settingsRowID = "auto_fetch_opt_0"
+	settingsRowAutoFetchOpt5  settingsRowID = "auto_fetch_opt_5"
+	settingsRowAutoFetchOpt10 settingsRowID = "auto_fetch_opt_10"
+	settingsRowAutoFetchOpt15 settingsRowID = "auto_fetch_opt_15"
+	settingsRowAutoFetchOpt30 settingsRowID = "auto_fetch_opt_30"
 )
 
 func (m *App) isStandaloneApp() bool {
@@ -7748,8 +8118,16 @@ func writeAppFontFileAtomic(targetPath, fontName string, fontSize float64) error
 	return nil
 }
 
+func (m *App) isSettingsUpdateRowVisible() bool {
+	return m.shouldShowUpdateBadge() || m.updateInProgress || m.updateCompleted
+}
+
 func (m *App) settingsRowIDs() []settingsRowID {
-	ids := []settingsRowID{
+	var ids []settingsRowID
+	if m.isSettingsUpdateRowVisible() {
+		ids = append(ids, settingsRowUpdate)
+	}
+	ids = append(ids,
 		settingsRowLayout,
 		settingsRowTheme,
 		settingsRowTransparent,
@@ -7761,11 +8139,20 @@ func (m *App) settingsRowIDs() []settingsRowID {
 		settingsRowCompactTags,
 		settingsRowWordWrap,
 		settingsRowTelemetry,
-	}
+	)
 	if m.isStandaloneApp() {
 		ids = append(ids, settingsRowAppFont)
 	}
-	ids = append(ids, settingsRowLicenses)
+	ids = append(ids, settingsRowLicenses, settingsRowShowWelcome, settingsRowRandomTheme, settingsRowAutoUpdate, settingsRowAutoFetch)
+	if m.settingsAutoFetchOpen {
+		ids = append(ids,
+			settingsRowAutoFetchOpt0,
+			settingsRowAutoFetchOpt5,
+			settingsRowAutoFetchOpt10,
+			settingsRowAutoFetchOpt15,
+			settingsRowAutoFetchOpt30,
+		)
+	}
 	return ids
 }
 
@@ -7774,8 +8161,18 @@ func (m *App) openSettingsModal() tea.Cmd {
 	if m.isStandaloneApp() {
 		m.refreshAppFontFromFileIfExists()
 	}
+	m.settingsAutoFetchOpen = false
 	m.modal.Kind = ModalSettings
 	return nil
+}
+
+func (m *App) moveSettingsCursorTo(target settingsRowID) {
+	for i, id := range m.settingsRowIDs() {
+		if id == target {
+			m.modal.SettingsCursor = i
+			return
+		}
+	}
 }
 
 func (m *App) activateSettingsRow(idx int) tea.Cmd {
@@ -7784,6 +8181,25 @@ func (m *App) activateSettingsRow(idx int) tea.Cmd {
 		return nil
 	}
 	switch ids[idx] {
+	case settingsRowUpdate:
+		if m.updateInProgress {
+			return nil
+		}
+		if m.updateCompleted {
+			return m.requestRestartCmd()
+		}
+		if m.brewInstall != update.BrewInstallNone {
+			m.updateInProgress = true
+			m.statusErr = ""
+			m.statusMsg = m.tr.StatusUpdatingBrew
+			return m.runBrewUpgradeCmd()
+		}
+		releaseURL := strings.TrimSpace(m.latestReleaseURL)
+		if releaseURL == "" {
+			releaseURL = update.DefaultReleasesHTMLURL
+		}
+		m.openExternalURL(releaseURL)
+		return nil
 	case settingsRowLayout:
 		m.toggleLayoutMode(true)
 	case settingsRowTheme:
@@ -7817,6 +8233,10 @@ func (m *App) activateSettingsRow(idx int) tea.Cmd {
 	case settingsRowTelemetry:
 		m.toggleTelemetry()
 		return nil
+	case settingsRowShowWelcome:
+		return m.toggleShowWelcomeOnStartup()
+	case settingsRowRandomTheme:
+		return m.toggleRandomThemeOnStartup()
 	case settingsRowAppFont:
 		cmd := m.openAppFontModal()
 		m.modal.ReturnToSettings = true
@@ -7825,8 +8245,260 @@ func (m *App) activateSettingsRow(idx int) tea.Cmd {
 		cmd := m.openLicensesModal()
 		m.modal.ReturnToSettings = true
 		return cmd
+	case settingsRowAutoUpdate:
+		return m.toggleAutoUpdateCheck()
+	case settingsRowAutoFetch:
+		m.settingsAutoFetchOpen = !m.settingsAutoFetchOpen
+		return nil
+	case settingsRowAutoFetchOpt0:
+		return m.selectAutoFetchOption(0)
+	case settingsRowAutoFetchOpt5:
+		return m.selectAutoFetchOption(5)
+	case settingsRowAutoFetchOpt10:
+		return m.selectAutoFetchOption(10)
+	case settingsRowAutoFetchOpt15:
+		return m.selectAutoFetchOption(15)
+	case settingsRowAutoFetchOpt30:
+		return m.selectAutoFetchOption(30)
 	}
 	return nil
+}
+
+func (m *App) runBrewUpgradeCmd() tea.Cmd {
+	kind := m.brewInstall
+	targetVersion := strings.TrimSpace(m.latestVersion)
+	hook := m.brewUpgradeHook
+	return func() tea.Msg {
+		var out string
+		var err error
+		if hook != nil {
+			out, err = hook(context.Background(), kind)
+		} else if testing.Testing() {
+			err = fmt.Errorf("brew upgrade disabled in tests without hook")
+		} else {
+			out, err = update.RunBrewUpgrade(context.Background(), kind)
+		}
+		return brewUpgradeDoneMsg{
+			version: targetVersion,
+			output:  out,
+			err:     err,
+		}
+	}
+}
+
+// RestartRequested reports whether the user requested an in-place CLI restart
+// after completing an update.
+func (m *App) RestartRequested() bool {
+	return m.restartRequested
+}
+
+func resolveAppBundlePath(execPath string) string {
+	candidates := []string{execPath}
+	if execPath != "" {
+		if resolved, err := filepath.EvalSymlinks(execPath); err == nil && resolved != "" && resolved != execPath {
+			candidates = append(candidates, resolved)
+		}
+	}
+	for _, cand := range candidates {
+		dir := filepath.Clean(cand)
+		for dir != "" && dir != string(filepath.Separator) && dir != "." {
+			if strings.HasSuffix(dir, ".app") {
+				return dir
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	return "/Applications/SparkleGit.app"
+}
+
+func (m *App) requestRestartCmd() tea.Cmd {
+	m.persistSessionBeforeQuit()
+	if m.isStandaloneApp() {
+		execPath, _ := os.Executable()
+		appPath := resolveAppBundlePath(execPath)
+		if launchAppRestartHook != nil {
+			if err := launchAppRestartHook(appPath); err != nil {
+				m.statusErr = err.Error()
+				return nil
+			}
+		} else if !testing.Testing() {
+			cmd := exec.Command("open", "-n", appPath)
+			if err := cmd.Start(); err != nil {
+				m.statusErr = err.Error()
+				return nil
+			}
+		}
+		return tea.Quit
+	}
+	m.restartRequested = true
+	return tea.Quit
+}
+
+func (m *App) shouldShowUpdateBadge() bool {
+	return m.cfg.IsAutoUpdateCheckEnabled() && m.updateAvailable && m.latestVersion != ""
+}
+
+func (m *App) checkUpdateCmd() tea.Cmd {
+	if testing.Testing() && update.LatestReleaseURL == update.DefaultLatestReleaseAPIURL {
+		return nil
+	}
+	currentVersion := AppVersion
+	return func() tea.Msg {
+		res, err := update.CheckLatest(context.Background(), currentVersion)
+		return updateCheckResultMsg{result: res, err: err}
+	}
+}
+
+func (m *App) toggleAutoUpdateCheck() tea.Cmd {
+	wasUpdateShown := m.isSettingsUpdateRowVisible()
+	next := !m.cfg.IsAutoUpdateCheckEnabled()
+	if m.cfg != nil {
+		m.cfg.SetAutoUpdateCheck(next)
+		m.saveConfig()
+	}
+	nowUpdateShown := m.isSettingsUpdateRowVisible()
+	m.toolbar.ShowUpdateBadge = m.shouldShowUpdateBadge() && !m.updateCompleted
+	if m.modal.Kind == ModalSettings && wasUpdateShown != nowUpdateShown {
+		if !nowUpdateShown && m.modal.SettingsCursor > 0 {
+			m.modal.SettingsCursor--
+		} else if nowUpdateShown {
+			m.modal.SettingsCursor++
+		}
+	}
+	if m.lang == "ko" {
+		if next {
+			m.statusMsg = "자동 업데이트 확인이 켜졌습니다"
+		} else {
+			m.statusMsg = "자동 업데이트 확인이 꺼졌습니다"
+		}
+	} else {
+		if next {
+			m.statusMsg = "Auto-check updates enabled"
+		} else {
+			m.statusMsg = "Auto-check updates disabled"
+		}
+	}
+	if next {
+		return m.checkUpdateCmd()
+	}
+	return nil
+}
+
+func (m *App) setAutoFetchMinutes(next int) tea.Cmd {
+	if m.cfg != nil {
+		m.cfg.SetAutoFetchMinutes(next)
+		m.saveConfig()
+	}
+	m.autoFetchGen++
+	if next <= 0 {
+		m.autoFetchTickScheduled = false
+		m.statusMsg = fmt.Sprintf("%s: %s", m.tr.SettingAutoFetch, m.tr.SettingAutoFetchOff)
+		return nil
+	}
+	m.statusMsg = fmt.Sprintf("%s: %s", m.tr.SettingAutoFetch, fmt.Sprintf(m.tr.SettingAutoFetchEvery, next))
+	return m.scheduleAutoFetchTickCmd()
+}
+
+func (m *App) selectAutoFetchOption(mins int) tea.Cmd {
+	cmd := m.setAutoFetchMinutes(mins)
+	m.settingsAutoFetchOpen = false
+	m.moveSettingsCursorTo(settingsRowAutoFetch)
+	return cmd
+}
+
+func (m *App) scheduleAutoFetchTickCmd() tea.Cmd {
+	if !m.cfg.IsAutoFetchEnabled() {
+		m.autoFetchTickScheduled = false
+		return nil
+	}
+	m.autoFetchTickScheduled = true
+	gen := m.autoFetchGen
+	d := time.Duration(m.cfg.GetAutoFetchMinutes()) * time.Minute
+	tickFn := func(time.Time) tea.Msg {
+		return autoFetchTickMsg{gen: gen}
+	}
+	if autoFetchTickHook != nil {
+		return autoFetchTickHook(d, tickFn)
+	}
+	if testing.Testing() {
+		return nil
+	}
+	return tea.Tick(d, tickFn)
+}
+
+func (m *App) openAutoFetchRepoPaths() []string {
+	if m.gitClient == nil {
+		return nil
+	}
+	active := strings.TrimSpace(m.activeRepoPath())
+	if m.singleRepoMode {
+		if active == "" {
+			return nil
+		}
+		return []string{filepath.Clean(active)}
+	}
+	var paths []string
+	seen := make(map[string]bool)
+	addPath := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if seen[clean] {
+			return
+		}
+		seen[clean] = true
+		paths = append(paths, clean)
+	}
+	if m.cfg != nil {
+		for _, p := range m.cfg.OpenRepos {
+			addPath(p)
+		}
+	}
+	addPath(active)
+	return paths
+}
+
+func (m *App) triggerAutoFetchCmd(repoPath string) tea.Cmd {
+	if !m.cfg.IsAutoFetchEnabled() {
+		return nil
+	}
+	if strings.TrimSpace(repoPath) == "" {
+		return nil
+	}
+	if m.modal.Kind == ModalMergeConflict {
+		return nil
+	}
+	clean := filepath.Clean(repoPath)
+	if m.autoFetchInFlight == nil {
+		m.autoFetchInFlight = make(map[string]bool)
+	}
+	if m.autoFetchInFlight[clean] {
+		return nil
+	}
+	hook := autoFetchRunHook
+	if testing.Testing() && hook == nil {
+		return nil
+	}
+	m.autoFetchInFlight[clean] = true
+	token := ""
+	if m.cfg != nil {
+		token = m.cfg.GitHub.AccessToken
+	}
+	return func() tea.Msg {
+		var err error
+		if hook != nil {
+			err = hook(clean, token)
+		} else {
+			_, err = git.NewClient(clean, token).Fetch()
+		}
+		return autoFetchDoneMsg{repoPath: clean, err: err}
+	}
 }
 
 func (m *App) openAppFontModal() tea.Cmd {
@@ -8005,6 +8677,39 @@ func (m *App) restoreSessionLabel() string {
 	default:
 		return "Reopen Last Workspace"
 	}
+}
+
+func (m *App) toggleShowWelcomeOnStartup() tea.Cmd {
+	if m.cfg == nil {
+		return nil
+	}
+	next := !m.cfg.IsShowWelcomeOnStartup()
+	m.cfg.SetShowWelcomeOnStartup(next)
+	m.saveConfig()
+	state := "□"
+	if next {
+		state = "■"
+	}
+	m.statusMsg = m.tr.SettingShowWelcome + ": " + state
+	return nil
+}
+
+func (m *App) toggleRandomThemeOnStartup() tea.Cmd {
+	if m.cfg == nil {
+		return nil
+	}
+	next := !m.cfg.IsRandomThemeOnStartup()
+	m.cfg.SetRandomThemeOnStartup(next)
+	m.saveConfig()
+	state := "□"
+	if next {
+		state = "■"
+	}
+	m.statusMsg = m.tr.SettingRandomTheme + ": " + state
+	if next && m.applyRandomThemeForTime(time.Now()) {
+		return syncAppBackgroundCmd(m.theme)
+	}
+	return nil
 }
 
 func (m *App) toggleRestoreLastSession() tea.Cmd {
@@ -8619,11 +9324,22 @@ func (m *App) openRepository(repoPath string) tea.Cmd {
 	}
 	gen := m.repoLoadGen
 	m.statusMsg = fmt.Sprintf(m.tr.StatusOpening, filepath.Base(repoPath))
-	return tea.Batch(
+	cmds := []tea.Cmd{
 		m.windowTitleCmd(),
 		loadCmd,
 		tea.Tick(500*time.Millisecond, func(time.Time) tea.Msg { return repoLoadSpinnerMsg{gen: gen} }),
-	)
+	}
+	if m.cfg.IsAutoFetchEnabled() {
+		if fetchCmd := m.triggerAutoFetchCmd(cleanTarget); fetchCmd != nil {
+			cmds = append(cmds, fetchCmd)
+		}
+		if !m.autoFetchTickScheduled {
+			if tickCmd := m.scheduleAutoFetchTickCmd(); tickCmd != nil {
+				cmds = append(cmds, tickCmd)
+			}
+		}
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *App) switchRepoTab(idx int) tea.Cmd {
@@ -9812,16 +10528,102 @@ func (m *App) pullCmd() tea.Cmd {
 		msg := gitOpDoneMsg{repoPath: repoPath, action: "Pull", message: firstLine(out, "Pulled latest changes"), err: err, reload: true}
 		if err != nil {
 			msg.conflicts, _ = client.ConflictFiles()
+			if len(msg.conflicts) > 0 {
+				msg.staged, _ = client.StagedMergeFiles()
+			}
 		}
 		return msg
 	}
 }
 
+func countChosenConflictHunks(choices []git.ConflictHunkChoice) int {
+	n := 0
+	for _, ch := range choices {
+		if ch.UseOurs || ch.UseTheirs {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *App) initConflictHunkChoices() {
+	if len(m.modal.Conflicts) == 0 {
+		m.modal.ConflictHunkChoices = nil
+		return
+	}
+	f := m.modal.Conflicts[clamp(m.modal.ConflictCursor, 0, len(m.modal.Conflicts)-1)]
+	if f.Binary || f.Content == "" {
+		m.modal.ConflictHunkChoices = nil
+		return
+	}
+	hunkCount := countConflictHunks(f.Content)
+	if hunkCount > 0 {
+		m.modal.ConflictHunkChoices = make([]git.ConflictHunkChoice, hunkCount)
+	} else {
+		m.modal.ConflictHunkChoices = nil
+	}
+}
+
 func (m *App) openConflictModal(files []git.ConflictFile) {
+	var staged []string
+	if m.gitClient != nil {
+		staged, _ = m.gitClient.StagedMergeFiles()
+	}
+	m.openConflictModalWithStaged(files, staged)
+}
+
+func recordTrackedConflictPaths(tracked map[string]bool, files []git.ConflictFile) map[string]bool {
+	if len(files) == 0 {
+		return tracked
+	}
+	if tracked == nil {
+		tracked = make(map[string]bool, len(files))
+	}
+	for _, f := range files {
+		if p := filepath.ToSlash(strings.TrimSpace(f.Path)); p != "" {
+			tracked[p] = true
+		}
+	}
+	return tracked
+}
+
+func mergeStagedList(gitStaged []string, tracked map[string]bool, currentConflicts []git.ConflictFile) []string {
+	conflictSet := make(map[string]bool, len(currentConflicts))
+	for _, f := range currentConflicts {
+		if p := filepath.ToSlash(strings.TrimSpace(f.Path)); p != "" {
+			conflictSet[p] = true
+		}
+	}
+	seen := make(map[string]bool, len(gitStaged)+len(tracked))
+	out := make([]string, 0, len(gitStaged)+len(tracked))
+	add := func(raw string) {
+		p := filepath.ToSlash(strings.TrimSpace(raw))
+		if p == "" || conflictSet[p] || seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	for _, p := range gitStaged {
+		add(p)
+	}
+	for p, ok := range tracked {
+		if ok {
+			add(p)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (m *App) openConflictModalWithStaged(files []git.ConflictFile, staged []string) {
 	m.closeModal()
 	m.modal.Kind = ModalMergeConflict
 	m.modal.Conflicts = files
+	m.modal.ConflictTrackedPaths = recordTrackedConflictPaths(nil, files)
+	m.modal.ConflictStaged = mergeStagedList(staged, m.modal.ConflictTrackedPaths, files)
 	m.modal.ConflictCursor = 0
+	m.modal.ConflictFocus = 0
 	m.modal.ConflictScroll = 0
 	m.modal.ConflictTotal = 0
 	m.modal.ConflictViewH = 0
@@ -9830,20 +10632,29 @@ func (m *App) openConflictModal(files []git.ConflictFile) {
 	m.modal.ConflictSBRelX = 0
 	m.modal.ConflictTreeOffset = 0
 	m.modal.ConflictTreeTotal = 0
+	m.modal.ConflictTreeH = 0
 	m.modal.ConflictTreeW = 0
 	m.modal.ConflictTreeExpanded = make(map[string]bool)
+	m.modal.ConflictStagedOffset = 0
+	m.modal.ConflictStagedTotal = 0
+	m.modal.ConflictStagedTopY = 0
+	m.modal.ConflictStagedH = 0
+	m.modal.ConflictStagedExpanded = make(map[string]bool)
+	m.initConflictHunkChoices()
 }
 
 func (m *App) selectConflictFile(idx int) {
 	if len(m.modal.Conflicts) == 0 {
 		m.modal.ConflictCursor = 0
 		m.modal.ConflictScroll = 0
+		m.modal.ConflictHunkChoices = nil
 		return
 	}
 	idx = clamp(idx, 0, len(m.modal.Conflicts)-1)
 	if idx != m.modal.ConflictCursor {
 		m.modal.ConflictCursor = idx
 		m.modal.ConflictScroll = 0
+		m.initConflictHunkChoices()
 	}
 	if m.modal.ConflictTreeExpanded == nil {
 		m.modal.ConflictTreeExpanded = make(map[string]bool)
@@ -9861,14 +10672,22 @@ func (m *App) selectConflictFile(idx int) {
 		acc.WriteString(parts[i])
 		m.modal.ConflictTreeExpanded[acc.String()] = true
 	}
-	if m.modal.ConflictViewH > 0 {
+	treeH := m.modal.ConflictTreeH
+	if treeH <= 0 {
+		treeH = m.modal.ConflictViewH
+	}
+	if treeH > 0 {
 		rows := buildConflictTreeRows(m.modal.Conflicts, m.modal.ConflictTreeExpanded)
 		for ri, r := range rows {
 			if !r.IsDir && r.ConflictIdx == idx {
 				if ri < m.modal.ConflictTreeOffset {
-					m.modal.ConflictTreeOffset = ri
-				} else if ri >= m.modal.ConflictTreeOffset+m.modal.ConflictViewH {
-					m.modal.ConflictTreeOffset = ri - m.modal.ConflictViewH + 1
+					off := ri
+					for off > 0 && rows[off-1].IsDir && (ri-off+1) < treeH {
+						off--
+					}
+					m.modal.ConflictTreeOffset = off
+				} else if ri >= m.modal.ConflictTreeOffset+treeH {
+					m.modal.ConflictTreeOffset = ri - treeH + 1
 				}
 				break
 			}
@@ -9884,8 +10703,81 @@ func (m *App) stepConflictFile(delta int) {
 	m.selectConflictFile(next)
 }
 
+func (m *App) captureConflictSnapshot() *conflictModalSnapshot {
+	snap := &conflictModalSnapshot{
+		Files:        append([]git.ConflictFile(nil), m.modal.Conflicts...),
+		Staged:       append([]string(nil), m.modal.ConflictStaged...),
+		Cursor:       m.modal.ConflictCursor,
+		Focus:        m.modal.ConflictFocus,
+		Scroll:       m.modal.ConflictScroll,
+		TreeOffset:   m.modal.ConflictTreeOffset,
+		StagedOffset: m.modal.ConflictStagedOffset,
+		HunkChoices:  append([]git.ConflictHunkChoice(nil), m.modal.ConflictHunkChoices...),
+	}
+	if len(m.modal.ConflictTrackedPaths) > 0 {
+		snap.TrackedPaths = make(map[string]bool, len(m.modal.ConflictTrackedPaths))
+		for k, v := range m.modal.ConflictTrackedPaths {
+			snap.TrackedPaths[k] = v
+		}
+	}
+	if len(m.modal.ConflictTreeExpanded) > 0 {
+		snap.TreeExpanded = make(map[string]bool, len(m.modal.ConflictTreeExpanded))
+		for k, v := range m.modal.ConflictTreeExpanded {
+			snap.TreeExpanded[k] = v
+		}
+	}
+	if len(m.modal.ConflictStagedExpanded) > 0 {
+		snap.StagedExpanded = make(map[string]bool, len(m.modal.ConflictStagedExpanded))
+		for k, v := range m.modal.ConflictStagedExpanded {
+			snap.StagedExpanded[k] = v
+		}
+	}
+	return snap
+}
+
+func (m *App) applyConflictSnapshot(snap *conflictModalSnapshot) {
+	m.modal.Kind = ModalMergeConflict
+	m.modal.Conflicts = append([]git.ConflictFile(nil), snap.Files...)
+	m.modal.ConflictTrackedPaths = make(map[string]bool, len(snap.TrackedPaths))
+	for k, v := range snap.TrackedPaths {
+		m.modal.ConflictTrackedPaths[k] = v
+	}
+	m.modal.ConflictStaged = mergeStagedList(snap.Staged, m.modal.ConflictTrackedPaths, snap.Files)
+	if len(m.modal.Conflicts) > 0 {
+		m.modal.ConflictCursor = clamp(snap.Cursor, 0, len(m.modal.Conflicts)-1)
+	} else {
+		m.modal.ConflictCursor = 0
+	}
+	m.modal.ConflictFocus = clamp(snap.Focus, 0, 1)
+	m.modal.ConflictScroll = max(0, snap.Scroll)
+	m.modal.ConflictTreeOffset = max(0, snap.TreeOffset)
+	m.modal.ConflictStagedOffset = max(0, snap.StagedOffset)
+	m.modal.ConflictTreeExpanded = make(map[string]bool, len(snap.TreeExpanded))
+	for k, v := range snap.TreeExpanded {
+		m.modal.ConflictTreeExpanded[k] = v
+	}
+	m.modal.ConflictStagedExpanded = make(map[string]bool, len(snap.StagedExpanded))
+	for k, v := range snap.StagedExpanded {
+		m.modal.ConflictStagedExpanded[k] = v
+	}
+	if len(snap.HunkChoices) > 0 {
+		m.modal.ConflictHunkChoices = append([]git.ConflictHunkChoice(nil), snap.HunkChoices...)
+	} else {
+		m.initConflictHunkChoices()
+	}
+}
+
+func (m *App) restoreConflictModal(snap *conflictModalSnapshot) {
+	if snap == nil {
+		m.closeModal()
+		return
+	}
+	m.closeModal()
+	m.applyConflictSnapshot(snap)
+}
+
 func (m *App) openAbortMergeConfirm() {
-	files := append([]git.ConflictFile(nil), m.modal.Conflicts...)
+	snap := m.captureConflictSnapshot()
 	title := "Abort merge?"
 	msg := "Git will restore the pre-merge state and discard conflict resolutions made during this merge."
 	if m.tr.Lang == "ko" {
@@ -9893,7 +10785,59 @@ func (m *App) openAbortMergeConfirm() {
 		msg = "진행 중인 병합을 중단하고 충돌 이전 상태로 되돌릴까요?"
 	}
 	m.openConfirm(title, msg, true, "abort_merge", "", "", false, 0)
-	m.modal.Confirm.ConflictFiles = files
+	m.modal.Confirm.ConflictFiles = snap.Files
+	m.modal.Confirm.ConflictReturn = snap
+}
+
+func (m *App) openResolveConflictConfirm(mode string) {
+	if len(m.modal.Conflicts) == 0 {
+		return
+	}
+	idx := clamp(m.modal.ConflictCursor, 0, len(m.modal.Conflicts)-1)
+	f := m.modal.Conflicts[idx]
+	if f.Binary && mode == git.ResolveConflictBoth {
+		return
+	}
+	isKo := m.tr.Lang == "ko"
+	var title, msg string
+	switch mode {
+	case git.ResolveConflictOurs:
+		title = "Apply Current (HEAD)"
+		msg = fmt.Sprintf("Apply 'Current (HEAD)' to the entire %s and stage?", f.Path)
+		if isKo {
+			title = "현재 (HEAD) 적용"
+			msg = fmt.Sprintf("%s 파일 전체에 '현재 (HEAD)' 내용을 적용하고 스테이지할까요?", f.Path)
+		}
+	case git.ResolveConflictTheirs:
+		title = "Apply Incoming (Theirs)"
+		msg = fmt.Sprintf("Apply 'Incoming (Theirs)' to the entire %s and stage?", f.Path)
+		if isKo {
+			title = "수신 (Incoming) 적용"
+			msg = fmt.Sprintf("%s 파일 전체에 '수신 (Incoming)' 내용을 적용하고 스테이지할까요?", f.Path)
+		}
+	case git.ResolveConflictBoth:
+		title = "Apply Both"
+		msg = fmt.Sprintf("Apply both sides to the entire %s and stage?", f.Path)
+		if isKo {
+			title = "둘 다 적용"
+			msg = fmt.Sprintf("%s 파일 전체에 '둘 다' 내용을 적용하고 스테이지할까요?", f.Path)
+		}
+	default:
+		return
+	}
+	snap := m.captureConflictSnapshot()
+	m.openConfirm(title, msg, true, "resolve_conflict", f.Path, mode, false, idx)
+	m.modal.Confirm.ConflictFiles = snap.Files
+	m.modal.Confirm.ConflictReturn = snap
+}
+
+func loadConflictState(c *git.Client) ([]git.ConflictFile, []string, error) {
+	files, err := c.ConflictFiles()
+	if err != nil {
+		return files, nil, err
+	}
+	staged, stagedErr := c.StagedMergeFiles()
+	return files, staged, stagedErr
 }
 
 func (m *App) refreshConflictCmd() tea.Cmd {
@@ -9905,8 +10849,26 @@ func (m *App) refreshConflictCmd() tea.Cmd {
 	m.busy = true
 	m.busyAction = "refresh conflicts"
 	return func() tea.Msg {
-		files, err := c.ConflictFiles()
-		return mergeConflictRefreshMsg{repoPath: repo, files: files, err: err}
+		files, staged, err := loadConflictState(c)
+		return mergeConflictRefreshMsg{repoPath: repo, files: files, staged: staged, err: err}
+	}
+}
+
+func (m *App) reopenConflictFileCmd(path string) tea.Cmd {
+	if m.gitClient == nil || path == "" {
+		return nil
+	}
+	c := m.gitClient
+	repo := c.RepoPath
+	m.busy = true
+	m.busyAction = "reopen conflict"
+	return func() tea.Msg {
+		err := c.ReopenConflictFile(path)
+		files, staged, readErr := loadConflictState(c)
+		if err == nil {
+			err = readErr
+		}
+		return mergeConflictRefreshMsg{repoPath: repo, files: files, staged: staged, selectPath: path, err: err}
 	}
 }
 
@@ -9914,22 +10876,28 @@ func (m *App) resolveConflictCmd(mode string) tea.Cmd {
 	if m.gitClient == nil || len(m.modal.Conflicts) == 0 {
 		return nil
 	}
-	c := m.gitClient
-	repo := c.RepoPath
 	idx := clamp(m.modal.ConflictCursor, 0, len(m.modal.Conflicts)-1)
 	if m.modal.Conflicts[idx].Binary && mode == git.ResolveConflictBoth {
 		return nil
 	}
-	path := m.modal.Conflicts[idx].Path
+	return m.resolveConflictForPathCmd(m.modal.Conflicts[idx].Path, mode)
+}
+
+func (m *App) resolveConflictForPathCmd(path, mode string) tea.Cmd {
+	if m.gitClient == nil || path == "" {
+		return nil
+	}
+	c := m.gitClient
+	repo := c.RepoPath
 	m.busy = true
 	m.busyAction = "resolve conflict"
 	return func() tea.Msg {
 		err := c.ResolveConflict(path, mode)
-		files, readErr := c.ConflictFiles()
+		files, staged, readErr := loadConflictState(c)
 		if err == nil {
 			err = readErr
 		}
-		return mergeConflictRefreshMsg{repoPath: repo, files: files, err: err}
+		return mergeConflictRefreshMsg{repoPath: repo, files: files, staged: staged, err: err}
 	}
 }
 
@@ -9996,16 +10964,40 @@ func (m *App) stageConflictCmd() tea.Cmd {
 	}
 	c := m.gitClient
 	repo := c.RepoPath
-	path := m.modal.Conflicts[clamp(m.modal.ConflictCursor, 0, len(m.modal.Conflicts)-1)].Path
+	f := m.modal.Conflicts[clamp(m.modal.ConflictCursor, 0, len(m.modal.Conflicts)-1)]
+	path := f.Path
+	choices := m.modal.ConflictHunkChoices
+	chosenCount := countChosenConflictHunks(choices)
+	if !f.Binary && len(choices) > 0 && chosenCount > 0 {
+		if chosenCount < len(choices) {
+			if m.tr.Lang == "ko" {
+				m.statusErr = fmt.Sprintf("남은 충돌 블록을 선택하세요 (%d/%d)", chosenCount, len(choices))
+			} else {
+				m.statusErr = fmt.Sprintf("Select remaining conflict hunks (%d/%d)", chosenCount, len(choices))
+			}
+			return nil
+		}
+		choicesCopy := append([]git.ConflictHunkChoice(nil), choices...)
+		m.busy = true
+		m.busyAction = "stage conflict"
+		return func() tea.Msg {
+			err := c.ResolveConflictWithHunkChoices(path, choicesCopy)
+			files, staged, readErr := loadConflictState(c)
+			if err == nil {
+				err = readErr
+			}
+			return mergeConflictRefreshMsg{repoPath: repo, files: files, staged: staged, err: err}
+		}
+	}
 	m.busy = true
 	m.busyAction = "stage conflict"
 	return func() tea.Msg {
 		err := c.StageFile(path)
-		files, readErr := c.ConflictFiles()
+		files, staged, readErr := loadConflictState(c)
 		if err == nil {
 			err = readErr
 		}
-		return mergeConflictRefreshMsg{repoPath: repo, files: files, err: err}
+		return mergeConflictRefreshMsg{repoPath: repo, files: files, staged: staged, err: err}
 	}
 }
 
@@ -10020,9 +11012,9 @@ func (m *App) completeMergeCmd() tea.Cmd {
 	return func() tea.Msg {
 		err := c.CompleteMerge()
 		if err != nil {
-			files, _ := c.ConflictFiles()
+			files, staged, _ := loadConflictState(c)
 			if len(files) > 0 {
-				return mergeConflictRefreshMsg{repoPath: repo, files: files, err: err}
+				return mergeConflictRefreshMsg{repoPath: repo, files: files, staged: staged, err: err}
 			}
 		}
 		return gitOpDoneMsg{repoPath: repo, action: "Merge", message: "Merge completed", err: err, reload: true}
@@ -10055,10 +11047,10 @@ func (m *App) openConflictFileCmd() tea.Cmd {
 		if err != nil {
 			return gitOpDoneMsg{repoPath: repo, action: "Open conflict file", err: err}
 		}
-		if err := openLocalFileDefault(abs); err != nil {
+		if err := openLocalFileInEditor(abs); err != nil {
 			return gitOpDoneMsg{repoPath: repo, action: "Open conflict file", err: err}
 		}
-		return nil
+		return gitOpDoneMsg{repoPath: repo, action: "Open conflict file", message: fmt.Sprintf("Opened %s in editor", f.Path), reload: false}
 	}
 }
 
@@ -10462,6 +11454,7 @@ func (m *App) View() (out string) {
 	activeSt := surfaceStyle(ColorBorderActive, ColorBg)
 
 	vFrame := borderSt.Render("│")
+	m.toolbar.ShowUpdateBadge = m.shouldShowUpdateBadge()
 	toolbarStr := vFrame + m.renderToolbar(innerW) + vFrame
 
 	topBorder := borderSt.Render("╭" + strings.Repeat("─", max(0, innerW)) + "╮")
@@ -11428,6 +12421,15 @@ func (m *App) computeImmediateHoverTooltip(mouseX, mouseY, sidebarW, mainW, righ
 			Text:   m.tooltipTextForAction("open_sparklegit_gh"),
 		}
 	}
+	if m.updateCompleted && m.restartChipX1 >= 0 && mouseY == m.restartChipY &&
+		mouseX >= m.restartChipX1 && mouseX < m.restartChipX2 {
+		return tooltipState{
+			Active: true,
+			X:      mouseX,
+			Y:      max(0, mouseY-1),
+			Text:   m.tr.TooltipRestart,
+		}
+	}
 	if m.isTabBarVisible() && (mouseY == 3 || mouseY == 4) {
 		if id := m.toolbar.hitTab(mouseX - 1); id == "tab:add" || strings.HasPrefix(id, "tab_close:") {
 			return makeTip(m.tooltipTextForAction(id))
@@ -11926,23 +12928,46 @@ func (m *App) renderFloatingToastOverlay(bgView string) string {
 	return out
 }
 
+func (m *App) renderRestartChip() string {
+	if !m.updateCompleted {
+		return ""
+	}
+	return renderToolbarPill("↻", m.tr.BtnRestart, ColorSelectionFg, true)
+}
+
+func (m *App) restartChipReserveWidth(width int) int {
+	if !m.updateCompleted {
+		return 0
+	}
+	cw := lipgloss.Width(m.renderRestartChip())
+	if cw <= 0 || width < cw+8 {
+		return 0
+	}
+	return cw + 2
+}
+
 func (m *App) renderStatusBar(width int) string {
 	baseMeta := m.renderFooterMeta()
 	if baseMeta == "" {
 		return m.formatStatusBar(width, " ● ", "© 2026 Lawnect Inc. ")
 	}
 	withBrand := strings.TrimRight(baseMeta, " ") + " · © 2026 Lawnect Inc. "
-	left := m.renderStatusBarLeft(width, " ● ")
-	if lipgloss.Width(left)+2+lipgloss.Width(withBrand) <= width {
+	reserveRight := m.restartChipReserveWidth(width)
+	left := m.renderStatusBarLeftReserved(width, " ● ", reserveRight)
+	if lipgloss.Width(left)+2+lipgloss.Width(withBrand)+reserveRight <= width {
 		return m.formatStatusBar(width, " ● ", withBrand)
 	}
 	return m.formatStatusBar(width, " ● ", baseMeta)
 }
 
 func (m *App) renderStatusBarLeft(width int, okPrefix string) string {
+	return m.renderStatusBarLeftReserved(width, okPrefix, 0)
+}
+
+func (m *App) renderStatusBarLeftReserved(width int, okPrefix string, reserveRight int) string {
 	m.toolbar.StatusBrandX1 = -1
 	m.toolbar.StatusBrandX2 = -1
-	maxLeft := max(1, width-2)
+	maxLeft := max(1, width-2-max(0, reserveRight))
 
 	brandPrefix := ""
 	brandW := 0
@@ -11982,19 +13007,68 @@ func (m *App) renderStatusBarLeft(width int, okPrefix string) string {
 }
 
 func (m *App) formatStatusBar(width int, okPrefix, rightMeta string) string {
+	m.restartChipX1 = -1
+	m.restartChipX2 = -1
+	m.restartChipY = -1
 	if width <= 0 {
 		return ""
 	}
-	left := m.renderStatusBarLeft(width, okPrefix)
 
-	meta := ""
-	if rightMeta != "" {
-		maxMeta := max(0, width-lipgloss.Width(left)-2)
-		if maxMeta >= 8 {
-			meta = surfaceStyle(ColorTextDim, ColorBg).Render(truncateText(rightMeta, maxMeta))
+	chip := ""
+	chipW := 0
+	reserveRight := 0
+	if m.updateCompleted {
+		candidate := m.renderRestartChip()
+		cw := lipgloss.Width(candidate)
+		if cw > 0 && width >= cw+8 {
+			chip = candidate
+			chipW = cw
+			reserveRight = cw + 2
 		}
 	}
-	gap := width - lipgloss.Width(left) - lipgloss.Width(meta)
+
+	left := m.renderStatusBarLeftReserved(width, okPrefix, reserveRight)
+	leftW := lipgloss.Width(left)
+
+	meta := ""
+	metaW := 0
+	if rightMeta != "" {
+		trimmedMeta := rightMeta
+		if chip != "" {
+			trimmedMeta = strings.TrimRight(rightMeta, " ") + " "
+		}
+		maxMeta := max(0, width-leftW-2-reserveRight)
+		if maxMeta >= 8 {
+			meta = surfaceStyle(ColorTextDim, ColorBg).Render(truncateText(trimmedMeta, maxMeta))
+			metaW = lipgloss.Width(meta)
+		}
+	}
+
+	if chip != "" {
+		trailing := surfaceStyle(ColorTextDim, ColorBg).Render(" ")
+		rightSuffix := meta + chip + trailing
+		rightW := metaW + chipW + 1
+		gap := width - leftW - rightW
+		if gap < 1 {
+			meta = ""
+			metaW = 0
+			rightSuffix = chip + trailing
+			rightW = chipW + 1
+			gap = max(1, width-leftW-rightW)
+		}
+		chipX1 := leftW + gap + metaW
+		m.restartChipX1 = chipX1
+		m.restartChipX2 = chipX1 + chipW
+		if m.height > 0 {
+			m.restartChipY = m.height - 1
+		} else {
+			m.restartChipY = 0
+		}
+		bar := left + surfaceStyle(ColorTextMuted, ColorBg).Render(strings.Repeat(" ", gap)) + rightSuffix
+		return padSurface(bar, width, ColorBg)
+	}
+
+	gap := width - leftW - metaW
 	var bar string
 	if meta == "" || gap < 2 {
 		bar = padSurface(left, width, ColorBg)

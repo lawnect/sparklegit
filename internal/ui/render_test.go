@@ -29,6 +29,7 @@ import (
 	"github.com/papership/sparklegit/internal/config"
 	"github.com/papership/sparklegit/internal/git"
 	"github.com/papership/sparklegit/internal/github"
+	"github.com/papership/sparklegit/internal/update"
 )
 
 func makeTestApp() *App {
@@ -1025,20 +1026,28 @@ func TestScroll20kCommitsFast(t *testing.T) {
 	}
 	elapsed := time.Since(start)
 	t.Logf("20,000 commits: 50 wheel scrolls + 50 full View() renders took %v (avg %v/frame)", elapsed, elapsed/50)
-	budget := 200 * time.Millisecond
-	if raceDetectorEnabled {
-		budget = 1000 * time.Millisecond
-	}
+	budget := perfBudget()
 	if elapsed >= budget {
 		t.Fatalf("scrolling 20k commits was too slow: %v (want < %v)", elapsed, budget)
 	}
 }
 
-func TestPerfAllPanesFast(t *testing.T) {
+// perfBudget returns the time budget for 50-frame render perf tests.
+// Shared CI runners are noisy and several times slower than a dev machine,
+// so the budget is relaxed when the CI environment variable is set.
+func perfBudget() time.Duration {
 	budget := 200 * time.Millisecond
 	if raceDetectorEnabled {
 		budget = 1000 * time.Millisecond
 	}
+	if os.Getenv("CI") != "" {
+		budget *= 3
+	}
+	return budget
+}
+
+func TestPerfAllPanesFast(t *testing.T) {
+	budget := perfBudget()
 
 	app := makeTestApp()
 	app.Update(tea.WindowSizeMsg{Width: 160, Height: 48})
@@ -3906,7 +3915,7 @@ func TestWelcomeAndSettingsTelemetryOptOut(t *testing.T) {
 	koWelcome := app.View()
 	assertNoMissingBg(t, "WelcomeTelemetryEnabledKO", koWelcome)
 	koStripped := ansi.Strip(koWelcome)
-	if !strings.Contains(koStripped, "익명 이용 통계 ☑") {
+	if !strings.Contains(koStripped, "익명 이용 통계 ■") {
 		t.Fatalf("expected Korean enabled telemetry checkbox on welcome screen:\n%s", koStripped)
 	}
 
@@ -3935,7 +3944,7 @@ func TestWelcomeAndSettingsTelemetryOptOut(t *testing.T) {
 	koDisabledWelcome := app.View()
 	assertNoMissingBg(t, "WelcomeTelemetryDisabledKO", koDisabledWelcome)
 	koDisabledStripped := ansi.Strip(koDisabledWelcome)
-	if !strings.Contains(koDisabledStripped, "익명 이용 통계 ☐") {
+	if !strings.Contains(koDisabledStripped, "익명 이용 통계 □") {
 		t.Fatalf("expected Korean disabled telemetry checkbox on welcome screen:\n%s", koDisabledStripped)
 	}
 
@@ -3957,7 +3966,7 @@ func TestWelcomeAndSettingsTelemetryOptOut(t *testing.T) {
 	enWelcome := app.View()
 	assertNoMissingBg(t, "WelcomeTelemetryEnabledEN", enWelcome)
 	enStripped := ansi.Strip(enWelcome)
-	if !strings.Contains(enStripped, "Anonymous usage stats ☑") {
+	if !strings.Contains(enStripped, "Anonymous usage stats ■") {
 		t.Fatalf("expected English enabled telemetry checkbox on welcome screen:\n%s", enStripped)
 	}
 	telHit = findTelemetryHit()
@@ -3972,7 +3981,7 @@ func TestWelcomeAndSettingsTelemetryOptOut(t *testing.T) {
 		t.Fatalf("unexpected English disable statusMsg: %q", app.statusMsg)
 	}
 	enDisabledStripped := ansi.Strip(app.View())
-	if !strings.Contains(enDisabledStripped, "Anonymous usage stats ☐") {
+	if !strings.Contains(enDisabledStripped, "Anonymous usage stats □") {
 		t.Fatalf("expected English disabled telemetry checkbox on welcome screen:\n%s", enDisabledStripped)
 	}
 	telHit = findTelemetryHit()
@@ -4983,10 +4992,15 @@ func TestPullConflictResultOpensMergeResolutionScreen(t *testing.T) {
 	for _, want := range []string{
 		"병합 충돌 (2개 파일)", "src/main.go", "충돌 파일", "현재 · HEAD", "수신 · Incoming",
 		"충돌 #1", "localA", "remoteA", "← 이전", "다음 →", "Assistant로 해결",
-		"현재 적용", "수신 적용", "둘 다", "편집기", "스테이지", "병합 중단", "병합 완료", "새로고침",
+		"둘 다 적용", "편집기", "스테이지", "병합 중단", "병합 완료", "새로고침",
 	} {
 		if !strings.Contains(koPlain, want) {
 			t.Fatalf("expected %q in Korean conflict view:\n%s", want, koPlain)
+		}
+	}
+	for _, unwanted := range []string{"현재 적용", "수신 적용"} {
+		if strings.Contains(koPlain, unwanted) {
+			t.Fatalf("did not expect %q in Korean text conflict footer:\n%s", unwanted, koPlain)
 		}
 	}
 	if strings.Contains(koPlain, "baseLine") {
@@ -5021,7 +5035,10 @@ func TestPullConflictResultOpensMergeResolutionScreen(t *testing.T) {
 	app.handleModalAction("conflict:dir:src")
 	_ = app.View()
 
-	// 3. Prev/Next file switching & diff scrolling
+	// 3. Prev/Next file switching & diff scrolling (defaults to file tree focus = 0)
+	if app.modal.ConflictFocus != 0 {
+		t.Fatalf("expected initial ConflictFocus=0, got %d", app.modal.ConflictFocus)
+	}
 	app.handleModalKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}})
 	if app.modal.ConflictCursor != 1 {
 		t.Fatalf("expected ']' to switch to file 1, got %d", app.modal.ConflictCursor)
@@ -5030,6 +5047,10 @@ func TestPullConflictResultOpensMergeResolutionScreen(t *testing.T) {
 	if app.modal.ConflictCursor != 0 {
 		t.Fatalf("expected '[' to switch back to file 0, got %d", app.modal.ConflictCursor)
 	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyTab})
+	if app.modal.ConflictFocus != 1 {
+		t.Fatalf("expected Tab to switch focus to diff pane (1), got %d", app.modal.ConflictFocus)
+	}
 	app.handleModalKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	if app.modal.ConflictScroll != 1 {
 		t.Fatalf("expected 'j' to scroll diff down to 1, got %d", app.modal.ConflictScroll)
@@ -5037,6 +5058,10 @@ func TestPullConflictResultOpensMergeResolutionScreen(t *testing.T) {
 	app.handleModalKey(tea.KeyMsg{Type: tea.KeyPgDown})
 	if app.modal.ConflictScroll <= 1 {
 		t.Fatalf("expected PgDown to advance diff scroll, got %d", app.modal.ConflictScroll)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyShiftTab})
+	if app.modal.ConflictFocus != 0 {
+		t.Fatalf("expected Shift+Tab to return focus to file tree pane (0), got %d", app.modal.ConflictFocus)
 	}
 
 	// Mouse wheel over tree scrolls tree; over diff scrolls diff
@@ -5058,20 +5083,102 @@ func TestPullConflictResultOpensMergeResolutionScreen(t *testing.T) {
 	}
 
 	app.SetLanguage("en")
+	app.modal.ConflictScroll = 0
 	enPlain := assertNoWidthOverflow("en_conflict", app.View())
 	for _, want := range []string{
 		"Merge Conflicts (2 files)", "Conflicted Files", "Current · HEAD", "Incoming · Theirs",
-		"Conflict #1", "Fix with Assistant", "Ours", "Theirs", "Both", "Editor", "Stage", "Abort", "Complete", "Refresh",
+		"Conflict #1", "Fix with Assistant", "Apply Both", "Editor", "Stage", "Abort", "Complete", "Refresh",
 	} {
 		if !strings.Contains(enPlain, want) {
 			t.Fatalf("expected %q in English conflict view:\n%s", want, enPlain)
 		}
+	}
+	if strings.Contains(enPlain, "Ours") {
+		t.Fatalf("did not expect \"Ours\" button in English text conflict footer:\n%s", enPlain)
 	}
 	app.handleModalAction("conflict:abort")
 	if app.modal.Kind != ModalConfirm || app.modal.Confirm.Title != "Abort merge?" {
 		t.Fatalf("expected English abort confirmation, got kind=%v title=%q", app.modal.Kind, app.modal.Confirm.Title)
 	}
 	app.handleModalAction("confirm:cancel")
+
+	// 4b. Whole-file apply confirmation dialogs (ours / theirs / both) & cancel preserves same file
+	app.selectConflictFile(1)
+	app.modal.ConflictFocus = 1
+	app.SetLanguage("ko")
+	if cmd := app.handleModalAction("conflict:ours"); cmd != nil {
+		t.Fatalf("expected conflict:ours to open confirmation without immediate command")
+	}
+	if app.modal.Kind != ModalConfirm || app.modal.Confirm.Action != "resolve_conflict" ||
+		app.modal.Confirm.Message != "pkg/util.go 파일 전체에 '현재 (HEAD)' 내용을 적용하고 스테이지할까요?" {
+		t.Fatalf("unexpected Korean ours confirm state: kind=%v confirm=%+v", app.modal.Kind, app.modal.Confirm)
+	}
+	app.handleModalAction("confirm:cancel")
+	if app.modal.Kind != ModalMergeConflict || app.modal.ConflictCursor != 1 || app.modal.ConflictFocus != 1 {
+		t.Fatalf("expected cancel to return to same file & focus, got kind=%v cursor=%d focus=%d", app.modal.Kind, app.modal.ConflictCursor, app.modal.ConflictFocus)
+	}
+
+	app.handleModalAction("conflict:theirs")
+	if app.modal.Kind != ModalConfirm ||
+		app.modal.Confirm.Message != "pkg/util.go 파일 전체에 '수신 (Incoming)' 내용을 적용하고 스테이지할까요?" {
+		t.Fatalf("unexpected Korean theirs confirm state: kind=%v confirm=%+v", app.modal.Kind, app.modal.Confirm)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.modal.Kind != ModalMergeConflict || app.modal.ConflictCursor != 1 {
+		t.Fatalf("expected Esc to return to same file, got kind=%v cursor=%d", app.modal.Kind, app.modal.ConflictCursor)
+	}
+
+	app.handleModalAction("conflict:both")
+	if app.modal.Kind != ModalConfirm ||
+		app.modal.Confirm.Message != "pkg/util.go 파일 전체에 '둘 다' 내용을 적용하고 스테이지할까요?" {
+		t.Fatalf("unexpected Korean both confirm state: kind=%v confirm=%+v", app.modal.Kind, app.modal.Confirm)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	if app.modal.Kind != ModalMergeConflict || app.modal.ConflictCursor != 1 {
+		t.Fatalf("expected 'n' to return to same file, got kind=%v cursor=%d", app.modal.Kind, app.modal.ConflictCursor)
+	}
+
+	app.SetLanguage("en")
+	for _, tc := range []struct {
+		id   string
+		want string
+	}{
+		{"conflict:ours", "Apply 'Current (HEAD)' to the entire pkg/util.go and stage?"},
+		{"conflict:theirs", "Apply 'Incoming (Theirs)' to the entire pkg/util.go and stage?"},
+		{"conflict:both", "Apply both sides to the entire pkg/util.go and stage?"},
+	} {
+		app.handleModalAction(tc.id)
+		if app.modal.Kind != ModalConfirm || app.modal.Confirm.Message != tc.want {
+			t.Fatalf("%s: expected message %q, got kind=%v msg=%q", tc.id, tc.want, app.modal.Kind, app.modal.Confirm.Message)
+		}
+		app.handleModalAction("confirm:cancel")
+	}
+	app.selectConflictFile(0)
+	app.modal.ConflictFocus = 0
+
+	// 4c. Binary conflict footer keeps [현재 적용 | 수신 적용] / [Ours | Theirs] without Apply Both
+	app.openConflictModal([]git.ConflictFile{{Path: "assets/logo.bin", Binary: true}})
+	app.SetLanguage("ko")
+	binKo := assertNoWidthOverflow("ko_binary_conflict", app.View())
+	for _, want := range []string{"현재 적용", "수신 적용"} {
+		if !strings.Contains(binKo, want) {
+			t.Fatalf("expected %q in Korean binary conflict footer:\n%s", want, binKo)
+		}
+	}
+	if strings.Contains(binKo, "둘 다 적용") {
+		t.Fatalf("did not expect \"둘 다 적용\" in Korean binary conflict footer:\n%s", binKo)
+	}
+	app.SetLanguage("en")
+	binEn := assertNoWidthOverflow("en_binary_conflict", app.View())
+	for _, want := range []string{"Ours", "Theirs"} {
+		if !strings.Contains(binEn, want) {
+			t.Fatalf("expected %q in English binary conflict footer:\n%s", want, binEn)
+		}
+	}
+	if strings.Contains(binEn, "Apply Both") {
+		t.Fatalf("did not expect \"Apply Both\" in English binary conflict footer:\n%s", binEn)
+	}
+	app.openConflictModal(conflicts)
 
 	// 5. Fix with Assistant button opens AI chat and hides when AI disabled
 	app.handleModalAction("conflict:fix_ai")
@@ -5131,14 +5238,24 @@ func TestPullConflictResultOpensMergeResolutionScreen(t *testing.T) {
 		t.Fatalf("expected 1 real conflict file, got %v err=%v", realFiles, err)
 	}
 	realApp.openConflictModal(realFiles)
-	resolveCmd := realApp.handleModalAction("conflict:ours")
+	if cmd := realApp.handleModalAction("conflict:ours"); cmd != nil {
+		t.Fatal("expected conflict:ours to open confirmation modal before resolving")
+	}
+	if realApp.modal.Kind != ModalConfirm || realApp.modal.Confirm.Action != "resolve_conflict" {
+		t.Fatalf("expected ModalConfirm for resolve_conflict, got kind=%v confirm=%+v", realApp.modal.Kind, realApp.modal.Confirm)
+	}
+	resolveCmd := realApp.handleModalAction("confirm:confirm")
 	if resolveCmd == nil {
-		t.Fatal("expected resolveConflictCmd")
+		t.Fatal("expected resolveConflictCmd after confirming")
 	}
 	resolveMsg := resolveCmd()
 	realApp.Update(resolveMsg)
-	if len(realApp.modal.Conflicts) != 0 {
-		t.Fatalf("expected 0 remaining conflicts after conflict:ours, got %+v", realApp.modal.Conflicts)
+	if realApp.modal.Kind != ModalMergeConflict || len(realApp.modal.Conflicts) != 0 {
+		t.Fatalf("expected ModalMergeConflict with 0 remaining conflicts after confirming conflict:ours, got kind=%v files=%+v", realApp.modal.Kind, realApp.modal.Conflicts)
+	}
+	// Keyboard shortcut '1'/'2'/'3' still resolves directly when conflicts exist (smoke check on '1' with empty conflicts is safe no-op).
+	if _, keyCmd := realApp.handleModalKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}}); keyCmd != nil {
+		t.Fatalf("expected '1' with 0 remaining conflicts to be no-op")
 	}
 	gotContent, err := os.ReadFile(filepath.Join(repoDir, "app.go"))
 	if err != nil {
@@ -5155,5 +5272,594 @@ func TestPullConflictResultOpensMergeResolutionScreen(t *testing.T) {
 	realApp.Update(completeMsg)
 	if realApp.modal.Kind != ModalNone {
 		t.Fatalf("expected conflict modal to close after completeMerge, got %v (err=%q)", realApp.modal.Kind, realApp.statusErr)
+	}
+}
+
+func TestUpdateBadgeAndSettingsAutoUpdateToggle(t *testing.T) {
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prevProfile)
+	prevMode := TransparentMode
+	defer func() { TransparentMode = prevMode }()
+
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	app := makeTestApp()
+	app.SetTransparent(false)
+	if !app.SetTheme("sparkle-light") {
+		t.Fatalf("failed to apply sparkle-light theme")
+	}
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	app.welcome.Active = false
+
+	// 1. Initially no update badge is rendered on the Settings button.
+	toolbarWithout := ansi.Strip(app.renderToolbar(138))
+	if !strings.Contains(toolbarWithout, "⚙ 설정") || strings.Contains(toolbarWithout, "설정 N") {
+		t.Fatalf("expected clean Settings button without N badge, got %q", toolbarWithout)
+	}
+
+	// 2. Receiving updateCheckResultMsg enables the red N badge on the toolbar.
+	app.Update(updateCheckResultMsg{
+		result: update.Result{
+			LatestVersion: "v0.0.9",
+			ReleaseURL:    "https://github.com/lawnect/sparklegit/releases/tag/v0.0.9",
+			Available:     true,
+		},
+	})
+	if !app.toolbar.ShowUpdateBadge {
+		t.Fatalf("expected app.toolbar.ShowUpdateBadge = true after updateCheckResultMsg")
+	}
+
+	fullViewKO := app.View()
+	assertNoMissingBg(t, "ToolbarWithUpdateBadgeKO", fullViewKO)
+	toolbarLineKO := ansi.Strip(strings.Split(fullViewKO, "\n")[1])
+	if !strings.Contains(toolbarLineKO, "⚙ 설정 N") {
+		t.Fatalf("expected '⚙ 설정 N' in Korean toolbar, got %q", toolbarLineKO)
+	}
+
+	// Verify hit region width matches rendered settings pill width (including " N").
+	var settingsHit *hitRegion
+	for i := range app.toolbar.ToolbarHits {
+		if app.toolbar.ToolbarHits[i].ID == "settings" {
+			settingsHit = &app.toolbar.ToolbarHits[i]
+			break
+		}
+	}
+	if settingsHit == nil {
+		t.Fatalf("expected settings hit region in toolbar")
+	}
+	wantPillW := lipgloss.Width(" ⚙ 설정 N ")
+	if gotW := settingsHit.X2 - settingsHit.X1; gotW != wantPillW {
+		t.Fatalf("settings hit width = %d, want %d", gotW, wantPillW)
+	}
+
+	// Switch to English and check Settings button + ModalSettings update item.
+	app.SetLanguage("en")
+	fullViewEN := app.View()
+	assertNoMissingBg(t, "ToolbarWithUpdateBadgeEN", fullViewEN)
+	toolbarLineEN := ansi.Strip(strings.Split(fullViewEN, "\n")[1])
+	if !strings.Contains(toolbarLineEN, "⚙ Settings N") {
+		t.Fatalf("expected '⚙ Settings N' in English toolbar, got %q", toolbarLineEN)
+	}
+
+	app.openSettingsModal()
+	settingsViewEN := app.View()
+	assertNoMissingBg(t, "ModalSettingsWithUpdateEN", settingsViewEN)
+	settingsPlainEN := ansi.Strip(settingsViewEN)
+	if !strings.Contains(settingsPlainEN, "Update available: v0.0.9") {
+		t.Fatalf("expected update item in ModalSettings:\n%s", settingsPlainEN)
+	}
+	if !strings.Contains(settingsPlainEN, "Auto-check Updates") {
+		t.Fatalf("expected Auto-check Updates row in ModalSettings:\n%s", settingsPlainEN)
+	}
+
+	// 3. Click Auto-check Updates row -> disables config, hides N badge and update item immediately.
+	ids := app.settingsRowIDs()
+	autoIdx := -1
+	for i, id := range ids {
+		if id == settingsRowAutoUpdate {
+			autoIdx = i
+			break
+		}
+	}
+	if autoIdx < 0 {
+		t.Fatalf("expected settingsRowAutoUpdate in settingsRowIDs()")
+	}
+	wantHitID := fmt.Sprintf("settings:item:%d", autoIdx)
+	var autoHit *modalHit
+	for i := range app.modal.RelHits {
+		if app.modal.RelHits[i].ID == wantHitID {
+			autoHit = &app.modal.RelHits[i]
+			break
+		}
+	}
+	if autoHit == nil {
+		t.Fatalf("expected %s hit in ModalSettings, got %+v", wantHitID, app.modal.RelHits)
+	}
+	app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + autoHit.X1 + 1,
+		Y:      app.modal.ContentY + autoHit.Y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	if app.cfg.IsAutoUpdateCheckEnabled() {
+		t.Fatalf("expected AutoUpdateCheck to be disabled after clicking Auto-check Updates")
+	}
+	if app.toolbar.ShowUpdateBadge {
+		t.Fatalf("expected toolbar.ShowUpdateBadge = false after disabling AutoUpdateCheck")
+	}
+	afterDisableView := app.View()
+	assertNoMissingBg(t, "ModalSettingsAutoUpdateDisabled", afterDisableView)
+	afterDisableLines := strings.Split(ansi.Strip(afterDisableView), "\n")
+	if strings.Contains(afterDisableLines[1], "Settings N") {
+		t.Fatalf("expected N badge removed from toolbar immediately, got %q", afterDisableLines[1])
+	}
+	if strings.Contains(ansi.Strip(afterDisableView), "Update available: v0.0.9") {
+		t.Fatalf("expected update item hidden after disabling AutoUpdateCheck:\n%s", ansi.Strip(afterDisableView))
+	}
+
+	// 4. Re-enabling Auto-check Updates restores N badge immediately and dispatches checkUpdateCmd.
+	prevClient := update.HTTPClient
+	update.HTTPClient = &http.Client{
+		Transport: telemetryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"tag_name":"v9.9.9","html_url":"https://github.com/lawnect/sparklegit/releases/tag/v9.9.9"}`)),
+			}, nil
+		}),
+	}
+	defer func() { update.HTTPClient = prevClient }()
+	prevURL := update.LatestReleaseURL
+	update.LatestReleaseURL = "https://example.invalid/releases/latest"
+	defer func() { update.LatestReleaseURL = prevURL }()
+
+	_, cmd := app.Update(tea.KeyMsg{Type: tea.KeySpace})
+	if !app.cfg.IsAutoUpdateCheckEnabled() {
+		t.Fatalf("expected Space key to re-enable AutoUpdateCheck")
+	}
+	if !app.toolbar.ShowUpdateBadge {
+		t.Fatalf("expected toolbar.ShowUpdateBadge = true immediately when re-enabled with known update")
+	}
+	if cmd == nil {
+		t.Fatalf("expected re-enabling AutoUpdateCheck to trigger checkUpdateCmd")
+	}
+	// Run checkUpdateCmd (ignoring statusClearMsg batch if any) and feed result back.
+	msg := cmd()
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		for _, sub := range batch {
+			if sub != nil {
+				if subMsg := sub(); subMsg != nil {
+					if _, isStatus := subMsg.(statusClearMsg); !isStatus {
+						app.Update(subMsg)
+					}
+				}
+			}
+		}
+	} else if msg != nil {
+		app.Update(msg)
+	}
+	if app.latestVersion != "v9.9.9" || !app.shouldShowUpdateBadge() {
+		t.Fatalf("expected latestVersion v9.9.9 after re-check, got %q (badge=%v)", app.latestVersion, app.shouldShowUpdateBadge())
+	}
+}
+
+func TestMergeConflictModalPaneFocusAndNavigation(t *testing.T) {
+	app := makeTestApp()
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+	app.SetLanguage("en")
+
+	var manyConflicts []git.ConflictFile
+	for i := 0; i < 20; i++ {
+		var body []string
+		body = append(body, "<<<<<<< HEAD", fmt.Sprintf("oursFile%02d", i), "=======", fmt.Sprintf("theirsFile%02d", i), ">>>>>>> origin/main")
+		for ln := 1; ln <= 30; ln++ {
+			body = append(body, fmt.Sprintf("ctx_%02d_%02d()", i, ln))
+		}
+		manyConflicts = append(manyConflicts, git.ConflictFile{
+			Path:    fmt.Sprintf("dir%02d/file%02d.go", i/5, i),
+			Content: strings.Join(body, "\n") + "\n",
+		})
+	}
+
+	// Start with dirty focus to confirm openConflictModal resets it to left file tree pane (0).
+	app.modal.ConflictFocus = 1
+	app.openConflictModal(manyConflicts)
+	if app.modal.ConflictFocus != 0 {
+		t.Fatalf("expected openConflictModal to reset ConflictFocus=0, got %d", app.modal.ConflictFocus)
+	}
+	focusLeftView := app.View()
+
+	// 1. Left file tree pane (default): down/j/up/k moves through conflict files, loads new diff, and auto-scrolls tree.
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyDown})
+	if app.modal.ConflictCursor != 1 {
+		t.Fatalf("expected Down in file pane to move ConflictCursor to 1, got %d", app.modal.ConflictCursor)
+	}
+	plainFile1 := ansi.Strip(app.View())
+	if !strings.Contains(plainFile1, "oursFile01") || !strings.Contains(plainFile1, "theirsFile01") {
+		t.Fatalf("expected Down to load file 1 diff preview, got:\n%s", plainFile1)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if app.modal.ConflictCursor != 2 {
+		t.Fatalf("expected 'j' in file pane to move ConflictCursor to 2, got %d", app.modal.ConflictCursor)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyUp})
+	if app.modal.ConflictCursor != 1 {
+		t.Fatalf("expected Up in file pane to move ConflictCursor back to 1, got %d", app.modal.ConflictCursor)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+	if app.modal.ConflictCursor != 0 {
+		t.Fatalf("expected 'k' in file pane to move ConflictCursor back to 0, got %d", app.modal.ConflictCursor)
+	}
+
+	// Auto-scroll left tree viewport when stepping past ConflictViewH.
+	for i := 0; i < len(manyConflicts)-1; i++ {
+		app.handleModalKey(tea.KeyMsg{Type: tea.KeyDown})
+	}
+	if app.modal.ConflictCursor != len(manyConflicts)-1 {
+		t.Fatalf("expected repeated Down to reach last file %d, got %d", len(manyConflicts)-1, app.modal.ConflictCursor)
+	}
+	if app.modal.ConflictTreeOffset == 0 {
+		t.Fatalf("expected left tree viewport to auto-scroll when selecting bottom file (viewH=%d)", app.modal.ConflictViewH)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyHome})
+	if app.modal.ConflictCursor != 0 || app.modal.ConflictTreeOffset != 0 {
+		t.Fatalf("expected Home in file pane to jump to file 0 and scroll tree to top, got cursor=%d treeOff=%d", app.modal.ConflictCursor, app.modal.ConflictTreeOffset)
+	}
+
+	// 2. Tab / right switches focus to diff body pane (1); navigation scrolls diff instead of changing files.
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyTab})
+	if app.modal.ConflictFocus != 1 {
+		t.Fatalf("expected Tab to switch ConflictFocus to 1, got %d", app.modal.ConflictFocus)
+	}
+	focusRightView := app.View()
+	if focusLeftView == focusRightView {
+		t.Fatalf("expected subtle visual focus indicator difference between left and right pane focus")
+	}
+
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyDown})
+	if app.modal.ConflictCursor != 0 || app.modal.ConflictScroll != 1 {
+		t.Fatalf("expected Down in diff pane to scroll diff to 1 without changing file, got cursor=%d scroll=%d", app.modal.ConflictCursor, app.modal.ConflictScroll)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyUp})
+	if app.modal.ConflictCursor != 0 || app.modal.ConflictScroll != 0 {
+		t.Fatalf("expected Up in diff pane to scroll diff to 0 without changing file, got cursor=%d scroll=%d", app.modal.ConflictCursor, app.modal.ConflictScroll)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyPgDown})
+	pgScroll := app.modal.ConflictScroll
+	if pgScroll <= 0 || app.modal.ConflictCursor != 0 {
+		t.Fatalf("expected PgDown in diff pane to scroll diff down without changing file, got cursor=%d scroll=%d", app.modal.ConflictCursor, pgScroll)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyPgUp})
+	if app.modal.ConflictScroll >= pgScroll || app.modal.ConflictCursor != 0 {
+		t.Fatalf("expected PgUp in diff pane to scroll diff up, got cursor=%d scroll=%d (was %d)", app.modal.ConflictCursor, app.modal.ConflictScroll, pgScroll)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	if app.modal.ConflictScroll == 0 || app.modal.ConflictCursor != 0 {
+		t.Fatalf("expected 'G' in diff pane to jump to bottom of diff, got cursor=%d scroll=%d", app.modal.ConflictCursor, app.modal.ConflictScroll)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'g'}})
+	if app.modal.ConflictScroll != 0 || app.modal.ConflictCursor != 0 {
+		t.Fatalf("expected 'g' in diff pane to jump to top of diff, got cursor=%d scroll=%d", app.modal.ConflictCursor, app.modal.ConflictScroll)
+	}
+
+	// 3. Left / Tab switches focus back to file tree pane (0); Right / l switches to diff pane (1).
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyLeft})
+	if app.modal.ConflictFocus != 0 {
+		t.Fatalf("expected Left to switch ConflictFocus back to 0, got %d", app.modal.ConflictFocus)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	if app.modal.ConflictFocus != 1 {
+		t.Fatalf("expected 'l' to switch ConflictFocus to 1, got %d", app.modal.ConflictFocus)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	if app.modal.ConflictFocus != 0 {
+		t.Fatalf("expected 'h' to switch ConflictFocus back to 0, got %d", app.modal.ConflictFocus)
+	}
+
+	// 4. Mouse clicks switch focus between diff pane and file tree pane.
+	_ = app.View()
+	app.Update(tea.MouseMsg{
+		X:      app.modal.ConflictDiffX1 + 2,
+		Y:      app.modal.ContentY + app.modal.ConflictTopY + 1,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	if app.modal.ConflictFocus != 1 {
+		t.Fatalf("expected clicking inside diff pane to set ConflictFocus=1, got %d", app.modal.ConflictFocus)
+	}
+	app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + 1,
+		Y:      app.modal.ContentY + app.modal.ConflictTopY - 2,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	if app.modal.ConflictFocus != 0 {
+		t.Fatalf("expected clicking inside file tree pane to set ConflictFocus=0, got %d", app.modal.ConflictFocus)
+	}
+
+	// 5. Mouse wheel still scrolls whichever pane the cursor is hovering over.
+	app.Update(tea.MouseMsg{
+		X:      app.modal.ConflictDiffX1 + 2,
+		Y:      app.modal.ContentY + app.modal.ConflictTopY,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonWheelDown,
+	})
+	if app.modal.ConflictScroll == 0 || app.modal.ConflictTreeOffset != 0 {
+		t.Fatalf("expected wheel over diff pane to scroll diff only, got scroll=%d treeOff=%d", app.modal.ConflictScroll, app.modal.ConflictTreeOffset)
+	}
+	prevDiffScroll := app.modal.ConflictScroll
+	app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + 2,
+		Y:      app.modal.ContentY + app.modal.ConflictTopY,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonWheelDown,
+	})
+	if app.modal.ConflictTreeOffset == 0 || app.modal.ConflictScroll != prevDiffScroll {
+		t.Fatalf("expected wheel over file tree pane to scroll tree only, got treeOff=%d scroll=%d", app.modal.ConflictTreeOffset, app.modal.ConflictScroll)
+	}
+}
+
+func TestRandomThemeOnStartupSettingAndBehavior(t *testing.T) {
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prevProfile)
+	prevMode := TransparentMode
+	defer func() { TransparentMode = prevMode }()
+
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("SPARKLEGIT_APP", "1")
+
+	app := makeTestApp()
+	app.SetTransparent(false)
+	if !app.SetTheme("sparkle-light") {
+		t.Fatalf("failed to apply sparkle-light theme")
+	}
+	app.cfg.Theme = "sparkle-dark"
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 36})
+	app.openSettingsModal()
+
+	findRandomThemeLine := func(plain string, label string) string {
+		for _, ln := range strings.Split(plain, "\n") {
+			if strings.Contains(ln, label) {
+				return ln
+			}
+		}
+		return ""
+	}
+
+	// 1. Disabled by default: renders □ in KO and EN.
+	koView := app.View()
+	assertNoMissingBg(t, "ModalSettingsRandomThemeOffKO", koView)
+	koLine := findRandomThemeLine(ansi.Strip(koView), app.tr.SettingRandomTheme)
+	if koLine == "" || !strings.Contains(koLine, "□") || strings.Contains(koLine, "■") {
+		t.Fatalf("expected KO random theme row with □, got line %q", koLine)
+	}
+
+	app.SetLanguage("en")
+	enView := app.View()
+	assertNoMissingBg(t, "ModalSettingsRandomThemeOffEN", enView)
+	enLine := findRandomThemeLine(ansi.Strip(enView), app.tr.SettingRandomTheme)
+	if enLine == "" || !strings.Contains(enLine, "□") || strings.Contains(enLine, "■") {
+		t.Fatalf("expected EN random theme row with □, got line %q", enLine)
+	}
+
+	// 2. Clicking settingsRowRandomTheme enables config persistence, applies day/night theme, and emits syncAppBackgroundCmd.
+	var rtHit *modalHit
+	for i, id := range app.settingsRowIDs() {
+		if id == settingsRowRandomTheme {
+			wantID := fmt.Sprintf("settings:item:%d", i)
+			for j := range app.modal.RelHits {
+				if app.modal.RelHits[j].ID == wantID {
+					rtHit = &app.modal.RelHits[j]
+					break
+				}
+			}
+			break
+		}
+	}
+	if rtHit == nil {
+		t.Fatalf("expected hit for settingsRowRandomTheme")
+	}
+
+	beforeClick := time.Now()
+	_, enableCmd := app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + rtHit.X1 + 1,
+		Y:      app.modal.ContentY + rtHit.Y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	if !app.cfg.IsRandomThemeOnStartup() {
+		t.Fatalf("expected RandomThemeOnStartup toggled on")
+	}
+	if app.cfg.Theme != "sparkle-dark" {
+		t.Fatalf("expected fallback cfg.Theme preserved as %q, got %q", "sparkle-dark", app.cfg.Theme)
+	}
+	if enableCmd == nil {
+		t.Fatalf("expected non-nil cmd (syncAppBackgroundCmd) when enabling random theme in standalone app mode")
+	}
+
+	// Verify the immediately applied theme matches daytime/nighttime.
+	expectDay := beforeClick.Hour() >= 7 && beforeClick.Hour() < 19
+	if isLightHex(app.theme.Bg) != expectDay {
+		t.Fatalf("expected picked theme %q (Bg=%s) to match isDay=%v at hour=%d",
+			app.theme.Name, app.theme.Bg, expectDay, beforeClick.Hour())
+	}
+
+	loadedOn, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load() error: %v", err)
+	}
+	if !loadedOn.IsRandomThemeOnStartup() || loadedOn.Theme != "sparkle-dark" {
+		t.Fatalf("unexpected persisted config after enable: random=%v theme=%q",
+			loadedOn.IsRandomThemeOnStartup(), loadedOn.Theme)
+	}
+
+	// Re-render verifies ■ checkbox.
+	enabledView := app.View()
+	enabledLine := findRandomThemeLine(ansi.Strip(enabledView), app.tr.SettingRandomTheme)
+	if enabledLine == "" || !strings.Contains(enabledLine, "■") || strings.Contains(enabledLine, "□") {
+		t.Fatalf("expected random theme row with ■ when enabled, got line %q", enabledLine)
+	}
+
+	// 3. Clicking again toggles OFF and persists false.
+	var rtIdx int = -1
+	for i, id := range app.settingsRowIDs() {
+		if id == settingsRowRandomTheme {
+			rtIdx = i
+			break
+		}
+	}
+	if rtIdx < 0 {
+		t.Fatalf("expected settingsRowRandomTheme in settingsRowIDs()")
+	}
+	disableCmd := app.activateSettingsRow(rtIdx)
+	if disableCmd != nil {
+		t.Fatalf("expected nil cmd when disabling random theme, got %v", disableCmd)
+	}
+	if app.cfg.IsRandomThemeOnStartup() {
+		t.Fatalf("expected RandomThemeOnStartup toggled off")
+	}
+	loadedOff, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load() error: %v", err)
+	}
+	if loadedOff.IsRandomThemeOnStartup() {
+		t.Fatalf("expected persisted RandomThemeOnStartup=false, got true")
+	}
+
+	// 4. Startup helper selects day (light) vs night (dark) themes when enabled without overwriting cfg.Theme.
+	loc := time.UTC
+	app.cfg.Theme = "sparkle-dark"
+	app.cfg.SetRandomThemeOnStartup(true)
+	app.applyStartupTheme(time.Date(2026, 6, 1, 12, 0, 0, 0, loc), true)
+	if !isLightHex(app.theme.Bg) {
+		t.Fatalf("expected daytime startup theme to be light, got %q (Bg=%s)", app.theme.Name, app.theme.Bg)
+	}
+	if app.cfg.Theme != "sparkle-dark" {
+		t.Fatalf("expected cfg.Theme unchanged after daytime startup, got %q", app.cfg.Theme)
+	}
+
+	app.applyStartupTheme(time.Date(2026, 6, 1, 23, 0, 0, 0, loc), true)
+	if isLightHex(app.theme.Bg) {
+		t.Fatalf("expected nighttime startup theme to be dark, got %q (Bg=%s)", app.theme.Name, app.theme.Bg)
+	}
+	if app.cfg.Theme != "sparkle-dark" {
+		t.Fatalf("expected cfg.Theme unchanged after nighttime startup, got %q", app.cfg.Theme)
+	}
+
+	app.cfg.SetRandomThemeOnStartup(false)
+	app.applyStartupTheme(time.Date(2026, 6, 1, 12, 0, 0, 0, loc), true)
+	if app.theme.Name != "sparkle-dark" {
+		t.Fatalf("expected disabled random startup to apply cfg.Theme %q, got %q", "sparkle-dark", app.theme.Name)
+	}
+}
+
+func TestMergeConflictConfirmOverlayStack(t *testing.T) {
+	app := makeTestApp()
+	app.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	conflicts := []git.ConflictFile{
+		{Path: "src/main.go", Content: "package main\n<<<<<<< HEAD\nlocalA\n=======\nremoteA\n>>>>>>> origin/main\n"},
+		{Path: "pkg/util.go", Content: "package pkg\n<<<<<<< HEAD\noursUtil\n=======\ntheirsUtil\n>>>>>>> origin/main\n"},
+	}
+
+	// 1. Korean: resolve_conflict confirmation keeps ModalMergeConflict visible behind ModalConfirm
+	app.SetLanguage("ko")
+	app.openConflictModal(conflicts)
+	app.handleModalAction("conflict:ours")
+	if app.modal.Kind != ModalConfirm || app.modal.Confirm.ConflictReturn == nil {
+		t.Fatalf("expected ModalConfirm with ConflictReturn, got kind=%v confirm=%+v", app.modal.Kind, app.modal.Confirm)
+	}
+
+	koPlain := ansi.Strip(app.View())
+	for _, want := range []string{
+		"현재 (HEAD) 적용",
+		"src/main.go 파일 전체에 '현재 (HEAD)' 내용을",
+		"적용하고 스테이지할까요?",
+		"병합 충돌 (2개 파일)",
+		"충돌 파일",
+		"현재 · HEAD",
+		"수신 · Incoming",
+	} {
+		if !strings.Contains(koPlain, want) {
+			t.Fatalf("expected %q in stacked Korean confirm+conflict view:\n%s", want, koPlain)
+		}
+	}
+
+	// Hit regions and box bounds must belong strictly to active ModalConfirm
+	if boxW := app.modal.BoxX2 - app.modal.BoxX1; boxW <= 0 || boxW >= 72 {
+		t.Fatalf("expected ModalConfirm box width (<72), got %d (x1=%d x2=%d)", boxW, app.modal.BoxX1, app.modal.BoxX2)
+	}
+	hitIDs := make(map[string]modalHit, len(app.modal.RelHits))
+	for _, h := range app.modal.RelHits {
+		if strings.HasPrefix(h.ID, "conflict:") {
+			t.Fatalf("did not expect underlying conflict hit %q on active ModalConfirm", h.ID)
+		}
+		hitIDs[h.ID] = h
+	}
+	if _, ok := hitIDs["confirm:confirm"]; !ok {
+		t.Fatalf("expected confirm:confirm hit in RelHits, got %+v", app.modal.RelHits)
+	}
+	if _, ok := hitIDs["confirm:cancel"]; !ok {
+		t.Fatalf("expected confirm:cancel hit in RelHits, got %+v", app.modal.RelHits)
+	}
+
+	// Key input targets ModalConfirm (Left moves cursor from Cancel=1 to Confirm=0, Esc cancels back to ModalMergeConflict)
+	if app.modal.Confirm.Cursor != 1 {
+		t.Fatalf("expected initial danger confirm cursor=1, got %d", app.modal.Confirm.Cursor)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyLeft})
+	if app.modal.Kind != ModalConfirm || app.modal.Confirm.Cursor != 0 {
+		t.Fatalf("expected Left key to move confirm cursor to 0, got kind=%v cursor=%d", app.modal.Kind, app.modal.Confirm.Cursor)
+	}
+	app.handleModalKey(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.modal.Kind != ModalMergeConflict {
+		t.Fatalf("expected Esc to restore ModalMergeConflict, got %v", app.modal.Kind)
+	}
+
+	// 2. English: abort_merge confirmation keeps ModalMergeConflict visible behind ModalConfirm and mouse targets ModalConfirm
+	app.SetLanguage("en")
+	app.handleModalAction("conflict:abort")
+	if app.modal.Kind != ModalConfirm || app.modal.Confirm.Action != "abort_merge" || app.modal.Confirm.ConflictReturn == nil {
+		t.Fatalf("expected abort_merge ModalConfirm with ConflictReturn, got kind=%v confirm=%+v", app.modal.Kind, app.modal.Confirm)
+	}
+
+	enPlain := ansi.Strip(app.View())
+	for _, want := range []string{
+		"Abort merge?",
+		"Git will restore the pre-merge state",
+		"Merge Conflicts (2 files)",
+		"Conflicted Files",
+		"Current · HEAD",
+		"Incoming · Theirs",
+	} {
+		if !strings.Contains(enPlain, want) {
+			t.Fatalf("expected %q in stacked English confirm+conflict view:\n%s", want, enPlain)
+		}
+	}
+
+	var cancelHit modalHit
+	foundCancel := false
+	for _, h := range app.modal.RelHits {
+		if strings.HasPrefix(h.ID, "conflict:") {
+			t.Fatalf("did not expect underlying conflict hit %q on active ModalConfirm", h.ID)
+		}
+		if h.ID == "confirm:cancel" {
+			cancelHit = h
+			foundCancel = true
+		}
+	}
+	if !foundCancel {
+		t.Fatalf("expected confirm:cancel hit in RelHits, got %+v", app.modal.RelHits)
+	}
+	app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + cancelHit.X1,
+		Y:      app.modal.ContentY + cancelHit.Y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	if app.modal.Kind != ModalMergeConflict {
+		t.Fatalf("expected clicking confirm:cancel to restore ModalMergeConflict, got %v", app.modal.Kind)
 	}
 }

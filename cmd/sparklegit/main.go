@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -81,4 +82,67 @@ func main() {
 		fmt.Fprintf(os.Stderr, "sparklegit error: %v\n", err)
 		os.Exit(1)
 	}
+
+	if app.RestartRequested() {
+		execPath, err := resolveRestartExecutable()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sparklegit restart error: %v\n", err)
+			os.Exit(1)
+		}
+		if err := execRestart(execPath, os.Args, os.Environ()); err != nil {
+			fmt.Fprintf(os.Stderr, "sparklegit restart error: %v\n", err)
+			os.Exit(1)
+		}
+	}
+}
+
+func resolveRestartExecutable() (string, error) {
+	isUsable := func(p string) (string, bool) {
+		if strings.TrimSpace(p) == "" {
+			return "", false
+		}
+		resolved := p
+		if r, err := filepath.EvalSymlinks(p); err == nil && r != "" {
+			resolved = r
+		}
+		info, err := os.Stat(resolved)
+		if err != nil || info.IsDir() {
+			return "", false
+		}
+		return resolved, true
+	}
+
+	findBrewSymlinkTarget := func() (string, bool) {
+		var candidates []string
+		if p, err := exec.LookPath("skg"); err == nil && p != "" {
+			candidates = append(candidates, p)
+		}
+		candidates = append(candidates, "/opt/homebrew/bin/skg", "/usr/local/bin/skg")
+		for _, c := range candidates {
+			if resolved, ok := isUsable(c); ok {
+				return resolved, true
+			}
+		}
+		return "", false
+	}
+
+	execPath, execErr := os.Executable()
+	if execErr == nil && execPath != "" {
+		if strings.Contains(filepath.ToSlash(execPath), "/Cellar/sparklegit/") {
+			if resolved, ok := findBrewSymlinkTarget(); ok {
+				return resolved, nil
+			}
+		}
+		if resolved, ok := isUsable(execPath); ok {
+			return resolved, nil
+		}
+	}
+
+	if resolved, ok := findBrewSymlinkTarget(); ok {
+		return resolved, nil
+	}
+	if execErr != nil {
+		return "", execErr
+	}
+	return "", fmt.Errorf("could not locate sparklegit executable for restart")
 }
