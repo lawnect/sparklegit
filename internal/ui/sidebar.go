@@ -3,12 +3,14 @@ package ui
 import (
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/papership/sparklegit/internal/git"
 )
 
 type sidebarMode int
@@ -27,6 +29,7 @@ const (
 	sbIssues
 	sbSectionHeader
 	sbBranch
+	sbBranchFolder
 	sbRemote
 	sbTag
 	sbStash
@@ -45,6 +48,11 @@ type sidebarItem struct {
 	StashIdx  int
 	Count     int
 	HasCount  bool
+	Depth     int
+	FolderKey string
+	Collapsed bool
+	Ahead     int
+	Behind    int
 }
 
 type sidebarState struct {
@@ -57,12 +65,13 @@ type sidebarState struct {
 	NavItems   []sidebarItem
 
 	// Middle pane: 0 = Branches, 1 = Remotes
-	RefsTopTab int
-	TopItems   []sidebarItem
-	TopCursor  int
-	TopOffset  int
-	TopSnap    bool
-	TopTabHits []hitRegion
+	RefsTopTab            int
+	TopItems              []sidebarItem
+	TopCursor             int
+	TopOffset             int
+	TopSnap               bool
+	TopTabHits            []hitRegion
+	BranchFolderCollapsed map[string]bool
 
 	// Lower pane: 0 = Tags, 1 = Stashes, 2 = Submodules
 	RefsBotTab      int
@@ -121,6 +130,7 @@ type sidebarState struct {
 	lastIssueCount  int
 	lastTagFilter   string
 	lastRepoLoaded  bool
+	lastRefsSig     uint64
 }
 
 func newSidebarState() sidebarState {
@@ -129,9 +139,10 @@ func newSidebarState() sidebarState {
 	ti.CharLimit = 80
 	ti.Width = 22
 	return sidebarState{
-		ActivePane:    0,
-		NavCursor:     1, // default to All Commits
-		Filter:        ti,
+		ActivePane:            0,
+		NavCursor:             1, // default to All Commits
+		BranchFolderCollapsed: make(map[string]bool),
+		Filter:                ti,
 		SyncTopY:      -1,
 		SyncBotY:      -1,
 		SegDivY:       -1,
@@ -156,8 +167,238 @@ func (m *App) invalidateSidebarItems() {
 	m.sidebar.itemsDirty = true
 }
 
+func (m *App) isBranchFolderCollapsed(key string) bool {
+	if m.sidebar.BranchFolderCollapsed == nil {
+		return false
+	}
+	return m.sidebar.BranchFolderCollapsed[key]
+}
+
+func (m *App) setBranchFolderCollapsed(key string, collapsed bool) {
+	if key == "" {
+		return
+	}
+	if m.sidebar.BranchFolderCollapsed == nil {
+		m.sidebar.BranchFolderCollapsed = make(map[string]bool)
+	}
+	if collapsed {
+		m.sidebar.BranchFolderCollapsed[key] = true
+	} else {
+		delete(m.sidebar.BranchFolderCollapsed, key)
+	}
+}
+
+func (m *App) toggleBranchFolderCollapsed(key string) {
+	m.setBranchFolderCollapsed(key, !m.isBranchFolderCollapsed(key))
+}
+
+func computeSidebarRefsSig(branches []git.Branch, remotes []git.Remote) uint64 {
+	var h uint64 = 14695981039346656037
+	mix := func(s string) {
+		for i := 0; i < len(s); i++ {
+			h ^= uint64(s[i])
+			h *= 1099511628211
+		}
+		h ^= 0xff
+		h *= 1099511628211
+	}
+	mixInt := func(v int) {
+		h ^= uint64(v)
+		h *= 1099511628211
+	}
+	for _, b := range branches {
+		mix(b.Name)
+		mix(b.LastHash)
+		if b.IsHead {
+			mixInt(1)
+		} else {
+			mixInt(0)
+		}
+		mixInt(b.Ahead)
+		mixInt(b.Behind)
+	}
+	for _, r := range remotes {
+		mix(r.Name)
+		for _, br := range r.Branches {
+			mix(br)
+		}
+	}
+	return h
+}
+
+type branchTreeLeaf struct {
+	relName  string
+	fullName string
+	hash     string
+	isHead   bool
+	ahead    int
+	behind   int
+	isRemote bool
+}
+
+type branchTreeNode struct {
+	name       string
+	folderPath string
+	folders    map[string]*branchTreeNode
+	folderList []*branchTreeNode
+	leaves     []branchLeafEntry
+	leafCount  int
+}
+
+type branchLeafEntry struct {
+	leafName string
+	leaf     branchTreeLeaf
+}
+
+func splitBranchSegments(name string) []string {
+	raw := strings.Split(name, "/")
+	parts := make([]string, 0, len(raw))
+	for _, p := range raw {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) == 0 && name != "" {
+		return []string{name}
+	}
+	return parts
+}
+
+func buildBranchTreeItems(
+	leaves []branchTreeLeaf,
+	keyPrefix string,
+	baseDepth int,
+	filterQuery string,
+	collapsedMap map[string]bool,
+) []sidebarItem {
+	q := strings.ToLower(strings.TrimSpace(filterQuery))
+	forceExpand := q != ""
+
+	root := &branchTreeNode{
+		folders: make(map[string]*branchTreeNode),
+	}
+
+	for _, lf := range leaves {
+		if q != "" && !strings.Contains(strings.ToLower(lf.fullName), q) {
+			continue
+		}
+		parts := splitBranchSegments(lf.relName)
+		if len(parts) == 0 {
+			continue
+		}
+		cur := root
+		cur.leafCount++
+		var acc strings.Builder
+		for i := 0; i < len(parts)-1; i++ {
+			seg := parts[i]
+			if acc.Len() > 0 {
+				acc.WriteByte('/')
+			}
+			acc.WriteString(seg)
+			child, ok := cur.folders[seg]
+			if !ok {
+				child = &branchTreeNode{
+					name:       seg,
+					folderPath: acc.String(),
+					folders:    make(map[string]*branchTreeNode),
+				}
+				cur.folders[seg] = child
+				cur.folderList = append(cur.folderList, child)
+			}
+			child.leafCount++
+			cur = child
+		}
+		cur.leaves = append(cur.leaves, branchLeafEntry{
+			leafName: parts[len(parts)-1],
+			leaf:     lf,
+		})
+	}
+
+	var sortTree func(n *branchTreeNode)
+	sortTree = func(n *branchTreeNode) {
+		sort.SliceStable(n.folderList, func(i, j int) bool {
+			li, lj := strings.ToLower(n.folderList[i].name), strings.ToLower(n.folderList[j].name)
+			if li != lj {
+				return li < lj
+			}
+			return n.folderList[i].name < n.folderList[j].name
+		})
+		sort.SliceStable(n.leaves, func(i, j int) bool {
+			li, lj := strings.ToLower(n.leaves[i].leafName), strings.ToLower(n.leaves[j].leafName)
+			if li != lj {
+				return li < lj
+			}
+			if n.leaves[i].leafName != n.leaves[j].leafName {
+				return n.leaves[i].leafName < n.leaves[j].leafName
+			}
+			return n.leaves[i].leaf.fullName < n.leaves[j].leaf.fullName
+		})
+		for _, ch := range n.folderList {
+			sortTree(ch)
+		}
+	}
+	sortTree(root)
+
+	out := make([]sidebarItem, 0, root.leafCount+len(root.folderList))
+	var flatten func(n *branchTreeNode, depth int)
+	flatten = func(n *branchTreeNode, depth int) {
+		for _, ch := range n.folderList {
+			key := keyPrefix + ch.folderPath
+			collapsed := !forceExpand && collapsedMap != nil && collapsedMap[key]
+			out = append(out, sidebarItem{
+				Kind:      sbBranchFolder,
+				Label:     ch.name,
+				Value:     ch.folderPath,
+				FolderKey: key,
+				Collapsed: collapsed,
+				Count:     ch.leafCount,
+				HasCount:  true,
+				Depth:     depth,
+			})
+			if !collapsed {
+				flatten(ch, depth+1)
+			}
+		}
+		for _, entry := range n.leaves {
+			lf := entry.leaf
+			kind := sbBranch
+			if lf.isRemote {
+				kind = sbRemote
+			}
+			out = append(out, sidebarItem{
+				Kind:      kind,
+				Label:     entry.leafName,
+				Value:     lf.fullName,
+				Hash:      lf.hash,
+				IsCurrent: lf.isHead,
+				Depth:     depth,
+				Ahead:     lf.ahead,
+				Behind:    lf.behind,
+			})
+		}
+	}
+	flatten(root, baseDepth)
+	return out
+}
+
+func formatAheadBehind(ahead, behind int) string {
+	if ahead <= 0 && behind <= 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteByte(' ')
+	if ahead > 0 {
+		fmt.Fprintf(&sb, "↑%d", ahead)
+	}
+	if behind > 0 {
+		fmt.Fprintf(&sb, "↓%d", behind)
+	}
+	return sb.String()
+}
+
 func (m *App) rebuildSidebarItems() {
 	s := &m.sidebar
+	refsSig := computeSidebarRefsSig(m.branches, m.remotes)
 	if !s.itemsDirty &&
 		s.lastActiveView == m.activeView &&
 		s.lastLang == m.tr.Lang &&
@@ -172,7 +413,8 @@ func (m *App) rebuildSidebarItems() {
 		s.lastPRCount == len(m.prs) &&
 		s.lastIssueCount == len(m.issues) &&
 		s.lastTagFilter == s.Filter.Value() &&
-		s.lastRepoLoaded == m.repoDataLoaded {
+		s.lastRepoLoaded == m.repoDataLoaded &&
+		s.lastRefsSig == refsSig {
 		return
 	}
 	// 1. Top Nav Views
@@ -194,30 +436,18 @@ func (m *App) rebuildSidebarItems() {
 				top = append(top, sidebarItem{Kind: sbEmptyHint, Label: m.tr.EmptyBranches, Value: "\ue725"})
 			}
 		} else {
+			leaves := make([]branchTreeLeaf, 0, len(m.branches))
 			for _, b := range m.branches {
-				prefix := "  "
-				if b.IsHead {
-					prefix = "✓ "
-				}
-				label := prefix + b.Name
-				if b.Ahead > 0 || b.Behind > 0 {
-					var ab []string
-					if b.Ahead > 0 {
-						ab = append(ab, fmt.Sprintf("↑%d", b.Ahead))
-					}
-					if b.Behind > 0 {
-						ab = append(ab, fmt.Sprintf("↓%d", b.Behind))
-					}
-					label += " " + strings.Join(ab, "")
-				}
-				top = append(top, sidebarItem{
-					Kind:      sbBranch,
-					Label:     label,
-					Value:     b.Name,
-					Hash:      b.LastHash,
-					IsCurrent: b.IsHead,
+				leaves = append(leaves, branchTreeLeaf{
+					relName:  b.Name,
+					fullName: b.Name,
+					hash:     b.LastHash,
+					isHead:   b.IsHead,
+					ahead:    b.Ahead,
+					behind:   b.Behind,
 				})
 			}
+			top = append(top, buildBranchTreeItems(leaves, "local:", 0, "", m.sidebar.BranchFolderCollapsed)...)
 		}
 	} else {
 		if len(m.remotes) == 0 {
@@ -231,14 +461,17 @@ func (m *App) rebuildSidebarItems() {
 					Label: "☁ " + r.Name,
 					Value: "",
 				})
+				leaves := make([]branchTreeLeaf, 0, len(r.Branches))
 				for _, br := range r.Branches {
-					fullRef := r.Name + "/" + br
-					top = append(top, sidebarItem{
-						Kind:  sbRemote,
-						Label: "  \ue725 " + br,
-						Value: fullRef,
+					relBr := strings.TrimPrefix(br, r.Name+"/")
+					fullRef := r.Name + "/" + relBr
+					leaves = append(leaves, branchTreeLeaf{
+						relName:  relBr,
+						fullName: fullRef,
+						isRemote: true,
 					})
 				}
+				top = append(top, buildBranchTreeItems(leaves, "remote:"+r.Name+":", 1, "", m.sidebar.BranchFolderCollapsed)...)
 			}
 		}
 	}
@@ -329,6 +562,7 @@ func (m *App) rebuildSidebarItems() {
 	s.lastIssueCount = len(m.issues)
 	s.lastTagFilter = s.Filter.Value()
 	s.lastRepoLoaded = m.repoDataLoaded
+	s.lastRefsSig = refsSig
 }
 
 func hitFromRegions(hits []hitRegion, x int) string {
@@ -1198,25 +1432,111 @@ func (m *App) renderSidebarScrollList(items []sidebarItem, width, listH, listSta
 		case sbEmptyHint:
 			st := surfaceStyle(ColorTextDim, ColorSidebarBg)
 			lines = append(lines, st.Render("  "+padRight(item.Label, max(1, contentW-2)))+sb[r]+sbGap)
+		case sbBranchFolder:
+			bg := ColorSidebarBg
+			fg := ColorTextBright
+			chevFg := ColorTextMuted
+			iconFg := ColorBlue
+			countFg := ColorTextMuted
+			if isSelected {
+				bg = ColorSelectionDim
+				chevFg = ColorTextBright
+				countFg = ColorTextBright
+			}
+			indent := "  " + strings.Repeat("  ", item.Depth)
+			chev := "▾ "
+			folderIcon := "\ue5fe "
+			if item.Collapsed {
+				chev = "▸ "
+				folderIcon = "\ue5ff "
+			}
+			leadStr := rowStyle(ColorText, bg, isSelected).Render(indent)
+			chevStr := rowStyle(chevFg, bg, isSelected).Render(chev)
+			iconStr := rowStyle(iconFg, bg, isSelected).Bold(true).Render(folderIcon)
+			prefixW := lipgloss.Width(leadStr) + lipgloss.Width(chevStr) + lipgloss.Width(iconStr)
+			avail := max(1, contentW-prefixW)
+
+			countStr := ""
+			countW := 0
+			if item.HasCount && item.Count > 0 {
+				rawCnt := fmt.Sprintf(" (%d)", item.Count)
+				if lipgloss.Width(rawCnt)+2 < avail {
+					countStr = rowStyle(countFg, bg, isSelected).Render(rawCnt)
+					countW = lipgloss.Width(rawCnt)
+				}
+			}
+			nameAvail := max(1, avail-countW)
+			nameText := truncateText(item.Label, nameAvail)
+			nameStr := rowStyle(fg, bg, isSelected).Bold(true).Render(nameText)
+			rowContent := leadStr + chevStr + iconStr + nameStr + countStr
+			lines = append(lines, padRowRight(rowContent, contentW, bg, isSelected)+sb[r]+sbGap)
 		case sbBranch:
+			indent := "  " + strings.Repeat("  ", item.Depth)
+			abRaw := formatAheadBehind(item.Ahead, item.Behind)
 			if item.IsCurrent {
 				headBg := ColorDiffHunkBg
 				if isSelected {
 					headBg = ColorSelectionDim
 				}
-				lead := lipgloss.NewStyle().Background(headBg).Foreground(ColorText).Render("  ")
+				lead := lipgloss.NewStyle().Background(headBg).Foreground(ColorText).Render(indent)
 				check := lipgloss.NewStyle().Background(headBg).Foreground(ColorGreen).Bold(true).Render("✓ ")
-				namePart := strings.TrimPrefix(item.Label, "✓ ")
-				avail := max(1, contentW-4)
-				lbl := lipgloss.NewStyle().Background(headBg).Foreground(ColorTextBright).Bold(true).Render(padRight(namePart, avail))
-				lines = append(lines, padStyledRight(lead+check+lbl, contentW, headBg)+sb[r]+sbGap)
-			} else {
-				text := padRight("  "+item.Label, contentW)
-				if isSelected {
-					lines = append(lines, StyleSidebarItemSelected.Render(text)+sb[r]+sbGap)
-				} else {
-					lines = append(lines, StyleSidebarItem.Render(text)+sb[r]+sbGap)
+				avail := max(1, contentW-lipgloss.Width(lead)-lipgloss.Width(check))
+				abPart := ""
+				abW := 0
+				if abRaw != "" && lipgloss.Width(abRaw)+2 < avail {
+					abPart = lipgloss.NewStyle().Background(headBg).Foreground(ColorBlue).Bold(true).Render(abRaw)
+					abW = lipgloss.Width(abRaw)
 				}
+				lblText := truncateText(item.Label, max(1, avail-abW))
+				lbl := lipgloss.NewStyle().Background(headBg).Foreground(ColorTextBright).Bold(true).Render(lblText)
+				lines = append(lines, padStyledRight(lead+check+lbl+abPart, contentW, headBg)+sb[r]+sbGap)
+			} else {
+				bg := ColorSidebarBg
+				fg := ColorText
+				iconFg := ColorTextMuted
+				abFg := ColorTextMuted
+				if isSelected {
+					bg = ColorSelectionDim
+					fg = ColorTextBright
+					iconFg = ColorTextBright
+					abFg = ColorTextBright
+				}
+				lead := rowStyle(ColorText, bg, isSelected).Render(indent)
+				icon := rowStyle(iconFg, bg, isSelected).Render("\ue725 ")
+				avail := max(1, contentW-lipgloss.Width(lead)-lipgloss.Width(icon))
+				abPart := ""
+				abW := 0
+				if abRaw != "" && lipgloss.Width(abRaw)+2 < avail {
+					abPart = rowStyle(abFg, bg, isSelected).Render(abRaw)
+					abW = lipgloss.Width(abRaw)
+				}
+				lblText := truncateText(item.Label, max(1, avail-abW))
+				lbl := rowStyle(fg, bg, isSelected).Bold(isSelected).Render(lblText)
+				lines = append(lines, padRowRight(lead+icon+lbl+abPart, contentW, bg, isSelected)+sb[r]+sbGap)
+			}
+		case sbRemote:
+			bg := ColorSidebarBg
+			if isSelected {
+				bg = ColorSelectionDim
+			}
+			if item.Value == "" {
+				lead := rowStyle(ColorText, bg, isSelected).Render("  ")
+				avail := max(1, contentW-2)
+				lbl := rowStyle(ColorTextBright, bg, isSelected).Bold(true).Render(truncateText(item.Label, avail))
+				lines = append(lines, padRowRight(lead+lbl, contentW, bg, isSelected)+sb[r]+sbGap)
+			} else {
+				indent := "  " + strings.Repeat("  ", item.Depth)
+				fg := ColorText
+				iconFg := ColorTextMuted
+				if isSelected {
+					fg = ColorTextBright
+					iconFg = ColorTextBright
+				}
+				lead := rowStyle(ColorText, bg, isSelected).Render(indent)
+				icon := rowStyle(iconFg, bg, isSelected).Render("\ue725 ")
+				avail := max(1, contentW-lipgloss.Width(lead)-lipgloss.Width(icon))
+				lbl := rowStyle(fg, bg, isSelected).Bold(isSelected).Render(truncateText(item.Label, avail))
+				lines = append(lines, padRowRight(lead+icon+lbl, contentW, bg, isSelected)+sb[r]+sbGap)
 			}
 		case sbTag:
 			tagName := strings.TrimPrefix(item.Label, "◇ ")

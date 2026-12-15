@@ -5863,3 +5863,246 @@ func TestMergeConflictConfirmOverlayStack(t *testing.T) {
 		t.Fatalf("expected clicking confirm:cancel to restore ModalMergeConflict, got %v", app.modal.Kind)
 	}
 }
+
+func TestSidebarLocalBranchTreeGroupingAndActions(t *testing.T) {
+	app := makeTestApp()
+	app.sidebarVisible = true
+	app.sidebar.Mode = sidebarModeGit
+	app.sidebar.RefsTopTab = 0
+	app.branches = []git.Branch{
+		{Name: "feat/b", LastHash: "336b6a9fbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+		{Name: "feat/sub/c", LastHash: "bd8425bacccccccccccccccccccccccccccccccc"},
+		{Name: "feat/a", IsHead: true, Ahead: 2, LastHash: "fb391022aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		{Name: "main", LastHash: "bd8425bacccccccccccccccccccccccccccccccc"},
+		{Name: "chore/deps", LastHash: "336b6a9fbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+	}
+	app.invalidateSidebarItems()
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+	out := ansi.Strip(app.View())
+
+	// Expected tree order: folders first alphabetically (chore, feat), then leaves alphabetically (main).
+	// Under feat: subfolder sub (leaf c), then leaves a, b.
+	wantOrder := []struct {
+		kind  sidebarItemKind
+		label string
+		value string
+		depth int
+		count int
+	}{
+		{sbBranchFolder, "chore", "chore", 0, 1},
+		{sbBranch, "deps", "chore/deps", 1, 0},
+		{sbBranchFolder, "feat", "feat", 0, 3},
+		{sbBranchFolder, "sub", "feat/sub", 1, 1},
+		{sbBranch, "c", "feat/sub/c", 2, 0},
+		{sbBranch, "a", "feat/a", 1, 0},
+		{sbBranch, "b", "feat/b", 1, 0},
+		{sbBranch, "main", "main", 0, 0},
+	}
+	if len(app.sidebar.TopItems) != len(wantOrder) {
+		t.Fatalf("expected %d TopItems, got %d: %+v", len(wantOrder), len(app.sidebar.TopItems), app.sidebar.TopItems)
+	}
+	for i, w := range wantOrder {
+		got := app.sidebar.TopItems[i]
+		if got.Kind != w.kind || got.Label != w.label || got.Value != w.value || got.Depth != w.depth || got.Count != w.count {
+			t.Fatalf("item %d mismatch: got {kind=%v label=%q val=%q depth=%d count=%d}, want %+v",
+				i, got.Kind, got.Label, got.Value, got.Depth, got.Count, w)
+		}
+	}
+
+	// Rendered sidebar shows folder chevrons, folder icons, counts, HEAD check, ahead badge, and leaf labels.
+	for _, want := range []string{"▾ \ue5fe feat (3)", "▾ \ue5fe sub (1)", "\ue725 c", "✓ a ↑2", "\ue725 b", "\ue725 main"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in rendered sidebar:\n%s", want, out)
+		}
+	}
+
+	// Full branch name is preserved for checkout confirm (double-click / Enter on leaf).
+	subCIdx := 4
+	app.sidebar.ActivePane = 1
+	app.sidebar.TopCursor = subCIdx
+	app.activateSidebarItemValue(app.sidebar.TopItems[subCIdx], false, false)
+	if app.modal.Kind != ModalConfirm || app.modal.Confirm.Action != "checkout" || app.modal.Confirm.Payload != "feat/sub/c" {
+		t.Fatalf("expected checkout ModalConfirm with payload 'feat/sub/c', got kind=%v confirm=%+v", app.modal.Kind, app.modal.Confirm)
+	}
+	app.closeModal()
+
+	// Full branch name is preserved for right-click context menu.
+	rowY := 6 + app.sidebar.TopListY + (subCIdx - app.sidebar.TopOffset)
+	app.Update(tea.MouseMsg{X: 5, Y: rowY, Action: tea.MouseActionPress, Button: tea.MouseButtonRight})
+	if !app.contextMenu.Open {
+		t.Fatalf("expected context menu on right-click of leaf branch")
+	}
+	foundCheckout := false
+	foundDelete := false
+	for _, ci := range app.contextMenu.Items {
+		if ci.Action == "checkout" && ci.Payload == "feat/sub/c" {
+			foundCheckout = true
+		}
+		if ci.Action == "delete_branch" && ci.Payload == "feat/sub/c" {
+			foundDelete = true
+		}
+	}
+	if !foundCheckout || !foundDelete {
+		t.Fatalf("expected context menu actions with full branch 'feat/sub/c', got %+v", app.contextMenu.Items)
+	}
+	app.contextMenu.Open = false
+
+	// Full branch name is preserved for delete action.
+	app.focus = FocusSidebar
+	app.sidebar.ActivePane = 1
+	app.sidebar.TopCursor = subCIdx
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	if app.modal.Kind != ModalConfirm || app.modal.Confirm.Action != "delete_branch" || app.modal.Confirm.Payload != "feat/sub/c" {
+		t.Fatalf("expected delete_branch ModalConfirm with payload 'feat/sub/c', got kind=%v confirm=%+v", app.modal.Kind, app.modal.Confirm)
+	}
+	app.closeModal()
+}
+
+func TestSidebarRemoteBranchTreeGrouping(t *testing.T) {
+	app := makeTestApp()
+	app.sidebarVisible = true
+	app.sidebar.Mode = sidebarModeGit
+	app.sidebar.RefsTopTab = 1
+	app.remotes = []git.Remote{
+		{
+			Name:     "origin",
+			Branches: []string{"origin/docx-tk/cmd-matrix", "docx-tk/base-arm64", "origin/main"},
+		},
+	}
+	app.invalidateSidebarItems()
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+	out := ansi.Strip(app.View())
+
+	wantOrder := []struct {
+		kind  sidebarItemKind
+		label string
+		value string
+		depth int
+		count int
+	}{
+		{sbRemote, "☁ origin", "", 0, 0},
+		{sbBranchFolder, "docx-tk", "docx-tk", 1, 2},
+		{sbRemote, "base-arm64", "origin/docx-tk/base-arm64", 2, 0},
+		{sbRemote, "cmd-matrix", "origin/docx-tk/cmd-matrix", 2, 0},
+		{sbRemote, "main", "origin/main", 1, 0},
+	}
+	if len(app.sidebar.TopItems) != len(wantOrder) {
+		t.Fatalf("expected %d remote TopItems, got %d: %+v", len(wantOrder), len(app.sidebar.TopItems), app.sidebar.TopItems)
+	}
+	for i, w := range wantOrder {
+		got := app.sidebar.TopItems[i]
+		if got.Kind != w.kind || got.Label != w.label || got.Value != w.value || got.Depth != w.depth || got.Count != w.count {
+			t.Fatalf("remote item %d mismatch: got {kind=%v label=%q val=%q depth=%d count=%d}, want %+v",
+				i, got.Kind, got.Label, got.Value, got.Depth, got.Count, w)
+		}
+	}
+
+	for _, want := range []string{"☁ origin", "▾ \ue5fe docx-tk (2)", "\ue725 base-arm64", "\ue725 cmd-matrix", "\ue725 main"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in rendered remote tree:\n%s", want, out)
+		}
+	}
+
+	// Double-click / Enter on remote leaf preserves full remote ref.
+	app.sidebar.ActivePane = 1
+	app.sidebar.TopCursor = 2
+	app.activateSidebarItemValue(app.sidebar.TopItems[2], false, false)
+	if app.modal.Kind != ModalConfirm || app.modal.Confirm.Action != "checkout" || app.modal.Confirm.Payload != "origin/docx-tk/base-arm64" {
+		t.Fatalf("expected checkout ModalConfirm for 'origin/docx-tk/base-arm64', got kind=%v confirm=%+v", app.modal.Kind, app.modal.Confirm)
+	}
+	app.closeModal()
+}
+
+func TestSidebarBranchFolderCollapseExpandAndFilter(t *testing.T) {
+	app := makeTestApp()
+	app.sidebarVisible = true
+	app.sidebar.Mode = sidebarModeGit
+	app.sidebar.RefsTopTab = 0
+	app.branches = []git.Branch{
+		{Name: "feat/a"},
+		{Name: "feat/sub/c"},
+		{Name: "ops/deploy"},
+		{Name: "main", IsHead: true},
+	}
+	app.remotes = []git.Remote{
+		{Name: "origin", Branches: []string{"feat/remote-x", "main"}},
+	}
+	app.invalidateSidebarItems()
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+	_ = app.View()
+
+	// Initial order: feat (0), sub (1), c (2), a (3), ops (4), deploy (5), main (6)
+	if len(app.sidebar.TopItems) != 7 {
+		t.Fatalf("expected 7 initial TopItems, got %d: %+v", len(app.sidebar.TopItems), app.sidebar.TopItems)
+	}
+
+	// 1. Click 'feat' folder row to collapse it; 'ops' and 'main' stay visible.
+	featRowY := 6 + app.sidebar.TopListY + 0
+	app.Update(tea.MouseMsg{X: 5, Y: featRowY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if !app.isBranchFolderCollapsed("local:feat") {
+		t.Fatalf("expected local:feat to be collapsed after click")
+	}
+	// Collapsed order: feat (0), ops (1), deploy (2), main (3)
+	if len(app.sidebar.TopItems) != 4 || !app.sidebar.TopItems[0].Collapsed {
+		t.Fatalf("expected 4 items after collapsing feat, got %d: %+v", len(app.sidebar.TopItems), app.sidebar.TopItems)
+	}
+	if app.sidebar.TopItems[1].Label != "ops" || app.sidebar.TopItems[2].Label != "deploy" || app.sidebar.TopItems[3].Label != "main" {
+		t.Fatalf("expected ops/deploy/main intact after collapsing feat, got %+v", app.sidebar.TopItems)
+	}
+
+	// Collapsing local:feat must not affect remote:origin:feat.
+	app.sidebar.RefsTopTab = 1
+	app.invalidateSidebarItems()
+	app.rebuildSidebarItems()
+	if len(app.sidebar.TopItems) != 4 || app.sidebar.TopItems[1].Collapsed {
+		t.Fatalf("expected remote:origin:feat to remain expanded, got %+v", app.sidebar.TopItems)
+	}
+
+	// Switch back to Local Branches.
+	app.sidebar.RefsTopTab = 0
+	app.invalidateSidebarItems()
+	app.rebuildSidebarItems()
+	app.focus = FocusSidebar
+	app.sidebar.ActivePane = 1
+	app.sidebar.TopCursor = 0
+
+	// 2. Press Right on collapsed folder -> expands it.
+	app.Update(tea.KeyMsg{Type: tea.KeyRight})
+	if app.isBranchFolderCollapsed("local:feat") || len(app.sidebar.TopItems) != 7 {
+		t.Fatalf("expected KeyRight to expand local:feat (len=%d)", len(app.sidebar.TopItems))
+	}
+
+	// 3. Press Left on expanded folder -> collapses it.
+	app.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	if !app.isBranchFolderCollapsed("local:feat") || len(app.sidebar.TopItems) != 4 {
+		t.Fatalf("expected KeyLeft to collapse local:feat (len=%d)", len(app.sidebar.TopItems))
+	}
+
+	// 4. Press Space -> toggles back to expanded.
+	app.Update(tea.KeyMsg{Type: tea.KeySpace})
+	if app.isBranchFolderCollapsed("local:feat") || len(app.sidebar.TopItems) != 7 {
+		t.Fatalf("expected Space to expand local:feat (len=%d)", len(app.sidebar.TopItems))
+	}
+
+	// 5. Press Enter -> toggles back to collapsed.
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !app.isBranchFolderCollapsed("local:feat") || len(app.sidebar.TopItems) != 4 {
+		t.Fatalf("expected Enter to collapse local:feat (len=%d)", len(app.sidebar.TopItems))
+	}
+
+	// 6. Active filter auto-expands ancestor folders of matching branches.
+	filtered := buildBranchTreeItems(
+		[]branchTreeLeaf{
+			{relName: "feat/a", fullName: "feat/a"},
+			{relName: "feat/sub/c", fullName: "feat/sub/c"},
+			{relName: "ops/deploy", fullName: "ops/deploy"},
+		},
+		"local:",
+		0,
+		"sub/c",
+		app.sidebar.BranchFolderCollapsed,
+	)
+	if len(filtered) != 3 || filtered[0].Label != "feat" || filtered[0].Collapsed || filtered[1].Label != "sub" || filtered[2].Value != "feat/sub/c" {
+		t.Fatalf("expected filter to auto-expand ancestor folders for 'feat/sub/c', got %+v", filtered)
+	}
+}

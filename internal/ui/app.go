@@ -2841,6 +2841,15 @@ func (m *App) handleSidebarKey(key string) (tea.Model, tea.Cmd) {
 		m.moveSidebarCursor(1)
 	case "left", "h":
 		if m.sidebar.ActivePane == 1 {
+			if item, ok := m.activeSidebarItem(); ok && item.Kind == sbBranchFolder {
+				if !item.Collapsed {
+					m.setBranchFolderCollapsed(item.FolderKey, true)
+					m.invalidateSidebarItems()
+					m.rebuildSidebarItems()
+					m.sidebar.TopSnap = true
+				}
+				return m, nil
+			}
 			m.sidebar.RefsTopTab = (m.sidebar.RefsTopTab + 1) % 2
 			m.sidebar.TopCursor = 0
 			m.sidebar.TopOffset = 0
@@ -2853,6 +2862,15 @@ func (m *App) handleSidebarKey(key string) (tea.Model, tea.Cmd) {
 		}
 	case "right", "l":
 		if m.sidebar.ActivePane == 1 {
+			if item, ok := m.activeSidebarItem(); ok && item.Kind == sbBranchFolder {
+				if item.Collapsed {
+					m.setBranchFolderCollapsed(item.FolderKey, false)
+					m.invalidateSidebarItems()
+					m.rebuildSidebarItems()
+					m.sidebar.TopSnap = true
+				}
+				return m, nil
+			}
 			m.sidebar.RefsTopTab = (m.sidebar.RefsTopTab + 1) % 2
 			m.sidebar.TopCursor = 0
 			m.sidebar.TopOffset = 0
@@ -3187,6 +3205,12 @@ func (m *App) activateSidebarItemValue(item sidebarItem, fromClick, isDoubleClic
 		m.changesView.Body.Blur()
 		m.persistActiveViewState(true)
 		return tea.Batch(m.loadIssuesCmd(), m.maybeLoadGHDetailAssetsCmd(), m.resetMarqueeCmd())
+	case sbBranchFolder:
+		m.toggleBranchFolderCollapsed(item.FolderKey)
+		m.invalidateSidebarItems()
+		m.rebuildSidebarItems()
+		m.sidebar.TopSnap = true
+		return nil
 	case sbBranch, sbRemote:
 		if item.Value == "" {
 			return nil
@@ -9214,6 +9238,7 @@ func (m *App) resetRepoState() {
 	m.issuesView.Offset = 0
 
 	m.sidebar.Filter.SetValue("")
+	m.sidebar.BranchFolderCollapsed = make(map[string]bool)
 	m.sidebar.TopCursor = 0
 	m.sidebar.TopOffset = 0
 	m.sidebar.BotCursor = 0
