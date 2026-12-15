@@ -76,7 +76,28 @@
 
 ## 🚀 Installation & Quick Start
 
-### Build from Source
+### Install (macOS & Linux)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lawnect/sparklegit/main/install.sh | bash
+```
+
+This downloads the latest release archive for your OS/architecture, verifies its SHA-256 checksum, and installs `skg` (along with a `sparklegit` symlink) into `~/.local/bin`. macOS binaries are **Apple Developer ID signed & notarized**.
+
+<details>
+<summary>Installer options (pin version or custom directory)</summary>
+
+```bash
+# Install a specific release version
+curl -fsSL https://raw.githubusercontent.com/lawnect/sparklegit/main/install.sh | VERSION=v0.1.0 bash
+
+# Install to a custom directory
+curl -fsSL https://raw.githubusercontent.com/lawnect/sparklegit/main/install.sh | INSTALL_DIR=/usr/local/bin bash
+```
+
+</details>
+
+### Alternative: Build from Source / `go install`
 
 Requires **Go 1.24+** and **Git**. No C compiler or CGo dependencies are needed.
 

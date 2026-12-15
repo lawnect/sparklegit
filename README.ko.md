@@ -76,7 +76,28 @@
 
 ## 🚀 설치 및 빠른 시작
 
-### 소스에서 빌드하기
+### 설치 (macOS & Linux)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lawnect/sparklegit/main/install.sh | bash
+```
+
+OS와 아키텍처에 맞는 최신 릴리스 아카이브를 다운로드하고 SHA-256 체크섬을 검증한 뒤 `~/.local/bin`에 `skg`(`sparklegit` 심볼릭 링크 포함)를 설치합니다. macOS 바이너리는 **Apple Developer ID 서명 및 공증(Notarized)** 이 완료되어 있습니다.
+
+<details>
+<summary>설치 스크립트 옵션 (버전 지정 또는 설치 경로 변경)</summary>
+
+```bash
+# 특정 릴리스 버전 설치
+curl -fsSL https://raw.githubusercontent.com/lawnect/sparklegit/main/install.sh | VERSION=v0.1.0 bash
+
+# 사용자 지정 경로에 설치
+curl -fsSL https://raw.githubusercontent.com/lawnect/sparklegit/main/install.sh | INSTALL_DIR=/usr/local/bin bash
+```
+
+</details>
+
+### 대안: 소스에서 빌드 / `go install`
 
 **Go 1.24+** 와 **Git**만 있으면 됩니다. C 컴파일러나 CGo 의존성이 전혀 필요하지 않습니다.
 
