@@ -3,6 +3,7 @@ package git
 import (
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 )
 
@@ -126,7 +127,58 @@ func (c *Client) ResolveConflict(path, mode string) error {
 	return c.StageFile(path)
 }
 
-func resolveConflictMarkers(content, mode string) (string, error) {
+// ConflictHunkChoice specifies which side(s) of a single conflict hunk to keep.
+type ConflictHunkChoice struct {
+	UseOurs   bool
+	UseTheirs bool
+}
+
+// ResolveConflictWithHunkChoices resolves each conflict hunk in relPath using
+// choices, writes the result back, and stages the file.
+func (c *Client) ResolveConflictWithHunkChoices(relPath string, choices []ConflictHunkChoice) error {
+	abs, err := safeRepoPath(c.RepoPath, relPath)
+	if err != nil {
+		return fmt.Errorf("unsafe conflict path: %w", err)
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return fmt.Errorf("stat conflict %q: %w", relPath, err)
+	}
+	raw, err := os.ReadFile(abs)
+	if err != nil {
+		return fmt.Errorf("read conflict %q: %w", relPath, err)
+	}
+	if strings.IndexByte(string(raw), 0) >= 0 {
+		return fmt.Errorf("cannot apply per-hunk choices to binary conflict %q", relPath)
+	}
+	resolved, err := ResolveConflictHunks(string(raw), choices)
+	if err != nil {
+		return fmt.Errorf("resolve conflict %q: %w", relPath, err)
+	}
+	perm := info.Mode().Perm()
+	if perm == 0 {
+		perm = 0o644
+	}
+	if err := os.WriteFile(abs, []byte(resolved), perm); err != nil {
+		return fmt.Errorf("write resolved conflict %q: %w", relPath, err)
+	}
+	return c.StageFile(relPath)
+}
+
+type parsedConflictHunk struct {
+	prefix string
+	ours   []string
+	theirs []string
+}
+
+func isConflictSepMarker(trimmed string) bool {
+	if len(trimmed) < 7 {
+		return false
+	}
+	return strings.Trim(trimmed, "=") == "" || strings.HasPrefix(trimmed, "======= ") || strings.HasPrefix(trimmed, "=======\t")
+}
+
+func parseConflictSections(content string) ([]parsedConflictHunk, string, error) {
 	const (
 		stateNormal = iota
 		stateOurs
@@ -134,18 +186,10 @@ func resolveConflictMarkers(content, mode string) (string, error) {
 		stateTheirs
 	)
 	chunks := strings.SplitAfter(content, "\n")
-	var out strings.Builder
-	out.Grow(len(content))
-
-	state := stateNormal
+	var hunks []parsedConflictHunk
+	var normalBuf strings.Builder
 	var oursBuf, theirsBuf []string
-
-	isSepMarker := func(trimmed string) bool {
-		if len(trimmed) < 7 {
-			return false
-		}
-		return strings.Trim(trimmed, "=") == "" || strings.HasPrefix(trimmed, "======= ") || strings.HasPrefix(trimmed, "=======\t")
-	}
+	state := stateNormal
 
 	for i, chunk := range chunks {
 		if i == len(chunks)-1 && chunk == "" {
@@ -156,55 +200,128 @@ func resolveConflictMarkers(content, mode string) (string, error) {
 		case stateNormal:
 			if strings.HasPrefix(trimmed, "<<<<<<<") {
 				state = stateOurs
-				oursBuf = oursBuf[:0]
-				theirsBuf = theirsBuf[:0]
+				oursBuf = nil
+				theirsBuf = nil
 			} else {
-				out.WriteString(chunk)
+				normalBuf.WriteString(chunk)
 			}
 		case stateOurs:
 			if strings.HasPrefix(trimmed, "|||||||") {
 				state = stateBase
-			} else if isSepMarker(trimmed) {
+			} else if isConflictSepMarker(trimmed) {
 				state = stateTheirs
 			} else {
 				oursBuf = append(oursBuf, chunk)
 			}
 		case stateBase:
-			if isSepMarker(trimmed) {
+			if isConflictSepMarker(trimmed) {
 				state = stateTheirs
 			}
 		case stateTheirs:
 			if strings.HasPrefix(trimmed, ">>>>>>>") {
-				switch mode {
-				case ResolveConflictOurs:
-					for _, l := range oursBuf {
-						out.WriteString(l)
-					}
-				case ResolveConflictTheirs:
-					for _, l := range theirsBuf {
-						out.WriteString(l)
-					}
-				case ResolveConflictBoth:
-					for _, l := range oursBuf {
-						out.WriteString(l)
-					}
-					for _, l := range theirsBuf {
-						out.WriteString(l)
-					}
-				}
+				hunks = append(hunks, parsedConflictHunk{
+					prefix: normalBuf.String(),
+					ours:   oursBuf,
+					theirs: theirsBuf,
+				})
+				normalBuf.Reset()
+				oursBuf = nil
+				theirsBuf = nil
 				state = stateNormal
-				oursBuf = oursBuf[:0]
-				theirsBuf = theirsBuf[:0]
 			} else {
 				theirsBuf = append(theirsBuf, chunk)
 			}
 		}
 	}
 	if state != stateNormal {
-		return "", fmt.Errorf("unterminated conflict block")
+		return nil, "", fmt.Errorf("unterminated conflict block")
 	}
-	return out.String(), nil
+	return hunks, normalBuf.String(), nil
+}
+
+func applyConflictChoices(hunks []parsedConflictHunk, tail string, choices []ConflictHunkChoice) string {
+	var out strings.Builder
+	for i, h := range hunks {
+		out.WriteString(h.prefix)
+		ch := choices[i]
+		if ch.UseOurs {
+			for _, l := range h.ours {
+				out.WriteString(l)
+			}
+		}
+		if ch.UseTheirs {
+			for _, l := range h.theirs {
+				out.WriteString(l)
+			}
+		}
+	}
+	out.WriteString(tail)
+	return out.String()
+}
+
+// ResolveConflictHunks resolves each conflict hunk in content according to choices.
+func ResolveConflictHunks(content string, choices []ConflictHunkChoice) (string, error) {
+	hunks, tail, err := parseConflictSections(content)
+	if err != nil {
+		return "", err
+	}
+	if len(choices) != len(hunks) {
+		return "", fmt.Errorf("conflict hunk count mismatch: got %d choices for %d hunks", len(choices), len(hunks))
+	}
+	return applyConflictChoices(hunks, tail, choices), nil
+}
+
+func resolveConflictMarkers(content, mode string) (string, error) {
+	hunks, tail, err := parseConflictSections(content)
+	if err != nil {
+		return "", err
+	}
+	var choice ConflictHunkChoice
+	switch mode {
+	case ResolveConflictOurs:
+		choice = ConflictHunkChoice{UseOurs: true}
+	case ResolveConflictTheirs:
+		choice = ConflictHunkChoice{UseTheirs: true}
+	case ResolveConflictBoth:
+		choice = ConflictHunkChoice{UseOurs: true, UseTheirs: true}
+	}
+	choices := make([]ConflictHunkChoice, len(hunks))
+	for i := range choices {
+		choices[i] = choice
+	}
+	return applyConflictChoices(hunks, tail, choices), nil
 }
 
 // AbortMerge asks Git to restore the pre-merge state.
 func (c *Client) AbortMerge() error { _, err := c.run("merge", "--abort"); return err }
+
+// StagedMergeFiles returns staged file paths during a merge (excluding unmerged
+// conflict paths), sorted alphabetically.
+func (c *Client) StagedMergeFiles() ([]string, error) {
+	out, err := c.run("diff", "--cached", "--name-only", "--diff-filter=ACMRD", "-z")
+	if err != nil {
+		return nil, err
+	}
+	raw := strings.Split(strings.TrimRight(out, "\x00"), "\x00")
+	files := make([]string, 0, len(raw))
+	for _, p := range raw {
+		if p == "" {
+			continue
+		}
+		files = append(files, p)
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+// ReopenConflictFile restores conflict markers for a staged/resolved file and
+// moves it back to unmerged/conflicted state in the index.
+func (c *Client) ReopenConflictFile(relPath string) error {
+	if _, err := safeRepoPath(c.RepoPath, relPath); err != nil {
+		return fmt.Errorf("unsafe conflict path: %w", err)
+	}
+	if _, err := c.run("checkout", "-m", "--", relPath); err != nil {
+		return fmt.Errorf("reopen conflict %q: %w", relPath, err)
+	}
+	return nil
+}
