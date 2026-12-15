@@ -4469,8 +4469,11 @@ func TestCommitListClickDetailToggleAndQuickPreview(t *testing.T) {
 		}
 		assertNoMissingBg(t, "DoubleClickFromOpen_"+mode, app.View())
 		app.closeModal()
+		if app.detailHidden || !app.isDetailPaneVisible() {
+			t.Fatalf("%s (detailHidden started false): expected closing ModalQuickPreview to restore detailHidden=false", mode)
+		}
 
-		// A fresh 3rd click reopens detailHidden=false without re-opening ModalQuickPreview
+		// A fresh 3rd click keeps detailHidden=false without re-opening ModalQuickPreview
 		app.Update(tea.MouseMsg{X: commitX, Y: y0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 		if app.modal.Kind != ModalNone {
 			t.Fatalf("%s: 3rd click after modal close should not re-open ModalQuickPreview, got %v", mode, app.modal.Kind)
@@ -4502,6 +4505,9 @@ func TestCommitListClickDetailToggleAndQuickPreview(t *testing.T) {
 	}
 	assertNoMissingBg(t, "DoubleClickFromHidden_vertical", app.View())
 	app.closeModal()
+	if !app.detailHidden || app.isDetailPaneVisible() {
+		t.Fatalf("vertical (detailHidden started true): expected closing ModalQuickPreview to keep detailHidden=true")
+	}
 
 	// 5. Double-click starting from detailHidden=true in horizontal mode (including row below topH where detail pane sits after Click 1)
 	app.layoutMode = "horizontal"
@@ -4531,6 +4537,10 @@ func TestCommitListClickDetailToggleAndQuickPreview(t *testing.T) {
 		t.Fatalf("horizontal (detailHidden started true): expected detailHidden=true after double-click")
 	}
 	assertNoMissingBg(t, "DoubleClickFromHidden_horizontal", app.View())
+	app.closeModal()
+	if !app.detailHidden || app.isDetailPaneVisible() {
+		t.Fatalf("horizontal (detailHidden started true): expected closing ModalQuickPreview to keep detailHidden=true")
+	}
 }
 
 func TestStandaloneAppFontSettingInSettingsModal(t *testing.T) {
@@ -4662,5 +4672,180 @@ func TestStandaloneAppFontSettingInSettingsModal(t *testing.T) {
 	app.activateSettingsRow(12)
 	if app.modal.Kind != ModalLicenses || !app.modal.ReturnToSettings {
 		t.Fatalf("expected row 12 in standalone Settings to open ModalLicenses, got kind=%v return=%v", app.modal.Kind, app.modal.ReturnToSettings)
+	}
+}
+
+func TestGitErrorModalScrollAndFixWithAssistant(t *testing.T) {
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prevProfile)
+	prevMode := TransparentMode
+	defer func() { TransparentMode = prevMode }()
+
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	app := makeTestApp()
+	app.SetTransparent(false)
+	app.SetTheme("sparkle-light")
+	app.SetLanguage("ko")
+	app.cfg.AIAgent = "claude"
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 28})
+	app.activeView = ViewLocalChanges
+
+	var longLines []string
+	longLines = append(longLines, "To github.com:org/sparklegit.git")
+	longLines = append(longLines, " ! [rejected]        main -> main (non-fast-forward)")
+	longLines = append(longLines, "error: failed to push some refs to 'github.com:org/sparklegit.git'")
+	for i := 1; i <= 25; i++ {
+		longLines = append(longLines, fmt.Sprintf("hint: line %02d updates were rejected because remote contains work you do not have locally", i))
+	}
+	errMsg := strings.Join(longLines, "\n")
+
+	// 1. gitOpDoneMsg with error opens ModalGitError preserving multi-line body
+	app.Update(gitOpDoneMsg{
+		repoPath: app.activeRepoPath(),
+		action:   "Push",
+		err:      fmt.Errorf("%s", errMsg),
+	})
+	if app.modal.Kind != ModalGitError {
+		t.Fatalf("expected ModalGitError after gitOpDoneMsg error, got %v", app.modal.Kind)
+	}
+	if app.modal.ErrorTitle != "Push failed" {
+		t.Fatalf("expected ErrorTitle 'Push failed', got %q", app.modal.ErrorTitle)
+	}
+	if !strings.Contains(app.modal.ErrorBody, "non-fast-forward") || !strings.Contains(app.modal.ErrorBody, "line 25") {
+		t.Fatalf("expected full multi-line ErrorBody preserved, got %q", app.modal.ErrorBody)
+	}
+	if app.statusErr == "" {
+		t.Fatalf("expected statusErr set as well")
+	}
+
+	// Render Korean modal and verify opaque backgrounds + Korean buttons
+	koView := app.View()
+	assertNoMissingBg(t, "ModalGitError_ko", koView)
+	koPlain := ansi.Strip(koView)
+	if !strings.Contains(koPlain, "Push failed") || !strings.Contains(koPlain, "Assistant로 해결") || !strings.Contains(koPlain, "닫기") {
+		t.Fatalf("expected Korean Git error modal title and buttons, got:\n%s", koPlain)
+	}
+	if app.modal.ErrorViewH <= 0 || app.modal.ErrorTotal <= app.modal.ErrorViewH {
+		t.Fatalf("expected scrollable error modal (ErrorTotal > ErrorViewH), got total=%d viewH=%d", app.modal.ErrorTotal, app.modal.ErrorViewH)
+	}
+
+	// 2. Scroll with j / k / mouse wheel
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if app.modal.ErrorOffset != 1 {
+		t.Fatalf("expected 'j' to scroll ErrorOffset to 1, got %d", app.modal.ErrorOffset)
+	}
+	app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+	if app.modal.ErrorOffset != 0 {
+		t.Fatalf("expected 'k' to scroll ErrorOffset back to 0, got %d", app.modal.ErrorOffset)
+	}
+	app.Update(tea.MouseMsg{X: app.modal.ContentX + 4, Y: app.modal.ContentY + app.modal.ErrorTopY + 1, Button: tea.MouseButtonWheelDown})
+	if app.modal.ErrorOffset == 0 {
+		t.Fatalf("expected wheel down to advance ErrorOffset > 0")
+	}
+	prevOff := app.modal.ErrorOffset
+	app.Update(tea.MouseMsg{X: app.modal.ContentX + 4, Y: app.modal.ContentY + app.modal.ErrorTopY + 1, Button: tea.MouseButtonWheelUp})
+	if app.modal.ErrorOffset >= prevOff {
+		t.Fatalf("expected wheel up to reduce ErrorOffset from %d, got %d", prevOff, app.modal.ErrorOffset)
+	}
+
+	// 3. Seed an existing AI conversation to verify fixGitErrorWithAssistant starts a fresh chat
+	app.aiChat.CurrentSessionID = "old-session-123"
+	app.aiChat.CLISessionID = "cli-old-456"
+	app.aiChat.Entries = []aiChatEntry{
+		{Role: "user", Content: "previous unrelated question"},
+		{Role: "assistant", Content: "previous unrelated answer"},
+	}
+
+	// Click "git_err:fix_ai"
+	var fixHit *modalHit
+	for i := range app.modal.RelHits {
+		if app.modal.RelHits[i].ID == "git_err:fix_ai" {
+			fixHit = &app.modal.RelHits[i]
+			break
+		}
+	}
+	if fixHit == nil {
+		t.Fatalf("expected git_err:fix_ai hit region, got %+v", app.modal.RelHits)
+	}
+	app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + fixHit.X1 + 1,
+		Y:      app.modal.ContentY + fixHit.Y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	if app.modal.Kind != ModalNone {
+		t.Fatalf("expected clicking git_err:fix_ai to close modal, got %v", app.modal.Kind)
+	}
+	if app.activeView != ViewCommits {
+		t.Fatalf("expected ViewLocalChanges to switch to ViewCommits so AI drawer is visible, got %v", app.activeView)
+	}
+	if !app.aiPanelOpen || app.focus != FocusAI || !app.isAIDrawerVisible() {
+		t.Fatalf("expected AI drawer open and focused, got open=%v focus=%v visible=%v", app.aiPanelOpen, app.focus, app.isAIDrawerVisible())
+	}
+	hasOldSession := false
+	for _, s := range app.aiChat.Sessions {
+		if s.ID == "old-session-123" {
+			hasOldSession = true
+			break
+		}
+	}
+	if !hasOldSession {
+		t.Fatalf("expected previous AI session saved before starting fresh chat, got %+v", app.aiChat.Sessions)
+	}
+	if app.aiChat.CurrentSessionID == "old-session-123" || app.aiChat.CLISessionID != "" {
+		t.Fatalf("expected fresh session state (new session ID, cleared CLISessionID), got sid=%q cli=%q", app.aiChat.CurrentSessionID, app.aiChat.CLISessionID)
+	}
+	if len(app.aiChat.Entries) != 1 || app.aiChat.Entries[0].Role != "user" {
+		t.Fatalf("expected 1 fresh user prompt entry, got %+v", app.aiChat.Entries)
+	}
+	if !strings.Contains(app.aiChat.Entries[0].Content, "Push failed") || !strings.Contains(app.aiChat.Entries[0].Content, "non-fast-forward") {
+		t.Fatalf("expected queued prompt to contain error title & body, got %q", app.aiChat.Entries[0].Content)
+	}
+	// Stop any background stream started by submitAIHelperText before continuing
+	app.stopAIHelper()
+
+	// 4. When AI is disabled (AgentOff), git_err:fix_ai is hidden & clicking git_err:close closes modal
+	app.SetLanguage("en")
+	app.cfg.AIAgent = ai.AgentOff
+	app.Update(gitOpDoneMsg{
+		repoPath: app.activeRepoPath(),
+		action:   "Pull",
+		err:      fmt.Errorf("fatal: couldn't find remote ref main"),
+	})
+	if app.modal.Kind != ModalGitError {
+		t.Fatalf("expected ModalGitError when AI disabled, got %v", app.modal.Kind)
+	}
+	enView := app.View()
+	assertNoMissingBg(t, "ModalGitError_ai_off", enView)
+	enPlain := ansi.Strip(enView)
+	if strings.Contains(enPlain, "Fix with Assistant") {
+		t.Fatalf("expected Fix with Assistant hidden when AgentOff, got:\n%s", enPlain)
+	}
+	if !strings.Contains(enPlain, "Close") {
+		t.Fatalf("expected Close button in English, got:\n%s", enPlain)
+	}
+	var closeHit *modalHit
+	for i := range app.modal.RelHits {
+		if app.modal.RelHits[i].ID == "git_err:fix_ai" {
+			t.Fatalf("expected no git_err:fix_ai hit region when AgentOff")
+		}
+		if app.modal.RelHits[i].ID == "git_err:close" {
+			closeHit = &app.modal.RelHits[i]
+		}
+	}
+	if closeHit == nil {
+		t.Fatalf("expected git_err:close hit region, got %+v", app.modal.RelHits)
+	}
+	app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + closeHit.X1 + 1,
+		Y:      app.modal.ContentY + closeHit.Y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	if app.modal.Kind != ModalNone {
+		t.Fatalf("expected clicking git_err:close to close modal, got %v", app.modal.Kind)
 	}
 }

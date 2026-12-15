@@ -1354,6 +1354,11 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.opErr != nil {
 			m.statusErr = msg.opErr.Error()
+			title := "Stage failed"
+			if msg.staged {
+				title = "Unstage failed"
+			}
+			m.openGitErrorModal(title, msg.opErr.Error())
 			return m, nil
 		}
 		m.statusErr = ""
@@ -1383,6 +1388,7 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busyAction = ""
 		if msg.err != nil {
 			m.statusErr = fmt.Sprintf("%s failed: %v", msg.action, msg.err)
+			m.openGitErrorModal(msg.action+" failed", msg.err.Error())
 			return m, nil
 		}
 		m.statusErr = ""
@@ -2951,11 +2957,13 @@ func (m *App) handleCommitRowClick(cIdx, screenX, mouseY int) tea.Cmd {
 		cmd = m.selectCommitCmd(cIdx)
 	}
 	if isDouble {
+		wasOpen := !m.detailHidden && !m.commitsView.LastClickFromHidden
 		m.commitsView.LastClickIdx = -1
 		m.commitsView.LastClickTime = time.Time{}
 		m.commitsView.LastClickFromHidden = false
 		m.setDetailHidden(true)
 		qpCmd := m.openQuickPreviewCommit(m.commits[cIdx].Hash)
+		m.modal.RestoreDetailOnClose = wasOpen
 		if cmd != nil && qpCmd != nil {
 			return tea.Batch(cmd, qpCmd)
 		}
@@ -3609,6 +3617,36 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.modal.LicensesOffset = maxOff
 		case "enter", "q":
 			m.dismissModalBackOrClose()
+		}
+		return m, nil
+
+	case ModalGitError:
+		viewH := max(1, m.modal.ErrorViewH)
+		maxOff := max(0, m.modal.ErrorTotal-viewH)
+		switch key {
+		case "up", "k":
+			m.modal.ErrorOffset = clamp(m.modal.ErrorOffset-1, 0, maxOff)
+		case "down", "j":
+			m.modal.ErrorOffset = clamp(m.modal.ErrorOffset+1, 0, maxOff)
+		case "pgup", "ctrl+u":
+			m.modal.ErrorOffset = clamp(m.modal.ErrorOffset-max(1, viewH/2), 0, maxOff)
+		case "pgdown", "ctrl+d":
+			m.modal.ErrorOffset = clamp(m.modal.ErrorOffset+max(1, viewH/2), 0, maxOff)
+		case "g", "home":
+			m.modal.ErrorOffset = 0
+		case "G", "end":
+			m.modal.ErrorOffset = maxOff
+		case "left", "right", "tab", "shift+tab":
+			if !m.isAIDisabled() {
+				m.modal.ErrorFocusBtn = 1 - m.modal.ErrorFocusBtn
+			}
+		case "enter":
+			if m.modal.ErrorFocusBtn == 0 && !m.isAIDisabled() {
+				return m, m.fixGitErrorWithAssistant()
+			}
+			m.closeModal()
+		case "q":
+			m.closeModal()
 		}
 		return m, nil
 
@@ -4674,6 +4712,13 @@ func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			m.modal.LicensesOffset = (y * maxOff) / max(1, viewH-1)
 			return m, nil
 		}
+		if m.draggingScrollbar == "git_error" && m.modal.Kind == ModalGitError {
+			viewH := max(1, m.modal.ErrorViewH)
+			y := clamp(relY-m.modal.ErrorTopY, 0, viewH-1)
+			maxOff := max(0, m.modal.ErrorTotal-viewH)
+			m.modal.ErrorOffset = (y * maxOff) / max(1, viewH-1)
+			return m, nil
+		}
 		if m.draggingScrollbar == "quick_launch" && m.modal.Kind == ModalQuickLaunch {
 			viewH := max(1, m.modal.QLViewH)
 			y := clamp(relY-m.modal.QLTopY, 0, viewH-1)
@@ -4802,6 +4847,11 @@ func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			m.modal.LicensesOffset = clamp(m.modal.LicensesOffset+delta, 0, maxOff)
 			return m, nil
 		}
+		if m.modal.Kind == ModalGitError {
+			maxOff := max(0, m.modal.ErrorTotal-max(1, m.modal.ErrorViewH))
+			m.modal.ErrorOffset = clamp(m.modal.ErrorOffset+delta, 0, maxOff)
+			return m, nil
+		}
 		switch m.modal.Kind {
 		case ModalCreateIssue:
 			scrollTextarea(&m.modal.IssueBodyInput, delta)
@@ -4882,6 +4932,14 @@ func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			m.modal.LicensesOffset = (y * maxOff) / max(1, viewH-1)
 			return m, nil
 		}
+		if m.modal.Kind == ModalGitError && m.modal.ErrorViewH > 0 && m.modal.ErrorTotal > m.modal.ErrorViewH && relX >= innerW-1 && relY >= m.modal.ErrorTopY && relY < m.modal.ErrorTopY+m.modal.ErrorViewH {
+			m.draggingScrollbar = "git_error"
+			viewH := max(1, m.modal.ErrorViewH)
+			y := clamp(relY-m.modal.ErrorTopY, 0, viewH-1)
+			maxOff := max(0, m.modal.ErrorTotal-viewH)
+			m.modal.ErrorOffset = (y * maxOff) / max(1, viewH-1)
+			return m, nil
+		}
 		if m.modal.Kind == ModalQuickLaunch && relX >= innerW-1 && relY >= m.modal.QLTopY && relY < m.modal.QLTopY+m.modal.QLViewH {
 			if m.modal.QLTab == 0 || (m.ghClient != nil && !m.modal.QLLoadingRepos) {
 				m.draggingScrollbar = "quick_launch"
@@ -4960,8 +5018,10 @@ func (m *App) cycleWorkspaceFocus(dir int) tea.Cmd {
 
 func (m *App) handleModalAction(id string) tea.Cmd {
 	switch id {
-	case "modal:close", "confirm:cancel", "fp:close", "qp:close":
+	case "modal:close", "confirm:cancel", "fp:close", "qp:close", "git_err:close":
 		m.dismissActiveModal()
+	case "git_err:fix_ai":
+		return m.fixGitErrorWithAssistant()
 	case "modal:back":
 		m.dismissModalBackOrClose()
 	case "sbs:prev_file":
@@ -5331,6 +5391,7 @@ func (m *App) executeConfirmedAction() tea.Cmd {
 	case "init_repo":
 		if err := git.InitRepo(c.Payload); err != nil {
 			m.statusErr = "Init failed: " + err.Error()
+			m.openGitErrorModal("Init failed", err.Error())
 			return nil
 		}
 		m.welcome.Active = false
@@ -9579,6 +9640,77 @@ func (m *App) pushWithOptionsCmd(opts git.PushOptions) tea.Cmd {
 
 func (m *App) pushCmd() tea.Cmd {
 	return m.pushWithOptionsCmd(git.PushOptions{})
+}
+
+func (m *App) openGitErrorModal(title, errMsg string) {
+	m.closeModal()
+	m.modal.Kind = ModalGitError
+	m.modal.ErrorTitle = strings.TrimSpace(title)
+	if m.modal.ErrorTitle == "" {
+		if m.lang == "ko" {
+			m.modal.ErrorTitle = "Git 작업 실패"
+		} else {
+			m.modal.ErrorTitle = "Git operation failed"
+		}
+	}
+	m.modal.ErrorBody = strings.TrimSpace(errMsg)
+	m.modal.ErrorOffset = 0
+	m.modal.ErrorTopY = 0
+	m.modal.ErrorViewH = 0
+	m.modal.ErrorTotal = 0
+	if m.isAIDisabled() {
+		m.modal.ErrorFocusBtn = 1
+	} else {
+		m.modal.ErrorFocusBtn = 0
+	}
+}
+
+func (m *App) fixGitErrorWithAssistant() tea.Cmd {
+	title := strings.TrimSpace(m.modal.ErrorTitle)
+	body := strings.TrimSpace(m.modal.ErrorBody)
+	m.closeModal()
+	if m.isAIDisabled() {
+		return nil
+	}
+	if m.activeView == ViewLocalChanges {
+		m.activeView = ViewCommits
+		m.sidebar.Mode = sidebarModeGit
+		m.sidebar.NavCursor = 0
+		m.persistActiveViewState(false)
+	}
+	clearCmd := m.clearAIHelperChat()
+	openCmd := m.openAIHelperPanel()
+
+	var prompt string
+	if m.lang == "ko" {
+		if body != "" {
+			prompt = fmt.Sprintf("다음 Git 오류가 발생했습니다 (%s). 원인을 설명하고 해결 방법을 알려주세요.\n\n```\n%s\n```", title, body)
+		} else {
+			prompt = fmt.Sprintf("다음 Git 오류가 발생했습니다: %s. 원인을 설명하고 해결 방법을 알려주세요.", title)
+		}
+	} else {
+		if body != "" {
+			prompt = fmt.Sprintf("Git operation failed (%s). Please explain the cause and help me resolve it:\n\n```\n%s\n```", title, body)
+		} else {
+			prompt = fmt.Sprintf("Git operation failed: %s. Please explain the cause and help me resolve it.", title)
+		}
+	}
+
+	submitCmd := m.submitAIHelperText(prompt)
+	var cmds []tea.Cmd
+	if clearCmd != nil {
+		cmds = append(cmds, clearCmd)
+	}
+	if openCmd != nil {
+		cmds = append(cmds, openCmd)
+	}
+	if submitCmd != nil {
+		cmds = append(cmds, submitCmd)
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *App) deleteBranchCmd(name string, force bool) tea.Cmd {

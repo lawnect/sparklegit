@@ -1407,3 +1407,18 @@ func TestChatAutoModeFlagsAndPrompt(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildChatPromptIncludesAppGuide(t *testing.T) {
+	prompt := buildChatPrompt(ChatContext{Branch: "main"}, nil)
+	for _, want := range []string{
+		"<sparklegit_app_guide>",
+		"</sparklegit_app_guide>",
+		"Auto-run",
+		"Settings",
+		"⌘T",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("expected %q in buildChatPrompt output:\n%s", want, prompt)
+		}
+	}
+}

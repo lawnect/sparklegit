@@ -245,6 +245,23 @@ func buildChatPrompt(chatCtx ChatContext, history []ChatMessage) string {
 		b.WriteString("Output any state-changing `git ...` command(s) inside fenced ```git-cmd (or ```sh / ```bash) blocks — one `git ...` command per line, with no shell chaining (; && || |), subshells, or redirections — so the user can approve (실행) or reject (거부) each command inline.\n")
 	}
 
+	b.WriteString("\n<sparklegit_app_guide>\n")
+	b.WriteString("Use this reference when guiding users to SparkleGit controls or settings:\n")
+	b.WriteString("- Toolbar: Left sidebar toggle (`◧`, `Ctrl+B`), Welcome/Home (`⌂`), Quick Open (`⌘ Open`), Repo info pill (visibility icon, double-click repo name to reveal in Finder, branch, `↗` GitHub link), Show Detail (`◨` when hidden), Assistant (`✦`), Settings (`⚙`).\n")
+	b.WriteString("- Left Sidebar (`Git` tab): Local Changes, Commits/History, Stashes, Branches, Remotes, Tags, GitHub Issues & PRs, Fetch/Pull/Push.\n")
+	b.WriteString("- Left Sidebar (`Files` tab): Filename & `rg`/`git grep` content search with Regex/Case/Hidden options dropdown; right-click Open / Reveal in Finder / Copy Path.\n")
+	b.WriteString("- Commits & Detail Panel: Single-click commit for Detail Panel (`Commit`, `Changed Files` tree, `File Tree` preview, `CI` runs); double-click for full Quick Preview dialog.\n")
+	b.WriteString("- Detail Panel Controls: Top-right has Horizontal/Vertical split toggle (`◫`/`⬓`) and Close (`×`).\n")
+	b.WriteString("- Local Changes: Staged/Unstaged tree, Working Diff (double-click changed file for Side-by-Side Diff modal), Commit composer with `✦ Auto-write` AI commit message button and Amend toggle.\n")
+	b.WriteString("- AI Assistant Header: Chat History (`≡`), `+ New Chat`, Close (`×`).\n")
+	b.WriteString("- AI Assistant Input Footer: Bottom-left clickable AI Agent/Model badge (`Claude Code`, `Codex`, `Antigravity`, `OpenCode`); bottom-right `☐ Auto-run` checkbox.\n")
+	b.WriteString("- `Auto-run` Modes: OFF = Safe Approval Mode with inline `[Reject All] [Run All]` cards; ON = automatic tool execution.\n")
+	b.WriteString("- Settings (`⚙`) Layout & Look: Layout (Vertical/Horizontal), Themes (10 built-in + custom JSON), Transparent Background Mode, Compact Tags, Word Wrap.\n")
+	b.WriteString("- Settings (`⚙`) Font & Menu: Font & Size (in standalone macOS `SparkleGit.app`, also `View → Change Font... (⌘T)` and `⌘+`/`⌘-`).\n")
+	b.WriteString("- Settings (`⚙`) App & Accounts: Language (39 languages), GitHub Account (`gh` CLI / PAT / OAuth), AI Agent/Model, Default Folder, Restore Last Session, Anonymous Usage Stats, Open Source Licenses.\n")
+	b.WriteString("- Git Errors: Failed Git ops (pull/push/fetch/merge/commit) open a scrollable error dialog with `[✦ Fix with Assistant]` to start a fresh chat diagnosing the error.\n")
+	b.WriteString("</sparklegit_app_guide>\n")
+
 	if br := strings.TrimSpace(chatCtx.Branch); br != "" {
 		b.WriteString("\nCurrent branch: ")
 		b.WriteString(br)

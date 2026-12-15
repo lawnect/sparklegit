@@ -43,6 +43,7 @@ const (
 	ModalSideBySideDiff
 	ModalFilePreview
 	ModalQuickPreview
+	ModalGitError
 )
 
 type modalHit struct {
@@ -206,8 +207,18 @@ type modalState struct {
 	FilePreview  filePreviewState
 	QuickPreview quickPreviewState
 
-	// Sub-modal navigation back to Settings
-	ReturnToSettings bool
+	// Git Error modal
+	ErrorTitle    string
+	ErrorBody     string
+	ErrorOffset   int
+	ErrorTopY     int
+	ErrorViewH    int
+	ErrorTotal    int
+	ErrorFocusBtn int // 0 = Fix with Assistant (when AI enabled), 1 = Close
+
+	// Sub-modal navigation back to Settings / restoring hidden detail pane
+	ReturnToSettings     bool
+	RestoreDetailOnClose bool
 
 	// Shared modal mouse hit regions (screen bounds & content-relative button hits)
 	RelHits  []modalHit
@@ -369,7 +380,18 @@ func (m *App) closeModal() {
 	m.modal.LicensesViewH = 0
 	m.modal.LicensesTotal = 0
 	m.modal.FontFieldFocus = 0
+	m.modal.ErrorTitle = ""
+	m.modal.ErrorBody = ""
+	m.modal.ErrorOffset = 0
+	m.modal.ErrorTopY = 0
+	m.modal.ErrorViewH = 0
+	m.modal.ErrorTotal = 0
+	m.modal.ErrorFocusBtn = 0
 	m.modal.ReturnToSettings = false
+	if m.modal.RestoreDetailOnClose {
+		m.modal.RestoreDetailOnClose = false
+		m.setDetailHidden(false)
+	}
 	m.modal.Kind = ModalNone
 	m.hoverTooltip = tooltipState{}
 	m.modal.TokenInput.Blur()
@@ -484,7 +506,7 @@ func (m *App) modalInnerWidthForKind() int {
 		boxW = clamp(m.width-6, 44, 52)
 	case ModalAgentPicker:
 		boxW = clamp(m.width-6, 56, 72)
-	case ModalLicenses:
+	case ModalLicenses, ModalGitError:
 		boxW = clamp(m.width-6, 56, 74)
 	case ModalSideBySideDiff, ModalFilePreview, ModalQuickPreview:
 		boxW = clamp((m.width*92)/100, 48, max(48, m.width-4))
@@ -626,6 +648,8 @@ func (m *App) renderModalOverlay(bgView string) string {
 	case ModalQuickPreview:
 		innerH := clamp((m.height*86)/100-4, 12, max(12, m.height-6))
 		content = m.renderQuickPreviewModal(innerW, innerH)
+	case ModalGitError:
+		content = m.renderGitErrorModal(innerW)
 	}
 
 	// Paint every line of modal content to exact solid ColorSidebarBg width so background never bleeds through.
@@ -647,7 +671,8 @@ func (m *App) renderModalOverlay(bgView string) string {
 
 	borderFg := ColorBorderActive
 	if (m.modal.Kind == ModalConfirm && m.modal.Confirm.Danger) ||
-		(m.modal.Kind == ModalPush && m.modal.Push.Mode == 0 && m.modal.Push.ForceWithLease) {
+		(m.modal.Kind == ModalPush && m.modal.Push.Mode == 0 && m.modal.Push.ForceWithLease) ||
+		m.modal.Kind == ModalGitError {
 		borderFg = ColorRed
 	}
 	boxSt := lipgloss.NewStyle().
@@ -3505,5 +3530,163 @@ func (m *App) renderConfirmModal(innerW int) string {
 		{ID: "confirm:confirm", Label: m.tr.ConfirmConfirmBtn, Selected: c.Cursor == 0, Danger: c.Danger},
 		{ID: "confirm:cancel", Label: m.tr.ConfirmCancelBtn, Selected: c.Cursor == 1},
 	})
+	return strings.Join(lines, "\n")
+}
+
+func (m *App) renderGitErrorModal(innerW int) string {
+	title := strings.TrimSpace(m.modal.ErrorTitle)
+	if title == "" {
+		if m.lang == "ko" {
+			title = "Git 작업 실패"
+		} else {
+			title = "Git operation failed"
+		}
+	}
+
+	lines := make([]string, 0, 20)
+	lines = append(lines, m.renderModalHeader("✗ "+title, StyleModalTitle.Foreground(ColorRed), innerW), m.modalDashDiv(innerW))
+	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
+
+	rawBody := strings.ReplaceAll(m.modal.ErrorBody, "\r\n", "\n")
+	rawBody = strings.ReplaceAll(rawBody, "\r", "\n")
+	rawBody = strings.ReplaceAll(rawBody, "\t", "    ")
+	rawBody = strings.TrimSpace(rawBody)
+
+	contentW := max(10, innerW-1)
+	wrapW := max(12, contentW-2)
+	var wrappedLines []string
+	if rawBody == "" {
+		wrappedLines = wrapPlainLines(title, wrapW)
+	} else {
+		for _, ln := range strings.Split(rawBody, "\n") {
+			if ln == "" {
+				wrappedLines = append(wrappedLines, "")
+				continue
+			}
+			wrappedLines = append(wrappedLines, wrapPlainLines(ln, wrapW)...)
+		}
+	}
+	if len(wrappedLines) == 0 {
+		wrappedLines = []string{title}
+	}
+
+	maxViewH := clamp(m.height-12, 4, 14)
+	viewH := min(maxViewH, max(1, len(wrappedLines)))
+	maxOff := max(0, len(wrappedLines)-viewH)
+	m.modal.ErrorOffset = clamp(m.modal.ErrorOffset, 0, maxOff)
+	m.modal.ErrorTopY = len(lines)
+	m.modal.ErrorViewH = viewH
+	m.modal.ErrorTotal = len(wrappedLines)
+
+	boxBg := ColorPanelHeaderBg
+	sb := renderModalScrollbar(viewH, len(wrappedLines), m.modal.ErrorOffset)
+	for r := 0; r < viewH; r++ {
+		idx := m.modal.ErrorOffset + r
+		if idx >= len(wrappedLines) {
+			lines = append(lines, padStyledRight("", contentW, boxBg)+sb[r])
+			continue
+		}
+		txt := wrappedLines[idx]
+		trimmed := strings.ToLower(strings.TrimSpace(txt))
+		fg := ColorText
+		if strings.HasPrefix(trimmed, "fatal:") || strings.HasPrefix(trimmed, "error:") || strings.HasPrefix(trimmed, "!") {
+			fg = ColorRed
+		}
+		styled := lipgloss.NewStyle().Background(boxBg).Foreground(fg).Render(" " + txt)
+		lines = append(lines, padStyledRight(styled, contentW, boxBg)+sb[r])
+	}
+
+	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
+	lines = append(lines, m.modalDashDiv(innerW))
+
+	footerY := len(lines)
+	aiEnabled := !m.isAIDisabled()
+	if !aiEnabled {
+		m.modal.ErrorFocusBtn = 1
+	} else {
+		m.modal.ErrorFocusBtn = clamp(m.modal.ErrorFocusBtn, 0, 1)
+	}
+
+	type footerBtn struct {
+		id     string
+		render string
+		width  int
+	}
+	var btns []footerBtn
+	if aiEnabled {
+		fixText := "Fix with Assistant"
+		if m.lang == "ko" {
+			fixText = "Assistant로 해결"
+		}
+		var fixBtn string
+		if m.modal.ErrorFocusBtn == 0 {
+			fixBtn = lipgloss.NewStyle().
+				Background(ColorSelectionBg).
+				Foreground(ColorSelectionFg).
+				Bold(true).
+				Padding(0, 2).
+				Render("✦ " + fixText)
+		} else {
+			padBg := lipgloss.NewStyle().Background(ColorButtonBg).Render("  ")
+			star := lipgloss.NewStyle().Background(ColorButtonBg).Foreground(ColorPurple).Bold(true).Render("✦ ")
+			lbl := lipgloss.NewStyle().Background(ColorButtonBg).Foreground(ColorButtonFg).Render(fixText)
+			fixBtn = padBg + star + lbl + padBg
+		}
+		btns = append(btns, footerBtn{id: "git_err:fix_ai", render: fixBtn, width: lipgloss.Width(fixBtn)})
+	}
+
+	closeFocused := !aiEnabled || m.modal.ErrorFocusBtn == 1
+	closeSt := lipgloss.NewStyle().Background(ColorButtonBg).Foreground(ColorButtonFg).Padding(0, 2)
+	if closeFocused {
+		closeSt = lipgloss.NewStyle().Background(ColorSelectionBg).Foreground(ColorSelectionFg).Bold(true).Padding(0, 2)
+	}
+	closeBtn := closeSt.Render(m.tr.BtnClose)
+	btns = append(btns, footerBtn{id: "git_err:close", render: closeBtn, width: lipgloss.Width(closeBtn)})
+
+	totalBtnW := 0
+	for i, b := range btns {
+		if i > 0 {
+			totalBtnW++ // 1-space gap between buttons
+		}
+		totalBtnW += b.width
+	}
+
+	leftStr := ""
+	leftW := 0
+	if len(wrappedLines) > viewH {
+		hint := " ↑/↓ scroll"
+		if m.lang == "ko" {
+			hint = " ↑/↓ 스크롤"
+		}
+		availLeft := innerW - totalBtnW - 1
+		if availLeft >= 4 {
+			hint = truncateText(hint, availLeft)
+			leftStr = lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextDim).Render(hint)
+			leftW = lipgloss.Width(leftStr)
+		}
+	}
+
+	gapW := max(1, innerW-leftW-totalBtnW)
+	gap := lipgloss.NewStyle().Background(ColorSidebarBg).Render(strings.Repeat(" ", gapW))
+	btnGap := lipgloss.NewStyle().Background(ColorSidebarBg).Render(" ")
+	curX := leftW + gapW
+	var row strings.Builder
+	row.WriteString(leftStr)
+	row.WriteString(gap)
+	for i, b := range btns {
+		if i > 0 {
+			row.WriteString(btnGap)
+			curX++
+		}
+		m.modal.RelHits = append(m.modal.RelHits, modalHit{
+			X1: curX,
+			X2: curX + b.width,
+			Y:  footerY,
+			ID: b.id,
+		})
+		row.WriteString(b.render)
+		curX += b.width
+	}
+	lines = append(lines, padStyledRight(row.String(), innerW, ColorSidebarBg))
 	return strings.Join(lines, "\n")
 }

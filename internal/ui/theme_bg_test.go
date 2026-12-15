@@ -448,6 +448,18 @@ func TestAllComponentsOpaqueLightNoBlackHoles(t *testing.T) {
 	check("ModalConfirm(danger)")
 	app.closeModal()
 
+	app.cfg.AIAgent = "claude"
+	app.openGitErrorModal("Push failed", "To github.com:org/repo.git\n ! [rejected]        main -> main (non-fast-forward)\nerror: failed to push some refs\nhint: Updates were rejected because the tip of your current branch is behind\nfatal: cannot lock ref")
+	app.modal.ErrorFocusBtn = 0
+	check("ModalGitError(focus0)")
+	app.modal.ErrorFocusBtn = 1
+	check("ModalGitError(focus1)")
+	app.cfg.AIAgent = ai.AgentOff
+	app.openGitErrorModal("Pull failed", "fatal: couldn't find remote ref main")
+	check("ModalGitError(ai_off)")
+	app.cfg.AIAgent = "claude"
+	app.closeModal()
+
 	// Right-anchored floating AI Overlay Drawer in Vertical and Horizontal split (empty + chat)
 	app.activeView = ViewCommits
 	app.layoutMode = "vertical"
