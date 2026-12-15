@@ -83,11 +83,29 @@ private func lookupFont(named name: String, size: CGFloat) -> NSFont? {
 }
 
 @MainActor
+private func withNerdFontFallback(_ font: NSFont) -> NSFont {
+    if font.fontName == FontConfig.primaryPostScriptName {
+        return font
+    }
+    let size = font.pointSize
+    guard let nerdFont = NSFont(name: FontConfig.primaryPostScriptName, size: size)
+        ?? NSFont(name: FontConfig.fallbackFamilyName, size: size) else {
+        return font
+    }
+    var cascade = (font.fontDescriptor.object(forKey: .cascadeList) as? [NSFontDescriptor]) ?? []
+    cascade.append(nerdFont.fontDescriptor)
+    let descriptor = font.fontDescriptor.addingAttributes([
+        .cascadeList: cascade
+    ])
+    return NSFont(descriptor: descriptor, size: size) ?? font
+}
+
+@MainActor
 private func resolveTerminalFont(size: CGFloat) -> NSFont {
     let clamped = clampFontSize(size)
     if let customName = savedFontName(),
        let customFont = lookupFont(named: customName, size: clamped) {
-        return customFont
+        return withNerdFontFallback(customFont)
     }
     if let primary = NSFont(name: FontConfig.primaryPostScriptName, size: clamped) {
         return primary
@@ -95,7 +113,7 @@ private func resolveTerminalFont(size: CGFloat) -> NSFont {
     if let familyFallback = NSFont(name: FontConfig.fallbackFamilyName, size: clamped) {
         return familyFallback
     }
-    return NSFont.monospacedSystemFont(ofSize: clamped, weight: .regular)
+    return withNerdFontFallback(NSFont.monospacedSystemFont(ofSize: clamped, weight: .regular))
 }
 
 @MainActor
