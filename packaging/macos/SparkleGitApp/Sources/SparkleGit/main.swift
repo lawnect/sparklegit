@@ -83,21 +83,16 @@ private func lookupFont(named name: String, size: CGFloat) -> NSFont? {
 }
 
 @MainActor
-private func withNerdFontFallback(_ font: NSFont) -> NSFont {
-    if font.fontName == FontConfig.primaryPostScriptName {
-        return font
+private func resolveFallbackFonts(for primaryFont: NSFont) -> [NSFont] {
+    if primaryFont.fontName == FontConfig.primaryPostScriptName {
+        return []
     }
-    let size = font.pointSize
-    guard let nerdFont = NSFont(name: FontConfig.primaryPostScriptName, size: size)
-        ?? NSFont(name: FontConfig.fallbackFamilyName, size: size) else {
-        return font
+    let size = primaryFont.pointSize
+    if let nerdFont = NSFont(name: FontConfig.primaryPostScriptName, size: size)
+        ?? NSFont(name: FontConfig.fallbackFamilyName, size: size) {
+        return [nerdFont]
     }
-    var cascade = (font.fontDescriptor.object(forKey: .cascadeList) as? [NSFontDescriptor]) ?? []
-    cascade.append(nerdFont.fontDescriptor)
-    let descriptor = font.fontDescriptor.addingAttributes([
-        .cascadeList: cascade
-    ])
-    return NSFont(descriptor: descriptor, size: size) ?? font
+    return []
 }
 
 @MainActor
@@ -105,7 +100,7 @@ private func resolveTerminalFont(size: CGFloat) -> NSFont {
     let clamped = clampFontSize(size)
     if let customName = savedFontName(),
        let customFont = lookupFont(named: customName, size: clamped) {
-        return withNerdFontFallback(customFont)
+        return customFont
     }
     if let primary = NSFont(name: FontConfig.primaryPostScriptName, size: clamped) {
         return primary
@@ -113,7 +108,7 @@ private func resolveTerminalFont(size: CGFloat) -> NSFont {
     if let familyFallback = NSFont(name: FontConfig.fallbackFamilyName, size: clamped) {
         return familyFallback
     }
-    return withNerdFontFallback(NSFont.monospacedSystemFont(ofSize: clamped, weight: .regular))
+    return NSFont.monospacedSystemFont(ofSize: clamped, weight: .regular)
 }
 
 @MainActor
@@ -327,7 +322,9 @@ final class SparkleGitWindowController: NSWindowController, LocalProcessTerminal
 
         let terminal = LocalProcessTerminalView(frame: contentRect)
         terminal.autoresizingMask = [.width, .height]
-        terminal.font = resolveTerminalFont(size: savedFontSize())
+        let initialFont = resolveTerminalFont(size: savedFontSize())
+        terminal.font = initialFont
+        terminal.fallbackFonts = resolveFallbackFonts(for: initialFont)
         terminal.nativeBackgroundColor = ThemeColor.background
         terminal.nativeForegroundColor = ThemeColor.foreground
         terminal.optionAsMetaKey = true
@@ -354,6 +351,7 @@ final class SparkleGitWindowController: NSWindowController, LocalProcessTerminal
 
     func updateFont(_ font: NSFont) {
         terminalView.font = font
+        terminalView.fallbackFonts = resolveFallbackFonts(for: font)
     }
 
     private func startSparkleGitProcess() {

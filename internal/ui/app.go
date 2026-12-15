@@ -395,6 +395,13 @@ type commitChecksLoadedMsg struct {
 	err      error
 }
 
+type bulkCommitChecksLoadedMsg struct {
+	repoPath string
+	gen      int
+	checks   map[string]*github.CheckSummary
+	err      error
+}
+
 type prsLoadedMsg struct {
 	repoPath string
 	gen      int
@@ -1271,7 +1278,7 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if m.ghClient != nil && info.GitHubOwner != "" && info.GitHubRepo != "" {
-			cmds = append(cmds, m.loadPRsCmd(), m.loadIssuesCmd())
+			cmds = append(cmds, m.loadPRsCmd(), m.loadIssuesCmd(), m.loadRecentCommitChecksCmd())
 			cmds = append(cmds, m.loadTagChecksCmds(25)...)
 		}
 		return m, tea.Batch(cmds...)
@@ -1426,6 +1433,51 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 					rc.CommitChecks[sha] = st
 				})
 			}
+		}
+		return m, nil
+
+	case bulkCommitChecksLoadedMsg:
+		if msg.err != nil || msg.repoPath != m.activeRepoPath() || msg.gen != m.ghGen || len(msg.checks) == 0 {
+			return m, nil
+		}
+		if m.commitChecks == nil {
+			m.commitChecks = make(map[string]*github.CheckSummary)
+			m.commitChecksInFlight = make(map[string]bool)
+		}
+		updated := false
+		var toPersist map[string]string
+		for sha, summary := range msg.checks {
+			if sha == "" || summary == nil {
+				continue
+			}
+			st := summary.State
+			if st != "success" && st != "failure" && st != "pending" {
+				continue
+			}
+			existing, exists := m.commitChecks[sha]
+			if !exists || existing == nil || existing.State == "" || existing.State == "none" || existing.State == "pending" || (existing.Total == 0 && len(existing.Checks) == 0) {
+				m.commitChecks[sha] = summary
+				updated = true
+				if toPersist == nil {
+					toPersist = make(map[string]string)
+				}
+				toPersist[sha] = st
+			}
+		}
+		if updated {
+			m.invalidateCommitVisualRows()
+			m.detail.lastCommitVPValid = false
+			m.invalidateSidebarItems()
+		}
+		if len(toPersist) > 0 {
+			return m, m.saveRepoCacheCmd(m.activeRepoCacheKey(), func(rc *config.RepoCache) {
+				if rc.CommitChecks == nil {
+					rc.CommitChecks = make(map[string]string)
+				}
+				for sha, st := range toPersist {
+					rc.CommitChecks[sha] = st
+				}
+			})
 		}
 		return m, nil
 
@@ -1962,7 +2014,7 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		var cmds []tea.Cmd
 		if m.repoInfo != nil && m.repoInfo.GitHubOwner != "" && m.repoInfo.GitHubRepo != "" {
-			cmds = append(cmds, m.loadPRsCmd(), m.loadIssuesCmd(), m.fetchRepoVisibilityCmd(m.activeRepoPath(), m.repoInfo.GitHubOwner, m.repoInfo.GitHubRepo))
+			cmds = append(cmds, m.loadPRsCmd(), m.loadIssuesCmd(), m.fetchRepoVisibilityCmd(m.activeRepoPath(), m.repoInfo.GitHubOwner, m.repoInfo.GitHubRepo), m.loadRecentCommitChecksCmd())
 			if cm := m.selectedCommit(); cm != nil {
 				cmds = append(cmds, m.loadCommitCheckCmd(cm.Hash))
 			}
@@ -9271,6 +9323,22 @@ func (m *App) loadCommitCheckCmd(sha string) tea.Cmd {
 		defer cancel()
 		summary, err := gh.GetCommitChecks(ctx, owner, repo, sha)
 		return commitChecksLoadedMsg{repoPath: repoPath, gen: gen, sha: sha, summary: summary, err: err}
+	}
+}
+
+func (m *App) loadRecentCommitChecksCmd() tea.Cmd {
+	if m.ghClient == nil || m.repoInfo == nil || m.repoInfo.GitHubOwner == "" || m.repoInfo.GitHubRepo == "" {
+		return nil
+	}
+	gh := m.ghClient
+	gen := m.ghGen
+	repoPath := m.activeRepoPath()
+	owner, repo := m.repoInfo.GitHubOwner, m.repoInfo.GitHubRepo
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		checks, err := gh.ListRecentCommitChecks(ctx, owner, repo)
+		return bulkCommitChecksLoadedMsg{repoPath: repoPath, gen: gen, checks: checks, err: err}
 	}
 }
 

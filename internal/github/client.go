@@ -750,6 +750,80 @@ func (c *Client) GetCommitChecks(ctx context.Context, owner, repo, sha string) (
 	return summary, nil
 }
 
+type apiWorkflowRunsResponse struct {
+	WorkflowRuns []struct {
+		Name       string `json:"name"`
+		HeadSHA    string `json:"head_sha"`
+		Status     string `json:"status"`
+		Conclusion string `json:"conclusion"`
+		HTMLURL    string `json:"html_url"`
+	} `json:"workflow_runs"`
+}
+
+// ListRecentCommitChecks fetches up to 100 recent GitHub Actions workflow runs
+// for owner/repo in a single API call and aggregates check summaries by head_sha.
+func (c *Client) ListRecentCommitChecks(ctx context.Context, owner, repo string) (map[string]*CheckSummary, error) {
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, fmt.Errorf("owner and repo are required")
+	}
+	endpoint := fmt.Sprintf(
+		"/repos/%s/%s/actions/runs?per_page=100",
+		url.PathEscape(owner),
+		url.PathEscape(repo),
+	)
+	var raw apiWorkflowRunsResponse
+	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &raw); err != nil {
+		return nil, err
+	}
+
+	out := make(map[string]*CheckSummary)
+	for _, run := range raw.WorkflowRuns {
+		sha := strings.TrimSpace(run.HeadSHA)
+		if sha == "" {
+			continue
+		}
+		summary := out[sha]
+		if summary == nil {
+			summary = &CheckSummary{State: "none"}
+			out[sha] = summary
+		}
+		summary.Total++
+		if run.Name != "" {
+			summary.Checks = append(summary.Checks, CheckRun{
+				Name:       run.Name,
+				Status:     run.Status,
+				Conclusion: run.Conclusion,
+				HTMLURL:    run.HTMLURL,
+			})
+		}
+		if run.Status != "completed" {
+			summary.Pending++
+			continue
+		}
+		switch run.Conclusion {
+		case "success", "neutral", "skipped":
+			summary.Success++
+		case "failure", "timed_out", "action_required":
+			summary.Failure++
+		}
+	}
+
+	for _, summary := range out {
+		switch {
+		case summary.Failure > 0:
+			summary.State = "failure"
+		case summary.Pending > 0:
+			summary.State = "pending"
+		case summary.Success > 0:
+			summary.State = "success"
+		default:
+			summary.State = "none"
+		}
+	}
+
+	return out, nil
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, out any) error {
 	_, err := c.doJSONRequest(ctx, method, c.baseURL+path, reqBody, out)
 	return err

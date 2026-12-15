@@ -564,6 +564,67 @@ func TestClientCommitChecksStatusFallback(t *testing.T) {
 	}
 }
 
+func TestClientListRecentCommitChecks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/repos/octo/demo/actions/runs" {
+			http.NotFound(w, r)
+			return
+		}
+		if got := r.URL.Query().Get("per_page"); got != "100" {
+			t.Errorf("per_page = %q, want 100", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"total_count": 10,
+			"workflow_runs": [
+				{"name": "ci", "head_sha": "sha-fail", "status": "completed", "conclusion": "success"},
+				{"name": "lint", "head_sha": "sha-fail", "status": "in_progress", "conclusion": ""},
+				{"name": "e2e", "head_sha": "sha-fail", "status": "completed", "conclusion": "failure"},
+				{"name": "build", "head_sha": "sha-pending", "status": "completed", "conclusion": "success"},
+				{"name": "deploy", "head_sha": "sha-pending", "status": "queued", "conclusion": ""},
+				{"name": "unit", "head_sha": "sha-ok", "status": "completed", "conclusion": "success"},
+				{"name": "docs", "head_sha": "sha-ok", "status": "completed", "conclusion": "skipped"},
+				{"name": "coverage", "head_sha": "sha-ok", "status": "completed", "conclusion": "neutral"},
+				{"name": "cancel-only", "head_sha": "sha-cancelled", "status": "completed", "conclusion": "cancelled"},
+				{"name": "orphan", "head_sha": "", "status": "completed", "conclusion": "failure"}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient("tok")
+	if err := c.SetBaseURL(srv.URL); err != nil {
+		t.Fatalf("SetBaseURL() error: %v", err)
+	}
+
+	checks, err := c.ListRecentCommitChecks(context.Background(), "octo", "demo")
+	if err != nil {
+		t.Fatalf("ListRecentCommitChecks() error: %v", err)
+	}
+	if _, exists := checks[""]; exists {
+		t.Fatalf("expected empty head_sha to be ignored")
+	}
+
+	failSum := checks["sha-fail"]
+	if failSum == nil || failSum.State != "failure" || failSum.Total != 3 || failSum.Success != 1 || failSum.Pending != 1 || failSum.Failure != 1 {
+		t.Fatalf("sha-fail summary = %+v, want state=failure total=3 success=1 pending=1 failure=1", failSum)
+	}
+
+	pendSum := checks["sha-pending"]
+	if pendSum == nil || pendSum.State != "pending" || pendSum.Total != 2 || pendSum.Success != 1 || pendSum.Pending != 1 || pendSum.Failure != 0 {
+		t.Fatalf("sha-pending summary = %+v, want state=pending total=2 success=1 pending=1 failure=0", pendSum)
+	}
+
+	okSum := checks["sha-ok"]
+	if okSum == nil || okSum.State != "success" || okSum.Total != 3 || okSum.Success != 3 || okSum.Pending != 0 || okSum.Failure != 0 {
+		t.Fatalf("sha-ok summary = %+v, want state=success total=3 success=3 pending=0 failure=0", okSum)
+	}
+
+	if cancelSum := checks["sha-cancelled"]; cancelSum != nil && cancelSum.State != "none" {
+		t.Fatalf("sha-cancelled summary = %+v, want nil or state=none", cancelSum)
+	}
+}
+
 func TestClientListCheckRunsStatusFallback(t *testing.T) {
 	t.Run("falls back to commit status when check-runs is empty", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

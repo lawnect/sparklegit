@@ -11,6 +11,7 @@ import (
 	"image/png"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -342,6 +343,7 @@ func TestStaleAsyncMessagesAndResetRepoState(t *testing.T) {
 	app.Update(prsLoadedMsg{repoPath: "/tmp/demo-repo", gen: 1, state: "open", err: errors.New("stale")})
 	app.Update(issuesLoadedMsg{repoPath: "/tmp/demo-repo", gen: 1, state: "open", err: errors.New("stale")})
 	app.Update(commitChecksLoadedMsg{repoPath: "/tmp/demo-repo", gen: 1, sha: "abc", summary: &github.CheckSummary{State: "success"}})
+	app.Update(bulkCommitChecksLoadedMsg{repoPath: "/tmp/demo-repo", gen: 1, checks: map[string]*github.CheckSummary{"abc": {State: "success"}}})
 	app.Update(prCreatedMsg{repoPath: "/tmp/other-repo", gen: 2, err: errors.New("stale")})
 	app.Update(issueCreatedMsg{repoPath: "/tmp/other-repo", gen: 2, err: errors.New("stale")})
 	app.Update(gitOpDoneMsg{repoPath: "/tmp/other-repo", action: "Pull", err: errors.New("stale")})
@@ -4847,5 +4849,98 @@ func TestGitErrorModalScrollAndFixWithAssistant(t *testing.T) {
 	})
 	if app.modal.Kind != ModalNone {
 		t.Fatalf("expected clicking git_err:close to close modal, got %v", app.modal.Kind)
+	}
+}
+
+func TestBulkCommitChecksLoadedAndRender(t *testing.T) {
+	app := makeTestApp()
+	if cmd := app.loadRecentCommitChecksCmd(); cmd != nil {
+		t.Fatalf("expected nil loadRecentCommitChecksCmd when ghClient/repo missing")
+	}
+
+	app.repoInfo.GitHubOwner = "octo"
+	app.repoInfo.GitHubRepo = "demo"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/octo/demo/actions/runs" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{
+			"workflow_runs": [
+				{"name":"ci","head_sha":%q,"status":"completed","conclusion":"success"},
+				{"name":"lint","head_sha":%q,"status":"completed","conclusion":"failure"},
+				{"name":"deploy","head_sha":%q,"status":"in_progress","conclusion":""}
+			]
+		}`, app.commits[0].Hash, app.commits[1].Hash, app.commits[2].Hash)
+	}))
+	defer srv.Close()
+
+	gh := github.NewClient("tok")
+	if err := gh.SetBaseURL(srv.URL); err != nil {
+		t.Fatalf("SetBaseURL() error: %v", err)
+	}
+	app.ghClient = gh
+
+	cmd := app.loadRecentCommitChecksCmd()
+	if cmd == nil {
+		t.Fatalf("expected non-nil loadRecentCommitChecksCmd")
+	}
+	msg, ok := cmd().(bulkCommitChecksLoadedMsg)
+	if !ok {
+		t.Fatalf("expected bulkCommitChecksLoadedMsg, got %T", msg)
+	}
+	if msg.err != nil {
+		t.Fatalf("bulkCommitChecksLoadedMsg err: %v", msg.err)
+	}
+
+	// Pre-seed a pending entry on commit[2] to verify pending gets updated,
+	// and verify detailed finalized entries are preserved.
+	app.commitChecks[app.commits[2].Hash] = &github.CheckSummary{State: "pending", Total: 1, Pending: 1}
+	app.Update(bulkCommitChecksLoadedMsg{
+		repoPath: app.activeRepoPath(),
+		gen:      app.ghGen,
+		checks: map[string]*github.CheckSummary{
+			app.commits[0].Hash: msg.checks[app.commits[0].Hash],
+			app.commits[1].Hash: msg.checks[app.commits[1].Hash],
+			app.commits[2].Hash: msg.checks[app.commits[2].Hash],
+		},
+	})
+
+	if got := app.commitChecks[app.commits[0].Hash]; got == nil || got.State != "success" {
+		t.Fatalf("commit 0 check = %+v, want success", got)
+	}
+	if got := app.commitChecks[app.commits[1].Hash]; got == nil || got.State != "failure" {
+		t.Fatalf("commit 1 check = %+v, want failure", got)
+	}
+	if got := app.commitChecks[app.commits[2].Hash]; got == nil || got.State != "pending" {
+		t.Fatalf("commit 2 check = %+v, want pending", got)
+	}
+
+	// Updating pending -> success overwrites pending, while finalized detailed check is preserved.
+	app.Update(bulkCommitChecksLoadedMsg{
+		repoPath: app.activeRepoPath(),
+		gen:      app.ghGen,
+		checks: map[string]*github.CheckSummary{
+			app.commits[0].Hash: {State: "failure", Total: 1, Failure: 1},
+			app.commits[2].Hash: {State: "success", Total: 1, Success: 1},
+		},
+	})
+	if got := app.commitChecks[app.commits[0].Hash]; got == nil || got.State != "success" {
+		t.Fatalf("expected finalized detailed check for commit 0 to be preserved, got %+v", got)
+	}
+	if got := app.commitChecks[app.commits[2].Hash]; got == nil || got.State != "success" {
+		t.Fatalf("expected pending check for commit 2 to update to success, got %+v", got)
+	}
+
+	// Restore commit 2 to pending so all three badge types render at once in renderCommitsPane.
+	app.commitChecks[app.commits[2].Hash] = &github.CheckSummary{State: "pending", Total: 1, Pending: 1}
+	app.invalidateCommitVisualRows()
+	out := ansi.Strip(app.renderCommitsPane(120, 10))
+	for _, badge := range []string{"✓", "✗", "●"} {
+		if !strings.Contains(out, badge) {
+			t.Fatalf("expected CI badge %q in renderCommitsPane output:\n%s", badge, out)
+		}
 	}
 }
