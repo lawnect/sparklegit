@@ -652,7 +652,7 @@ func (m *App) renderCommitForm(width, height int) []string {
 		if m.aiGenerating {
 			aiIcon = m.spinner.View()
 		}
-		aiBtn = renderToolbarPill(aiIcon, m.aiText("btn_generate"), ColorPurple, false)
+		aiBtn = renderToolbarPill(aiIcon, strings.TrimPrefix(m.tr.BtnAIGenerate, "✦ "), ColorPurple, false)
 		aiW = lipgloss.Width(aiBtn)
 	}
 	stashW := lipgloss.Width(stashBtn)

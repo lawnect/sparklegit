@@ -567,8 +567,18 @@ func (m *App) modalInnerWidthForKind() int {
 			}
 		}
 		boxW = clamp(want, 42, 54)
-	case ModalCreateBranch, ModalCreateTag, ModalStash, ModalPush, ModalThemePicker, ModalLangPicker, ModalModelPicker, ModalSettings, ModalAppFont:
+	case ModalCreateBranch, ModalCreateTag, ModalStash, ModalPush, ModalLangPicker, ModalModelPicker, ModalSettings, ModalAppFont:
 		boxW = clamp(m.width-6, 44, 52)
+	case ModalThemePicker:
+		// Reserve both button paddings, the inter-group gap and the modal frame.
+		toggleW := lipgloss.Width("◌ "+m.tr.WelcomeTransparent+": OFF") + 2
+		actionW := lipgloss.Width(m.tr.ConfirmCancelBtn) + lipgloss.Width(m.tr.BtnApply) + 8
+		boxW = max(52, toggleW+1+actionW+4)
+	case ModalHelp:
+		boxW = 66
+		for _, row := range m.helpRows() {
+			boxW = max(boxW, 26+lipgloss.Width(row[1]))
+		}
 	case ModalAgentPicker:
 		boxW = clamp(m.width-6, 56, 72)
 	case ModalLicenses, ModalGitError:
@@ -960,14 +970,19 @@ func (m *App) appendModalFooterRight(lines *[]string, innerW int, leftBtn *modal
 		if leftBtn.ID != "" {
 			m.modal.RelHits = append(m.modal.RelHits, modalHit{
 				X1: 0,
-				X2: leftW,
+				X2: min(leftW, innerW),
 				Y:  footerY,
 				ID: leftBtn.ID,
 			})
 		}
 	}
 
-	gapW := max(1, innerW-leftW-totalRightW)
+	if leftW > 0 && leftW+1+totalRightW > innerW {
+		*lines = append(*lines, padStyledRight(leftStr, innerW, ColorSidebarBg))
+		footerY++
+		leftStr, leftW = "", 0
+	}
+	gapW := max(0, innerW-leftW-totalRightW)
 	gap := lipgloss.NewStyle().Background(ColorSidebarBg).Render(strings.Repeat(" ", gapW))
 	curX := leftW + gapW
 	var row strings.Builder
@@ -984,145 +999,6 @@ func (m *App) appendModalFooterRight(lines *[]string, innerW int, leftBtn *modal
 		curX += widths[i]
 	}
 	*lines = append(*lines, padStyledRight(row.String(), innerW, ColorSidebarBg))
-}
-
-func (m *App) ghAuthText(key string) string {
-	lang := m.tr.Lang
-	switch lang {
-	case "ko":
-		switch key {
-		case "tab_quick":
-			return "⚡ 빠른 로그인"
-		case "cli_btn":
-			return "⚡ GitHub CLI (gh)에서 바로 로그인"
-		case "cli_hint":
-			return "이미 터미널에 gh가 로그인되어 있으면 클릭 한 번으로 완료됩니다."
-		case "pat_label":
-			return "또는 Personal Access Token 붙여넣기:"
-		case "pat_create_btn":
-			return "↗ 토큰 만들기 (github.com)"
-		case "pat_login_btn":
-			return "✓ 토큰으로 로그인"
-		case "pat_empty":
-			return "GitHub Personal Access Token을 입력하세요."
-		case "tab_hint":
-			return "[Tab] 로그인 방식 전환   [Enter] 로그인   [Esc] 취소"
-		}
-	case "ja":
-		switch key {
-		case "tab_quick":
-			return "⚡ クイックログイン"
-		case "cli_btn":
-			return "⚡ GitHub CLI (gh) でそのままログイン"
-		case "cli_hint":
-			return "gh CLI でログイン済みならワンクリックで完了します。"
-		case "pat_label":
-			return "または Personal Access Token を貼り付け:"
-		case "pat_create_btn":
-			return "↗ トークン作成 (github.com)"
-		case "pat_login_btn":
-			return "✓ トークンでログイン"
-		case "pat_empty":
-			return "GitHub Personal Access Token を入力してください。"
-		case "tab_hint":
-			return "[Tab] 方式切替   [Enter] ログイン   [Esc] キャンセル"
-		}
-	case "zh-CN":
-		switch key {
-		case "tab_quick":
-			return "⚡ 快速登录"
-		case "cli_btn":
-			return "⚡ 通过 GitHub CLI (gh) 一键登录"
-		case "cli_hint":
-			return "如果终端已登录 gh CLI，点击一次即可完成授权。"
-		case "pat_label":
-			return "或粘贴 Personal Access Token："
-		case "pat_create_btn":
-			return "↗ 创建令牌 (github.com)"
-		case "pat_login_btn":
-			return "✓ 使用令牌登录"
-		case "pat_empty":
-			return "请输入 GitHub Personal Access Token。"
-		case "tab_hint":
-			return "[Tab] 切换方式   [Enter] 登录   [Esc] 取消"
-		}
-	case "es":
-		switch key {
-		case "tab_quick":
-			return "⚡ Acceso rápido"
-		case "cli_btn":
-			return "⚡ Iniciar sesión con GitHub CLI (gh)"
-		case "cli_hint":
-			return "Si ya iniciaste sesión con gh en la terminal, basta un clic."
-		case "pat_label":
-			return "O pega un Personal Access Token:"
-		case "pat_create_btn":
-			return "↗ Crear token (github.com)"
-		case "pat_login_btn":
-			return "✓ Iniciar sesión con token"
-		case "pat_empty":
-			return "Introduce un GitHub Personal Access Token."
-		case "tab_hint":
-			return "[Tab] Cambiar método   [Enter] Entrar   [Esc] Cancelar"
-		}
-	case "fr":
-		switch key {
-		case "tab_quick":
-			return "⚡ Connexion rapide"
-		case "cli_btn":
-			return "⚡ Se connecter via GitHub CLI (gh)"
-		case "cli_hint":
-			return "Connexion en un clic si gh est déjà authentifié."
-		case "pat_label":
-			return "Ou collez un Personal Access Token :"
-		case "pat_create_btn":
-			return "↗ Créer un token (github.com)"
-		case "pat_login_btn":
-			return "✓ Connexion par token"
-		case "pat_empty":
-			return "Veuillez saisir un GitHub Personal Access Token."
-		case "tab_hint":
-			return "[Tab] Changer de mode   [Enter] Valider   [Esc] Annuler"
-		}
-	case "de":
-		switch key {
-		case "tab_quick":
-			return "⚡ Schnellanmeldung"
-		case "cli_btn":
-			return "⚡ Mit GitHub CLI (gh) anmelden"
-		case "cli_hint":
-			return "Ein Klick genügt, wenn gh bereits angemeldet ist."
-		case "pat_label":
-			return "Oder Personal Access Token einfügen:"
-		case "pat_create_btn":
-			return "↗ Token erstellen (github.com)"
-		case "pat_login_btn":
-			return "✓ Mit Token anmelden"
-		case "pat_empty":
-			return "Bitte gib ein GitHub Personal Access Token ein."
-		case "tab_hint":
-			return "[Tab] Methode wechseln   [Enter] Anmelden   [Esc] Abbrechen"
-		}
-	}
-	switch key {
-	case "tab_quick":
-		return "⚡ Quick Sign-In"
-	case "cli_btn":
-		return "⚡ Sign in via GitHub CLI (gh)"
-	case "cli_hint":
-		return "1-click sign-in using your active `gh auth login` session."
-	case "pat_label":
-		return "Or paste a Personal Access Token:"
-	case "pat_create_btn":
-		return "↗ Create Token (github.com)"
-	case "pat_login_btn":
-		return "✓ Sign in with Token"
-	case "pat_empty":
-		return "Please enter a GitHub Personal Access Token."
-	case "tab_hint":
-		return "[Tab] Switch Method   [Enter] Sign In   [Esc] Cancel"
-	}
-	return key
 }
 
 func (m *App) renderGitHubAuthModal(innerW int) string {
@@ -1177,8 +1053,8 @@ func (m *App) renderGitHubAuthModal(innerW int) string {
 			Render(label)
 	}
 	backBtn, backSep, backW := m.renderModalBackBtn()
-	tab0 := renderTab(m.ghAuthText("tab_quick"), m.modal.AuthTab == 0)
-	tab1 := renderTab("OAuth Device Flow", m.modal.AuthTab == 1)
+	tab0 := renderTab("⚡ "+m.tr.QuickSignIn, m.modal.AuthTab == 0)
+	tab1 := renderTab(m.tr.DeviceFlow, m.modal.AuthTab == 1)
 	closeBtn := lipgloss.NewStyle().
 		Background(ColorButtonBg).
 		Foreground(ColorTextMuted).
@@ -1221,7 +1097,7 @@ func (m *App) renderGitHubAuthModal(innerW int) string {
 				Foreground(ColorSelectionFg).
 				Bold(true).
 				Padding(0, 2).
-				Render(m.ghAuthText("cli_btn"))
+				Render("⚡ " + m.tr.SignInCLI)
 			cliY := len(lines)
 			cliW := lipgloss.Width(cliBtn)
 			m.modal.RelHits = append(m.modal.RelHits, modalHit{
@@ -1231,24 +1107,24 @@ func (m *App) renderGitHubAuthModal(innerW int) string {
 				ID: "gh:import_cli",
 			})
 			lines = append(lines, padStyledRight(lipgloss.NewStyle().Background(ColorSidebarBg).Render("  ")+cliBtn, innerW, ColorSidebarBg))
-			appendWrapped(m.ghAuthText("cli_hint"), ColorTextDim, false)
+			appendWrapped(m.tr.CLISessionHint, ColorTextDim, false)
 			appendBlank()
 			lines = append(lines, m.modalDashDiv(innerW))
 		}
 
 		appendBlank()
-		appendWrapped(m.ghAuthText("pat_label"), ColorTextBright, true)
+		appendWrapped(m.tr.PasteToken, ColorTextBright, true)
 		lines = append(lines, renderModalInputBox(&m.modal.TokenInput, "⚿ ", "ghp_... / github_pat_...", innerW)...)
 		appendBlank()
-		appendWrapped(m.ghAuthText("tab_hint"), ColorTextDim, false)
+		appendWrapped("[Tab] "+m.tr.SwitchMethod+"   [Enter] "+m.tr.BtnLogin+"   [Esc] "+m.tr.ConfirmCancelBtn, ColorTextDim, false)
 		appendBlank()
 
 		appendFooterRight(&modalBtnSpec{
 			ID:    "gh:open_pat_url",
-			Label: m.ghAuthText("pat_create_btn"),
+			Label: "↗ " + m.tr.CreateToken + " (github.com)",
 		}, []modalBtnSpec{
 			{ID: m.modalCancelHitID(), Label: m.tr.ConfirmCancelBtn},
-			{ID: "gh:login_pat", Label: m.ghAuthText("pat_login_btn"), Primary: !m.modal.AuthHasGHCLI},
+			{ID: "gh:login_pat", Label: "✓ " + m.tr.SignInToken, Primary: !m.modal.AuthHasGHCLI},
 		})
 		return strings.Join(lines, "\n")
 	}
@@ -1433,21 +1309,12 @@ func (m *App) renderQuickLaunchModal(innerW int) string {
 		var newFolderBtn string
 		newFolderW := 0
 		if showNewFolder {
-			nfLbl := "+ New Folder"
-			switch m.tr.Lang {
-			case "ko":
-				nfLbl = "+ 새 폴더"
-			case "ja":
-				nfLbl = "+ 新規フォルダ"
-			case "zh-CN", "zh-TW":
-				nfLbl = "+ 新建文件夹"
-			}
 			newFolderBtn = lipgloss.NewStyle().
 				Background(ColorButtonBg).
 				Foreground(ColorBlue).
 				Bold(true).
 				Padding(0, 1).
-				Render(nfLbl)
+				Render("+ " + m.tr.NewFolder)
 			newFolderW = lipgloss.Width(newFolderBtn)
 		}
 
@@ -1519,28 +1386,11 @@ func (m *App) renderQuickLaunchModal(innerW int) string {
 
 	if m.modal.QLTab == 0 {
 		if m.modal.QLNewFolderMode {
-			nfPh := "New folder name..."
-			nfPromptLbl := "Create folder in:"
-			createLbl := "Create"
-			switch m.tr.Lang {
-			case "ko":
-				nfPh = "새 폴더 이름..."
-				nfPromptLbl = "생성 위치:"
-				createLbl = "만들기"
-			case "ja":
-				nfPh = "新しいフォルダ名..."
-				nfPromptLbl = "作成先:"
-				createLbl = "作成"
-			case "zh-CN", "zh-TW":
-				nfPh = "新文件夹名称..."
-				nfPromptLbl = "创建位置:"
-				createLbl = "创建"
-			}
 			locLine := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextMuted).
-				Render("  " + nfPromptLbl + " " + shortenHome(m.modal.QLBrowseDir))
+				Render("  " + m.tr.NewFolder + " → " + shortenHome(m.modal.QLBrowseDir))
 			lines = append(lines, padStyledRight(locLine, innerW, ColorSidebarBg))
-			renderInputBox(&m.modal.QLNewFolderInput, "+ ", nfPh)
-			renderFooterBar("", "", createLbl, true, false)
+			renderInputBox(&m.modal.QLNewFolderInput, "+ ", m.tr.SortName)
+			renderFooterBar("", "", m.tr.BtnCreate, true, false)
 			return strings.Join(lines, "\n")
 		}
 		curDirPlaceholder := shortenHome(m.modal.QLBrowseDir)
@@ -1678,7 +1528,7 @@ func (m *App) renderQuickLaunchModal(innerW int) string {
 				}
 			}
 		}
-		setDevLbl := "\ue5ff " + m.qlSetDefaultLabel()
+		setDevLbl := "\ue5ff " + m.tr.SetDefaultFolder
 		renderFooterBar("ql:set_dev_dir", setDevLbl, submitLbl, true, true)
 		return strings.Join(lines, "\n")
 	}
@@ -1770,27 +1620,6 @@ func (m *App) renderQuickLaunchModal(innerW int) string {
 	destHint := "→ " + shortenHome(m.workspaceDir())
 	renderFooterBar("", destHint, m.tr.BtnClone, true, false)
 	return strings.Join(lines, "\n")
-}
-
-func (m *App) qlSetDefaultLabel() string {
-	switch m.tr.Lang {
-	case "ko":
-		return "기본 폴더로 설정"
-	case "ja":
-		return "デフォルトフォルダに設定"
-	case "zh-CN":
-		return "设为默认文件夹"
-	case "zh-TW":
-		return "設為預設資料夾"
-	case "es":
-		return "Carpeta predeterminada"
-	case "fr":
-		return "Dossier par défaut"
-	case "de":
-		return "Als Standardordner"
-	default:
-		return "Set as Default"
-	}
 }
 
 func (m *App) filteredGHRepos() []github.Repo {
@@ -2384,7 +2213,7 @@ func (m *App) renderSettingsModal(innerW int) string {
 		agentVal += " ›"
 		agentColor = ColorBlue
 	case ai.AgentOff:
-		agentVal = m.aiText("off") + " ›"
+		agentVal = m.tr.AgentOff + " ›"
 		agentColor = ColorTextMuted
 	default:
 		agentVal = ai.AgentDisplayName(agentID)
@@ -2495,9 +2324,9 @@ func (m *App) renderSettingsModal(innerW int) string {
 		settingsRowLayout:         {icon: "◫", label: m.tr.SettingLayout, value: layoutVal, valFg: ColorBlue},
 		settingsRowTheme:          {icon: "◐", label: m.tr.BtnTheme, value: m.theme.DisplayName + " ›", valFg: ColorTextMuted},
 		settingsRowTransparent:    {icon: "◌", label: m.tr.WelcomeTransparent, value: bgVal, valFg: bgColor},
-		settingsRowLanguage:       {icon: "⇄", label: m.tr.WelcomeLanguage, value: LangNativeName(m.lang) + " ›", valFg: ColorTextMuted},
+		settingsRowLanguage:       {icon: "⇄", label: m.tr.WelcomeLanguage, value: m.languageLabel() + " ›", valFg: ColorTextMuted},
 		settingsRowGitHub:         {icon: "●", label: m.tr.SettingGitHub, value: ghVal, valFg: ghColor},
-		settingsRowAgent:          {icon: "✦", label: m.aiText("setting_agent"), value: agentVal, valFg: agentColor},
+		settingsRowAgent:          {icon: "✦", label: m.tr.SettingAIAgent, value: agentVal, valFg: agentColor},
 		settingsRowDefaultDir:     {icon: "\ue5ff", label: m.defaultFolderLabel(), value: dirVal, valFg: ColorTextMuted},
 		settingsRowRestoreSession: {icon: "↺", label: m.restoreSessionLabel(), value: restoreVal, valFg: restoreColor},
 		settingsRowCompactTags:    {icon: "◇", label: m.compactTagsLabel(), value: compactVal, valFg: compactColor},
@@ -2945,11 +2774,6 @@ func (m *App) renderLangPickerModal(innerW int) string {
 	m.modal.LangTopY = len(lines)
 	m.modal.LangViewH = viewH
 
-	activeCode := "auto"
-	if m.cfg != nil && strings.TrimSpace(m.cfg.Language) != "" {
-		activeCode = strings.ToLower(strings.TrimSpace(m.cfg.Language))
-	}
-
 	contentW := max(10, innerW-1)
 	sb := renderModalScrollbar(viewH, len(langs), m.modal.LangOffset)
 
@@ -2971,7 +2795,7 @@ func (m *App) renderLangPickerModal(innerW int) string {
 		}
 		marker := "  "
 		markFg := ColorTextMuted
-		if strings.ToLower(opt.Code) == activeCode {
+		if opt.Code == m.langChoice {
 			marker = "✓ "
 			markFg = ColorGreen
 		}
@@ -3001,7 +2825,7 @@ func (m *App) renderLangPickerModal(innerW int) string {
 
 func (m *App) renderAgentPickerModal(innerW int) string {
 	lines := make([]string, 0, 18)
-	lines = append(lines, m.renderModalHeader("✦ "+m.aiText("modal_agent"), StyleModalTitle, innerW), m.modalDashDiv(innerW))
+	lines = append(lines, m.renderModalHeader("✦ "+m.tr.ModalAgentTitle, StyleModalTitle, innerW), m.modalDashDiv(innerW))
 
 	agents := m.modal.Agents
 	if len(agents) == 0 {
@@ -3026,8 +2850,8 @@ func (m *App) renderAgentPickerModal(innerW int) string {
 	if m.modal.AgentSectionFocus == 1 {
 		modelHdrFg = ColorBlue
 	}
-	leftHdr := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(agentHdrFg).Bold(true).Render("  ✦ " + truncateText(m.aiText("settings_agent"), max(6, leftW-5)))
-	rightHdr := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(modelHdrFg).Bold(true).Render("  ◈ " + truncateText(m.aiText("modal_model"), max(6, rightW-5)))
+	leftHdr := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(agentHdrFg).Bold(true).Render("  ✦ " + truncateText(m.tr.SettingAIAgent, max(6, leftW-5)))
+	rightHdr := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(modelHdrFg).Bold(true).Render("  ◈ " + truncateText(m.tr.ModalModelTitle, max(6, rightW-5)))
 	lines = append(lines, padStyledRight(leftHdr, leftW, ColorSidebarBg)+vDiv+padStyledRight(rightHdr, rightW, ColorSidebarBg))
 	lines = append(lines,
 		surfaceStyle(ColorBorder, ColorSidebarBg).Render(strings.Repeat("╌", leftW)+"┼"+strings.Repeat("╌", rightW)),
@@ -3101,9 +2925,9 @@ func (m *App) renderAgentPickerModal(innerW int) string {
 			displayName := ag.Name
 			switch ag.ID {
 			case ai.AgentAuto:
-				displayName = m.aiText("auto")
+				displayName = m.tr.AgentAuto
 			case ai.AgentOff:
-				displayName = m.aiText("off")
+				displayName = m.tr.AgentOff
 			}
 
 			badgeTxt := ""
@@ -3184,7 +3008,7 @@ func (m *App) renderAgentPickerModal(innerW int) string {
 				markStr := lipgloss.NewStyle().Background(bg).Foreground(markFg).Bold(true).Render(" " + marker)
 				displayName := mod
 				if mod == ai.ModelDefault {
-					displayName = m.aiText("model_default")
+					displayName = m.tr.ModelDefault
 				}
 				nameAvail := max(6, rightContentW-lipgloss.Width(markStr)-1)
 				nameStr := lipgloss.NewStyle().Background(bg).Foreground(fg).Bold(isSel).Render(truncateText(displayName, nameAvail))
@@ -3211,7 +3035,7 @@ func (m *App) renderAgentPickerModal(innerW int) string {
 
 func (m *App) renderModelPickerModal(innerW int) string {
 	lines := make([]string, 0, 16)
-	lines = append(lines, m.renderModalHeader("◈ "+m.aiText("modal_model"), StyleModalTitle, innerW), m.modalDashDiv(innerW))
+	lines = append(lines, m.renderModalHeader("◈ "+m.tr.ModalModelTitle, StyleModalTitle, innerW), m.modalDashDiv(innerW))
 	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
 
 	if m.modal.ModelsLoading {
@@ -3281,7 +3105,7 @@ func (m *App) renderModelPickerModal(innerW int) string {
 
 		displayName := mod
 		if mod == ai.ModelDefault {
-			displayName = m.aiText("model_default") + " (default)"
+			displayName = m.tr.ModelDefault
 		}
 		nameAvail := max(8, contentW-lipgloss.Width(markStr)-2)
 		nameStr := lipgloss.NewStyle().Background(bg).Foreground(fg).Bold(isSel).Render(truncateText(displayName, nameAvail))
@@ -3304,209 +3128,25 @@ func (m *App) renderModelPickerModal(innerW int) string {
 	return strings.Join(lines, "\n")
 }
 
-func (m *App) aiText(key string) string {
-	lang := m.tr.Lang
-	switch lang {
-	case "ko":
-		switch key {
-		case "setting_agent":
-			return "AI 에이전트"
-		case "modal_agent":
-			return "AI 에이전트"
-		case "setting_model":
-			return "AI 모델"
-		case "modal_model":
-			return "AI 모델"
-		case "model_default":
-			return "기본값"
-		case "models_loading":
-			return "모델 목록 불러오는 중..."
-		case "btn_generate":
-			return "자동작성"
-		case "auto":
-			return "자동 (설치된 CLI 우선)"
-		case "off":
-			return "사용 안 함"
-		case "installed":
-			return "설치됨"
-		case "not_found":
-			return "미설치"
-		case "generating":
-			return "커밋 메시지 생성 중..."
-		case "generated":
-			return "커밋 메시지 생성 완료 (%s)"
-		}
-	case "ja":
-		switch key {
-		case "setting_agent":
-			return "AI エージェント"
-		case "modal_agent":
-			return "AI エージェント"
-		case "setting_model":
-			return "AI モデル"
-		case "modal_model":
-			return "AI モデル"
-		case "model_default":
-			return "デフォルト"
-		case "models_loading":
-			return "モデル一覧を読み込み中..."
-		case "btn_generate":
-			return "自動作成"
-		case "auto":
-			return "自動 (検出されたCLI)"
-		case "off":
-			return "オフ"
-		case "installed":
-			return "導入済み"
-		case "not_found":
-			return "未導入"
-		case "generating":
-			return "コミットメッセージ生成中..."
-		case "generated":
-			return "コミットメッセージを生成しました (%s)"
-		}
-	case "zh-CN":
-		switch key {
-		case "setting_agent":
-			return "AI 代理"
-		case "modal_agent":
-			return "AI 代理"
-		case "setting_model":
-			return "AI 模型"
-		case "modal_model":
-			return "AI 模型"
-		case "model_default":
-			return "默认"
-		case "models_loading":
-			return "正在加载模型..."
-		case "btn_generate":
-			return "自动编写"
-		case "auto":
-			return "自动 (优先已安装)"
-		case "off":
-			return "关闭"
-		case "installed":
-			return "已安装"
-		case "not_found":
-			return "未安装"
-		case "generating":
-			return "正在生成提交信息..."
-		case "generated":
-			return "已生成提交信息 (%s)"
-		}
-	case "es":
-		switch key {
-		case "setting_agent":
-			return "Agente IA"
-		case "modal_agent":
-			return "Agente IA"
-		case "setting_model":
-			return "Modelo IA"
-		case "modal_model":
-			return "Modelo IA"
-		case "model_default":
-			return "Predeterminado"
-		case "models_loading":
-			return "Cargando modelos..."
-		case "btn_generate":
-			return "Redactar"
-		case "auto":
-			return "Auto (primero disponible)"
-		case "off":
-			return "Desactivado"
-		case "installed":
-			return "instalado"
-		case "not_found":
-			return "no instalado"
-		case "generating":
-			return "Generando mensaje de commit..."
-		case "generated":
-			return "Mensaje de commit generado (%s)"
-		}
-	case "fr":
-		switch key {
-		case "setting_agent":
-			return "Agent IA"
-		case "modal_agent":
-			return "Agent IA"
-		case "setting_model":
-			return "Modèle IA"
-		case "modal_model":
-			return "Modèle IA"
-		case "model_default":
-			return "Par défaut"
-		case "models_loading":
-			return "Chargement des modèles..."
-		case "btn_generate":
-			return "Rédiger"
-		case "auto":
-			return "Auto (premier dispo)"
-		case "off":
-			return "Désactivé"
-		case "installed":
-			return "installé"
-		case "not_found":
-			return "non installé"
-		case "generating":
-			return "Génération du message de commit..."
-		case "generated":
-			return "Message de commit généré (%s)"
-		}
-	case "de":
-		switch key {
-		case "setting_agent":
-			return "KI-Agent"
-		case "modal_agent":
-			return "KI-Agent"
-		case "setting_model":
-			return "KI-Modell"
-		case "modal_model":
-			return "KI-Modell"
-		case "model_default":
-			return "Standard"
-		case "models_loading":
-			return "Modelle werden geladen..."
-		case "btn_generate":
-			return "KI-Text"
-		case "auto":
-			return "Auto (zuerst verfügbar)"
-		case "off":
-			return "Aus"
-		case "installed":
-			return "installiert"
-		case "not_found":
-			return "nicht installiert"
-		case "generating":
-			return "Commit-Nachricht wird erstellt..."
-		case "generated":
-			return "Commit-Nachricht erstellt (%s)"
-		}
+func (m *App) helpRows() [][2]string {
+	tr := m.tr
+	return [][2]string{
+		{"W", tr.WelcomeNav},
+		{"Ctrl+K / [+]", strings.TrimPrefix(tr.ModalQLTabLocal, "1. ") + " / " + tr.CloneRepo},
+		{"Ctrl+B / \\", tr.SidebarToggle},
+		{"[ / ]", tr.SidebarResize},
+		{", / T / B / G", strings.Join([]string{tr.BtnSettings, tr.BtnTheme, tr.WelcomeTransparent, tr.WelcomeLanguage}, " / ")},
+		{"L", tr.DeviceFlow + " / " + tr.SettingGitHub},
+		{"Tab / Shift+Tab", tr.PanelFocus},
+		{"1 / 2 / 3", tr.TabCommit + " / " + tr.TabChanges + " / " + tr.TabFileTree},
+		{"/", tr.FocusCommitFilter},
+		{"f / p / U", tr.BtnFetch + " / " + tr.BtnPull + " / " + tr.BtnPush},
+		{"b / S / P", tr.ModalBranchTitle + " / " + tr.ModalStashTitle + " / " + tr.ModalPRTitle},
+		{"o / r", tr.GitHubRefresh},
+		{"Space / a / u / d", tr.StageShortcuts},
+		{"Ctrl+S / Alt+A", tr.CommitAmend},
+		{"? / q / Ctrl+C", tr.HelpQuit},
 	}
-	switch key {
-	case "setting_agent", "modal_agent":
-		return "AI Agent"
-	case "setting_model", "modal_model":
-		return "AI Model"
-	case "model_default":
-		return "Default"
-	case "models_loading":
-		return "Loading models..."
-	case "btn_generate":
-		return "Auto Write"
-	case "auto":
-		return "Auto (First available)"
-	case "off":
-		return "Off"
-	case "installed":
-		return "installed"
-	case "not_found":
-		return "not installed"
-	case "generating":
-		return "Generating commit message..."
-	case "generated":
-		return "Generated commit message (%s)"
-	}
-	return key
 }
 
 func (m *App) renderHelpModal(innerW int) string {
@@ -3514,45 +3154,7 @@ func (m *App) renderHelpModal(innerW int) string {
 	lines = append(lines, m.renderModalHeader("? "+m.tr.ModalHelpTitle, StyleModalTitle, innerW), m.modalDashDiv(innerW))
 	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
 
-	var rows [][2]string
-	if m.tr.Lang == "ko" {
-		rows = [][2]string{
-			{"W", "시작 화면(Welcome) 열기 / 돌아가기"},
-			{"Ctrl+K / [+]", "폴더 탐색기 열기 / GitHub에서 클론"},
-			{"Ctrl+B / \\", "사이드바 열기 / 닫기 토글"},
-			{"[ / ] / 드래그", "사이드바 너비 조절 (경계선 마우스 드래그 가능)"},
-			{", / T / B / G", "설정 / 테마 / 투명 배경 / 언어 선택"},
-			{"L", "GitHub OAuth Device Flow 로그인 / 계정"},
-			{"Tab / Shift+Tab", "패널 포커스 이동 (사이드바 → 메인 → 상세)"},
-			{"1 / 2 / 3", "상세 탭 전환: 커밋 / 변경사항 / 파일 트리"},
-			{"/", "사이드바 커밋 검색 필터 포커스"},
-			{"f / p / U", "Fetch / Pull / Push"},
-			{"b / S / P", "새 브랜치 / 스태시 저장 / Pull Request 생성"},
-			{"o / r", "GitHub 브라우저에서 열기 / 새로고침"},
-			{"Space / a / u / d", "로컬 변경: 스테이지, 전체, 해제, 되돌리기"},
-			{"Ctrl+S / Alt+A", "커밋 실행 / Amend 토글"},
-			{"? / q / Ctrl+C", "도움말 / 종료"},
-		}
-	} else {
-		rows = [][2]string{
-			{"W", "Open / Return from Welcome Launch Screen"},
-			{"Ctrl+K / [+]", "Folder Explorer / Clone from GitHub"},
-			{"Ctrl+B / \\", "Toggle Sidebar Show / Hide"},
-			{"[ / ] / Drag", "Resize Sidebar (or drag divider with mouse)"},
-			{", / T / B / G", "Settings / Theme / Transparent BG / Language"},
-			{"L", "GitHub OAuth Device Flow Login / Account"},
-			{"Tab / Shift+Tab", "Cycle focus: Sidebar → Main → Detail"},
-			{"1 / 2 / 3", "Switch Detail Tab: Commit / Changes / File Tree"},
-			{"/", "Focus Commit Filter in Sidebar"},
-			{"f / p / U", "Fetch / Pull / Push"},
-			{"b / S / P", "Create Branch / Save Stash / Create Pull Request"},
-			{"o / r", "Open on GitHub in Browser / Refresh"},
-			{"Space / a / u / d", "Local Changes: Stage/Unstage, All, Unstage All, Discard"},
-			{"Ctrl+S / Alt+A", "Commit / Toggle Amend"},
-			{"? / q / Ctrl+C", "Help / Quit"},
-		}
-	}
-	for _, r := range rows {
+	for _, r := range m.helpRows() {
 		kStr := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorBlue).Bold(true).Render("  " + padRight(r[0], 18))
 		vAvail := max(10, innerW-22)
 		vStr := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextBright).Render(truncateText(r[1], vAvail))

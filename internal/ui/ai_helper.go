@@ -164,16 +164,8 @@ func (m *App) aiHelperText(key string) string {
 	switch m.tr.Lang {
 	case "ko":
 		switch key {
-		case "title":
-			return "어시스턴트"
-		case "new_chat":
-			return "새 대화"
 		case "send":
 			return "전송"
-		case "placeholder":
-			return "Git 작업이나 저장소에 대해 물어보세요..."
-		case "empty_hint":
-			return "예: \"방금 커밋 메시지 바꾸려면?\", \"최근 변경 요약해줘\", \"충돌 해결 방법 알려줘\""
 		case "thinking":
 			return "생각하는 중..."
 		case "running":
@@ -198,25 +190,13 @@ func (m *App) aiHelperText(key string) string {
 			return "실행 실패"
 		case "cmd_rejected":
 			return "거부됨"
-		case "auto_run":
-			return "자동 실행"
-		case "tooltip":
-			return "어시스턴트 [A]"
 		case "you":
 			return "나"
 		}
 	case "ja":
 		switch key {
-		case "title":
-			return "AI ヘルパー"
-		case "new_chat":
-			return "新しい会話"
 		case "send":
 			return "送信"
-		case "placeholder":
-			return "Git やリポジトリについて質問..."
-		case "empty_hint":
-			return "例: \"直前のコミットを修正するには?\", \"最近の変更を要約して\""
 		case "thinking":
 			return "考え中..."
 		case "running":
@@ -227,23 +207,13 @@ func (m *App) aiHelperText(key string) string {
 			return "実行完了 (出力なし)"
 		case "cmd_fail":
 			return "実行失敗"
-		case "tooltip":
-			return "AI ヘルパー [A]"
 		case "you":
 			return "あなた"
 		}
 	case "zh-CN", "zh-TW":
 		switch key {
-		case "title":
-			return "AI 助手"
-		case "new_chat":
-			return "新对话"
 		case "send":
 			return "发送"
-		case "placeholder":
-			return "输入 Git 问题或操作请求..."
-		case "empty_hint":
-			return "示例：\"如何修改上次提交？\"、\"总结最近更改\""
 		case "thinking":
 			return "思考中..."
 		case "running":
@@ -254,23 +224,13 @@ func (m *App) aiHelperText(key string) string {
 			return "执行完成（无输出）"
 		case "cmd_fail":
 			return "执行失败"
-		case "tooltip":
-			return "AI 助手 [A]"
 		case "you":
 			return "我"
 		}
 	}
 	switch key {
-	case "title":
-		return "Assistant"
-	case "new_chat":
-		return "New Chat"
 	case "send":
 		return "Send"
-	case "placeholder":
-		return "Ask anything about Git or this repo..."
-	case "empty_hint":
-		return "Try: \"How do I amend the last commit?\", \"Summarize recent changes\""
 	case "thinking":
 		return "Thinking..."
 	case "running":
@@ -295,10 +255,6 @@ func (m *App) aiHelperText(key string) string {
 		return "Failed"
 	case "cmd_rejected":
 		return "Rejected"
-	case "auto_run":
-		return "Auto-run"
-	case "tooltip":
-		return "Assistant [A]"
 	case "you":
 		return "You"
 	default:
@@ -317,7 +273,7 @@ func (m *App) openAIHelperPanel() tea.Cmd {
 	m.changesView.SubFocus = changesFocusFiles
 	m.changesView.Subject.Blur()
 	m.changesView.Body.Blur()
-	m.aiChat.Input.Placeholder = m.aiHelperText("placeholder")
+	m.aiChat.Input.Placeholder = m.tr.ChatPlaceholder
 	m.aiChat.ContentDirty = true
 	m.refreshOpenFilePreviewWrap()
 	return m.aiChat.Input.Focus()
@@ -433,7 +389,7 @@ func (m *App) saveCurrentAISessionInto(st *aiHelperState) {
 		}
 	}
 	if title == "" {
-		title = m.aiHelperText("title")
+		title = m.tr.AssistantTitle
 	}
 	title = truncateText(title, 64)
 
@@ -674,14 +630,6 @@ func (m *App) activeAIAgentBadge() string {
 }
 
 func (m *App) pickSmartAIPrompts() []string {
-	ko := m.tr.Lang == "ko"
-	pick := func(koTxt, enTxt string) string {
-		if ko {
-			return koTxt
-		}
-		return enTxt
-	}
-
 	var out []string
 	seen := make(map[string]bool, 8)
 	add := func(s string) {
@@ -695,7 +643,7 @@ func (m *App) pickSmartAIPrompts() []string {
 	for _, f := range m.statusFiles {
 		ix, wk := f.IndexStatus, f.WorkStatus
 		if ix == "U" || wk == "U" || (ix == "A" && wk == "A") || (ix == "D" && wk == "D") {
-			add(pick("충돌 파일 분석하고 해소 방법 알려줘", "Analyze & resolve merge conflicts"))
+			add(m.tr.ResolveConflicts)
 			break
 		}
 	}
@@ -717,42 +665,42 @@ func (m *App) pickSmartAIPrompts() []string {
 		}
 	}
 	if behind > 0 {
-		add(pick("원격 받고 충돌 있으면 해소해줘", "Pull remote & resolve any conflicts"))
+		add(m.tr.PullAndResolve)
 	}
 	if curBranch != "" && curBranch != "main" && curBranch != "master" && curBranch != "HEAD" {
-		add(pick("현재 브랜치를 main으로 모아줘", "Merge current branch into main"))
+		add(m.tr.MergeIntoMain)
 	}
 
 	// 4. Recent commit has failed CI
 	checkLim := min(len(m.commits), 10)
 	for i := 0; i < checkLim; i++ {
 		if cs, ok := m.commitChecks[m.commits[i].Hash]; ok && cs != nil && cs.State == "failure" {
-			add(pick("최근 CI 실패 커밋 원인 확인해줘", "Investigate recent failed CI commit"))
+			add(m.tr.InvestigateCI)
 			break
 		}
 	}
 
 	// 5. Uncommitted local changes
 	if len(m.statusFiles) > 0 {
-		add(pick("현재 로컬 변경사항 요약하고 커밋 정리해줘", "Summarize local changes & plan commit"))
+		add(m.tr.PlanCommit)
 	}
 
 	// 6. Has stashes
 	if len(m.stashes) > 0 {
-		add(pick("스태시 목록 확인하고 정리 방법 알려줘", "Review & clean up stashes"))
+		add(m.tr.ReviewStashes)
 	}
 
 	// 7. Has unpushed commits
 	if ahead > 0 {
-		add(pick("푸시 전 미푸시 커밋들 점검해줘", "Review unpushed commits before push"))
+		add(m.tr.ReviewUnpushed)
 	}
 
 	// 8. Fallback bank to always fill to 4 items
 	fallbacks := []string{
-		pick("원격 받고 충돌 있으면 해소해줘", "Pull remote & resolve any conflicts"),
-		pick("브랜치를 main으로 모아줘", "Merge current branch into main"),
-		pick("최근 변경사항과 커밋 요약해줘", "Summarize recent changes & commits"),
-		pick("직전 커밋 되돌리거나 수정해줘", "How to undo or amend the last commit"),
+		m.tr.PullAndResolve,
+		m.tr.MergeIntoMain,
+		m.tr.SummarizeRecent,
+		m.tr.UndoLastCommit,
 	}
 	for _, fb := range fallbacks {
 		add(fb)
@@ -1590,7 +1538,7 @@ func (m *App) buildAIHelperLiveContext() string {
 }
 
 func (m *App) renderAIHelperPaneHeader(width int) string {
-	titleText := "✦ " + m.aiHelperText("title")
+	titleText := "✦ " + m.tr.AssistantTitle
 	histFg := ColorButtonFg
 	if m.aiChat.HistoryOpen {
 		histFg = ColorBlue
@@ -1604,7 +1552,7 @@ func (m *App) renderAIHelperPaneHeader(width int) string {
 		Background(ColorButtonBg).
 		Foreground(ColorBorder).
 		Render("│")
-	clearPill := renderToolbarPill("+", m.aiHelperText("new_chat"), ColorButtonFg, false)
+	clearPill := renderToolbarPill("+", m.tr.NewChat, ColorButtonFg, false)
 	closeBtn := lipgloss.NewStyle().
 		Background(ColorButtonBg).
 		Foreground(ColorTextMuted).
@@ -1653,11 +1601,7 @@ func (m *App) renderAIHistoryDropdownOverlay(bgView string) string {
 
 	rows := make([]string, 0, visRows)
 	if total == 0 {
-		emptyTxt := "No saved chats"
-		if m.lang == "ko" {
-			emptyTxt = "저장된 대화가 없습니다"
-		}
-		row := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextMuted).Render("  " + truncateText(emptyTxt, boxInnerW-2))
+		row := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextMuted).Render("  " + truncateText(m.tr.NoSavedChats, boxInnerW-2))
 		rows = append(rows, padStyledRight(row, boxInnerW, ColorSidebarBg))
 	} else {
 		m.aiChat.HistoryCursor = clamp(m.aiChat.HistoryCursor, 0, total-1)
@@ -1886,7 +1830,7 @@ func (m *App) renderAIHelperPanel(width, height int) string {
 				writeVPLine(padSurface("", vpContentW, ColorSidebarBg))
 			}
 			titleBlock := surfaceStyle(ColorPurple, ColorSidebarBg).Bold(true).Render("✦") +
-				surfaceStyle(ColorTextBright, ColorSidebarBg).Bold(true).Render(" "+truncateText(m.emptyStateText("ai_empty"), max(4, vpContentW-6)))
+				surfaceStyle(ColorTextBright, ColorSidebarBg).Bold(true).Render(" "+truncateText(m.tr.AskRepo, max(4, vpContentW-6)))
 			writeVPLine(centerStyledOnBg(titleBlock, vpContentW, ColorSidebarBg))
 			if curLineIdx < vpH {
 				writeVPLine(padSurface("", vpContentW, ColorSidebarBg))
@@ -2126,7 +2070,7 @@ func (m *App) renderAIHelperPanel(width, height int) string {
 	}
 
 	isBusy := m.aiChat.Loading || m.aiChat.RunningCmd
-	m.aiChat.Input.Placeholder = m.aiHelperText("placeholder")
+	m.aiChat.Input.Placeholder = m.tr.ChatPlaceholder
 	// Connected rounded input + send group box:
 	//   ╭────...────┬───╮
 	//   │ input...  │ ↵ │
@@ -2233,7 +2177,7 @@ func (m *App) renderAIHelperPanel(width, height int) string {
 		lblFg = ColorTextBright
 	}
 	toggleBtn := surfaceStyle(cbFg, ColorSidebarBg).Bold(autoOn).Render(cbGlyph) +
-		surfaceStyle(lblFg, ColorSidebarBg).Render(" "+m.aiHelperText("auto_run"))
+		surfaceStyle(lblFg, ColorSidebarBg).Render(" "+m.tr.AutoRun)
 	toggleW := lipgloss.Width(toggleBtn)
 	toggleX1 := max(1, width-1-toggleW)
 	footerY := len(lines)

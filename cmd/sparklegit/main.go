@@ -16,7 +16,7 @@ import (
 
 func main() {
 	themeFlag := flag.String("theme", "", "override UI theme for this session (e.g. sparkle-dark, sparkle-light, catppuccin-mocha, tokyo-night, dracula, nord, gruvbox-dark)")
-	langFlag := flag.String("lang", "", "override UI language for this session (auto, en, ko, ja, zh-CN, es, fr, de)")
+	langFlag := flag.String("lang", "", "override UI language for this session (auto or a language code, e.g. en, ko, ru, zh-CN)")
 	welcomeFlag := flag.Bool("welcome", false, "start on the Welcome / Intro launch screen")
 	transparentFlag := flag.Bool("transparent", false, "force transparent background mode for this session")
 	opaqueFlag := flag.Bool("opaque", false, "force opaque background mode for this session")

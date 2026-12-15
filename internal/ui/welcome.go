@@ -197,26 +197,6 @@ func (m *App) welcomeActions() []welcomeAction {
 	if m.transparent {
 		bgVal = "ON"
 	}
-	langCode := "auto"
-	if m.cfg != nil && m.cfg.Language != "" {
-		langCode = m.cfg.Language
-	}
-
-	openLbl, cloneLbl, devLbl, restoreLbl := "Open Repository", "Clone from GitHub", "Set Dev Folder", "Restore Last Window"
-	switch m.tr.Lang {
-	case "ko":
-		openLbl, cloneLbl, devLbl, restoreLbl = "저장소 열기", "GitHub 클론", "개발 폴더 변경", "마지막 창 복원"
-	case "ja":
-		openLbl, cloneLbl, devLbl, restoreLbl = "リポジトリを開く", "GitHub クローン", "開発フォルダ変更", "前回のウィンドウを復元"
-	case "zh-CN":
-		openLbl, cloneLbl, devLbl, restoreLbl = "打开仓库", "从 GitHub 克隆", "设置开发目录", "恢复上次窗口"
-	case "es":
-		openLbl, cloneLbl, devLbl, restoreLbl = "Abrir repositorio", "Clonar de GitHub", "Carpeta dev", "Restaurar última ventana"
-	case "fr":
-		openLbl, cloneLbl, devLbl, restoreLbl = "Ouvrir un dépôt", "Cloner GitHub", "Dossier dev", "Restaurer la dernière fenêtre"
-	case "de":
-		openLbl, cloneLbl, devLbl, restoreLbl = "Repository öffnen", "Von GitHub klonen", "Dev-Ordner", "Letztes Fenster wiederherstellen"
-	}
 
 	actions := make([]welcomeAction, 0, 9)
 	if validOpen, target := m.validSavedSessionRepos(); target != "" {
@@ -224,19 +204,19 @@ func (m *App) welcomeActions() []welcomeAction {
 			Key:   "r",
 			ID:    "restore_session",
 			Icon:  "↺",
-			Label: restoreLbl,
+			Label: m.tr.RestoreWindow,
 			Value: m.restoreSessionValueHint(validOpen, target),
 		})
 	}
 	actions = append(actions,
-		welcomeAction{Key: "o", ID: "browse", Icon: "\ue5ff", Label: openLbl},
-		welcomeAction{Key: "c", ID: "clone_gh", Icon: "☁", Label: cloneLbl},
-		welcomeAction{Key: "d", ID: "set_dev_dir", Icon: "\ue5ff", Label: devLbl},
+		welcomeAction{Key: "o", ID: "browse", Icon: "\ue5ff", Label: m.tr.OpenRepo},
+		welcomeAction{Key: "c", ID: "clone_gh", Icon: "☁", Label: m.tr.CloneRepo},
+		welcomeAction{Key: "d", ID: "set_dev_dir", Icon: "\ue5ff", Label: m.tr.SetDevFolder},
 		welcomeAction{IsDivider: true},
 		welcomeAction{Key: "l", ID: "github_auth", Icon: "●", Label: "GitHub", Value: ghVal},
 		welcomeAction{Key: "t", ID: "theme", Icon: "◐", Label: m.tr.BtnTheme, Value: themeVal},
 		welcomeAction{Key: "B", ID: "transparent", Icon: "◌", Label: m.tr.WelcomeTransparent, Value: bgVal},
-		welcomeAction{Key: "G", ID: "lang_picker", Icon: "⇄", Label: m.tr.WelcomeLanguage, Value: LangNativeName(langCode)},
+		welcomeAction{Key: "G", ID: "lang_picker", Icon: "⇄", Label: m.tr.WelcomeLanguage, Value: m.languageLabel()},
 	)
 	return actions
 }
@@ -315,43 +295,10 @@ func (m *App) sortWelcomeRepos(items []welcomeRepoItem) {
 }
 
 func (m *App) welcomeSortByLabel(by string) string {
-	switch m.tr.Lang {
-	case "ko":
-		if by == "name" {
-			return "이름순"
-		}
-		return "날짜순"
-	case "ja":
-		if by == "name" {
-			return "名前順"
-		}
-		return "日付順"
-	case "zh-CN":
-		if by == "name" {
-			return "按名称"
-		}
-		return "按日期"
-	case "es":
-		if by == "name" {
-			return "Nombre"
-		}
-		return "Fecha"
-	case "fr":
-		if by == "name" {
-			return "Nom"
-		}
-		return "Date"
-	case "de":
-		if by == "name" {
-			return "Name"
-		}
-		return "Datum"
-	default:
-		if by == "name" {
-			return "Name"
-		}
-		return "Date"
+	if by == "name" {
+		return m.tr.SortName
 	}
+	return m.tr.SortDate
 }
 
 func welcomeSortArrow(asc bool) string {
@@ -1333,10 +1280,7 @@ func (m *App) renderWelcomeScreen() string {
 	}
 	canvasH := max(1, h-1)
 	telemetryEnabled := m.cfg.IsTelemetryEnabled()
-	telLabel := "Anonymous usage stats "
-	if m.lang == "ko" {
-		telLabel = "익명 이용 통계 "
-	}
+	telLabel := m.tr.UsageStats + " "
 	telBox := "□"
 	telBoxFg := ColorTextMuted
 	if telemetryEnabled {
@@ -1739,7 +1683,7 @@ func (m *App) renderWelcomeBrowserCol(width, height, startX, startY int) []strin
 }
 
 func (m *App) renderWelcomeStatusBar(width int) string {
-	return m.formatStatusBar(width, " ✦ ", m.tr.WelcomeFooterShort)
+	return m.formatStatusBar(width, " ✦ ", m.tr.ShortcutHints+" ")
 }
 
 func shortenHome(p string) string {
