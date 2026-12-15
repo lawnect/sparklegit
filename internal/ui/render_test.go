@@ -4279,6 +4279,8 @@ func TestLicensesModalFromSettings(t *testing.T) {
 		"Chroma",
 		"SwiftTerm",
 		"JetBrainsMono Nerd Font",
+		"D2Coding",
+		"Naver Corporation",
 		"MIT License",
 		"SIL Open Font License",
 		"Esc",
@@ -4618,7 +4620,7 @@ func TestStandaloneAppFontSettingInSettingsModal(t *testing.T) {
 	koView := app.View()
 	assertNoMissingBg(t, "ModalSettingsWithFontKO", koView)
 	koPlain := ansi.Strip(koView)
-	if !strings.Contains(koPlain, "글꼴") || !strings.Contains(koPlain, "기본 (JetBrainsMono)") {
+	if !strings.Contains(koPlain, "글꼴") || !strings.Contains(koPlain, "기본 (D2Coding)") {
 		t.Fatalf("expected Korean 글꼴 row in ModalSettings:\n%s", koPlain)
 	}
 
@@ -4645,6 +4647,10 @@ func TestStandaloneAppFontSettingInSettingsModal(t *testing.T) {
 
 	fontModalView := app.View()
 	assertNoMissingBg(t, "ModalAppFont", fontModalView)
+	fontModalPlain := ansi.Strip(fontModalView)
+	if !strings.Contains(fontModalPlain, "비워두면 기본 D2Coding") {
+		t.Fatalf("expected Korean font modal hint mentioning D2Coding, got:\n%s", fontModalPlain)
+	}
 
 	// Enter "D2Coding" and press Enter -> writes JSON and returns to ModalSettings
 	for _, r := range "D2Coding" {
@@ -4684,6 +4690,27 @@ func TestStandaloneAppFontSettingInSettingsModal(t *testing.T) {
 	app.activateSettingsRow(12)
 	if app.modal.Kind != ModalLicenses || !app.modal.ReturnToSettings {
 		t.Fatalf("expected row 12 in standalone Settings to open ModalLicenses, got kind=%v return=%v", app.modal.Kind, app.modal.ReturnToSettings)
+	}
+
+	// 3. SPARKLEGIT_APP_FONT="D2Coding" initializes cleanly and displays "D2Coding ▸".
+	t.Setenv("SPARKLEGIT_APP_FONT", "D2Coding")
+	t.Setenv("SPARKLEGIT_APP_FONT_FILE", filepath.Join(t.TempDir(), "missing_font.json"))
+	d2App := makeTestApp()
+	d2App.SetTransparent(false)
+	if !d2App.SetTheme("sparkle-light") {
+		t.Fatalf("failed to apply sparkle-light theme")
+	}
+	d2App.SetLanguage("ko")
+	d2App.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	d2App.welcome.Active = false
+	d2App.openSettingsModal()
+	d2Settings := ansi.Strip(d2App.View())
+	if !strings.Contains(d2Settings, "D2Coding ▸") {
+		t.Fatalf("expected SPARKLEGIT_APP_FONT=D2Coding to show %q:\n%s", "D2Coding ▸", d2Settings)
+	}
+	d2App.openAppFontModal()
+	if got := d2App.modal.FontNameInput.Value(); got != "D2Coding" {
+		t.Fatalf("expected ModalAppFont input value %q, got %q", "D2Coding", got)
 	}
 }
 
@@ -5444,6 +5471,246 @@ func TestUpdateBadgeAndSettingsAutoUpdateToggle(t *testing.T) {
 	}
 }
 
+func TestSettingsCheckUpdateNowButton(t *testing.T) {
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prevProfile)
+	prevMode := TransparentMode
+	defer func() { TransparentMode = prevMode }()
+
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	prevVer := AppVersion
+	AppVersion = "v1.0.0"
+	defer func() { AppVersion = prevVer }()
+
+	for _, lang := range []string{"en", "ko", "ja", "zh-CN", "es", "fr", "de"} {
+		tr := GetI18n(lang)
+		if strings.TrimSpace(tr.SettingCheckNow) == "" ||
+			strings.TrimSpace(tr.SettingChecking) == "" ||
+			strings.TrimSpace(tr.StatusUpToDate) == "" ||
+			strings.TrimSpace(tr.StatusUpdateCheckFailed) == "" {
+			t.Fatalf("lang %q missing manual update check i18n strings", lang)
+		}
+	}
+
+	netCalls := 0
+	mockTag := "v1.0.0"
+	var mockErr error
+	prevClient := update.HTTPClient
+	update.HTTPClient = &http.Client{
+		Transport: telemetryRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			netCalls++
+			if mockErr != nil {
+				return nil, mockErr
+			}
+			body := fmt.Sprintf(`{"tag_name":%q,"html_url":"https://github.com/lawnect/sparklegit/releases/tag/%s"}`, mockTag, mockTag)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		}),
+	}
+	defer func() { update.HTTPClient = prevClient }()
+	prevURL := update.LatestReleaseURL
+	update.LatestReleaseURL = "https://example.invalid/releases/latest"
+	defer func() { update.LatestReleaseURL = prevURL }()
+
+	app := makeTestApp()
+	app.SetTransparent(false)
+	if !app.SetTheme("sparkle-light") {
+		t.Fatalf("failed to apply sparkle-light theme")
+	}
+	// Recent check within 24h throttle window — manual check must still run.
+	app.cfg.LastUpdateCheckUnix = time.Now().Add(-1 * time.Hour).Unix()
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	app.welcome.Active = false
+	app.openSettingsModal()
+
+	// 1. Korean renders "[지금 확인] ■" with Check Now hit-box strictly LEFT of checkbox.
+	app.SetLanguage("ko")
+	koView := app.View()
+	assertNoMissingBg(t, "ModalSettingsCheckNowKO", koView)
+	koPlain := ansi.Strip(koView)
+	if !strings.Contains(koPlain, "[지금 확인] ■") {
+		t.Fatalf("expected '[지금 확인] ■' in Korean ModalSettings:\n%s", koPlain)
+	}
+
+	findHits := func() (checkHit *modalHit, rowHit *modalHit, rowIdx int) {
+		ids := app.settingsRowIDs()
+		rowIdx = -1
+		for i, id := range ids {
+			if id == settingsRowAutoUpdate {
+				rowIdx = i
+				break
+			}
+		}
+		if rowIdx < 0 {
+			t.Fatalf("expected settingsRowAutoUpdate in settingsRowIDs()")
+		}
+		wantRowID := fmt.Sprintf("settings:item:%d", rowIdx)
+		for i := range app.modal.RelHits {
+			h := &app.modal.RelHits[i]
+			switch h.ID {
+			case "settings:check_update_now":
+				checkHit = h
+			case wantRowID:
+				rowHit = h
+			}
+		}
+		return checkHit, rowHit, rowIdx
+	}
+
+	checkHit, rowHit, _ := findHits()
+	if checkHit == nil || rowHit == nil {
+		t.Fatalf("expected both settings:check_update_now and row hit, got check=%v row=%v", checkHit, rowHit)
+	}
+	if checkHit.Y != rowHit.Y {
+		t.Fatalf("expected settings:check_update_now Y=%d to equal settingsRowAutoUpdate Y=%d", checkHit.Y, rowHit.Y)
+	}
+	// Verify Check Now hit-box is to the left of the checkbox on that modal line.
+	lines := strings.Split(koPlain, "\n")
+	rowLine := lines[app.modal.ContentY+checkHit.Y]
+	btnRuneIdx := strings.Index(rowLine, "[지금 확인]")
+	boxRuneIdx := strings.Index(rowLine, "■")
+	if btnRuneIdx < 0 || boxRuneIdx < 0 || btnRuneIdx >= boxRuneIdx {
+		t.Fatalf("expected '[지금 확인]' to appear left of '■' on line %q", rowLine)
+	}
+	// In modal-relative coords, the checkbox sits right after the 1-space gap following checkHit.X2.
+	if checkHit.X2+1 >= rowHit.X2 {
+		t.Fatalf("expected space for checkbox right of checkHit (%+v) within row (%+v)", checkHit, rowHit)
+	}
+
+	// Clicking the checkbox to the right of [지금 확인] toggles Auto-check Updates without triggering checkUpdateNowCmd.
+	_, toggleCmd := app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + checkHit.X2 + 1,
+		Y:      app.modal.ContentY + checkHit.Y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	if app.cfg.IsAutoUpdateCheckEnabled() {
+		t.Fatalf("expected clicking checkbox right of [지금 확인] to disable AutoUpdateCheck")
+	}
+	if app.updateChecking || netCalls != 0 {
+		t.Fatalf("expected clicking checkbox not to trigger manual update check (checking=%v netCalls=%d)", app.updateChecking, netCalls)
+	}
+	_ = toggleCmd
+
+	// Click checkbox again to re-enable AutoUpdateCheck.
+	_ = app.View()
+	checkHit, _, _ = findHits()
+	app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + checkHit.X2 + 1,
+		Y:      app.modal.ContentY + checkHit.Y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	if !app.cfg.IsAutoUpdateCheckEnabled() {
+		t.Fatalf("expected clicking checkbox again to re-enable AutoUpdateCheck")
+	}
+
+	// 2. Click [지금 확인] -> sets updateChecking=true, bypasses 24h cache, and reports up-to-date.
+	_ = app.View()
+	checkHit, _, _ = findHits()
+	_, checkCmd := app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + checkHit.X1 + 1,
+		Y:      app.modal.ContentY + checkHit.Y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	if !app.updateChecking {
+		t.Fatalf("expected app.updateChecking=true immediately after clicking [지금 확인]")
+	}
+	if checkCmd == nil {
+		t.Fatalf("expected clicking [지금 확인] to return checkUpdateNowCmd")
+	}
+	checkingView := app.View()
+	assertNoMissingBg(t, "ModalSettingsCheckingKO", checkingView)
+	if !strings.Contains(ansi.Strip(checkingView), "[확인 중…] ■") {
+		t.Fatalf("expected '[확인 중…] ■' while checking:\n%s", ansi.Strip(checkingView))
+	}
+	resMsg := checkCmd()
+	if netCalls != 1 {
+		t.Fatalf("expected manual check to bypass 24h throttle and make 1 network call, got %d", netCalls)
+	}
+	app.Update(resMsg)
+	if app.updateChecking {
+		t.Fatalf("expected app.updateChecking=false after result")
+	}
+	if !strings.Contains(app.statusMsg, "✓ 최신 버전입니다 (v1.0.0)") {
+		t.Fatalf("expected Korean up-to-date statusMsg, got %q", app.statusMsg)
+	}
+	if app.toolbar.ShowUpdateBadge || app.updateAvailable {
+		t.Fatalf("expected no update badge when already up to date")
+	}
+
+	// 3. Switch to English: verify "[Check Now] ■" and up-to-date EN status, then newer release triggers N badge + update row.
+	app.SetLanguage("en")
+	enView := app.View()
+	assertNoMissingBg(t, "ModalSettingsCheckNowEN", enView)
+	if !strings.Contains(ansi.Strip(enView), "[Check Now] ■") {
+		t.Fatalf("expected '[Check Now] ■' in English ModalSettings:\n%s", ansi.Strip(enView))
+	}
+	checkHit, _, _ = findHits()
+	_, enUpToDateCmd := app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + checkHit.X1 + 1,
+		Y:      app.modal.ContentY + checkHit.Y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	app.Update(enUpToDateCmd())
+	if !strings.Contains(app.statusMsg, "✓ Up to date (v1.0.0)") {
+		t.Fatalf("expected English up-to-date statusMsg, got %q", app.statusMsg)
+	}
+
+	// Newer version returned -> shows N badge + update row in ModalSettings.
+	mockTag = "v9.9.9"
+	_ = app.View()
+	checkHit, _, _ = findHits()
+	_, newerCmd := app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + checkHit.X1 + 1,
+		Y:      app.modal.ContentY + checkHit.Y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	app.Update(newerCmd())
+	if app.updateChecking {
+		t.Fatalf("expected updateChecking=false after newer version result")
+	}
+	if !app.updateAvailable || app.latestVersion != "v9.9.9" || !app.toolbar.ShowUpdateBadge {
+		t.Fatalf("expected updateAvailable + N badge for v9.9.9, got avail=%v ver=%q badge=%v",
+			app.updateAvailable, app.latestVersion, app.toolbar.ShowUpdateBadge)
+	}
+	if !strings.Contains(app.statusMsg, "Update available: v9.9.9") {
+		t.Fatalf("expected statusMsg for available update, got %q", app.statusMsg)
+	}
+	newerView := app.View()
+	assertNoMissingBg(t, "ModalSettingsCheckNowNewerEN", newerView)
+	newerPlain := ansi.Strip(newerView)
+	if !strings.Contains(newerPlain, "Update available: v9.9.9") || !strings.Contains(newerPlain, "⚙ Settings N") {
+		t.Fatalf("expected N badge and update row after manual check found v9.9.9:\n%s", newerPlain)
+	}
+
+	// 4. Error during manual check clears updateChecking and sets StatusUpdateCheckFailed.
+	mockErr = fmt.Errorf("network down")
+	_ = app.View()
+	checkHit, _, _ = findHits()
+	_, errCmd := app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + checkHit.X1 + 1,
+		Y:      app.modal.ContentY + checkHit.Y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	app.Update(errCmd())
+	if app.updateChecking {
+		t.Fatalf("expected updateChecking=false after error")
+	}
+	if app.statusErr != app.tr.StatusUpdateCheckFailed {
+		t.Fatalf("expected statusErr=%q, got %q", app.tr.StatusUpdateCheckFailed, app.statusErr)
+	}
+}
+
 func TestMergeConflictModalPaneFocusAndNavigation(t *testing.T) {
 	app := makeTestApp()
 	app.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
@@ -5883,36 +6150,51 @@ func TestSidebarLocalBranchTreeGroupingAndActions(t *testing.T) {
 	// Expected tree order: folders first alphabetically (chore, feat), then leaves alphabetically (main).
 	// Under feat: subfolder sub (leaf c), then leaves a, b.
 	wantOrder := []struct {
-		kind  sidebarItemKind
-		label string
-		value string
-		depth int
-		count int
+		kind       sidebarItemKind
+		label      string
+		value      string
+		depth      int
+		treePrefix string
+		count      int
 	}{
-		{sbBranchFolder, "chore", "chore", 0, 1},
-		{sbBranch, "deps", "chore/deps", 1, 0},
-		{sbBranchFolder, "feat", "feat", 0, 3},
-		{sbBranchFolder, "sub", "feat/sub", 1, 1},
-		{sbBranch, "c", "feat/sub/c", 2, 0},
-		{sbBranch, "a", "feat/a", 1, 0},
-		{sbBranch, "b", "feat/b", 1, 0},
-		{sbBranch, "main", "main", 0, 0},
+		{sbBranchFolder, "chore", "chore", 0, "", 1},
+		{sbBranch, "deps", "chore/deps", 1, "└─ ", 0},
+		{sbBranchFolder, "feat", "feat", 0, "", 3},
+		{sbBranchFolder, "sub", "feat/sub", 1, "├─ ", 1},
+		{sbBranch, "c", "feat/sub/c", 2, "│  └─ ", 0},
+		{sbBranch, "a", "feat/a", 1, "├─ ", 0},
+		{sbBranch, "b", "feat/b", 1, "└─ ", 0},
+		{sbBranch, "main", "main", 0, "", 0},
 	}
 	if len(app.sidebar.TopItems) != len(wantOrder) {
 		t.Fatalf("expected %d TopItems, got %d: %+v", len(wantOrder), len(app.sidebar.TopItems), app.sidebar.TopItems)
 	}
 	for i, w := range wantOrder {
 		got := app.sidebar.TopItems[i]
-		if got.Kind != w.kind || got.Label != w.label || got.Value != w.value || got.Depth != w.depth || got.Count != w.count {
-			t.Fatalf("item %d mismatch: got {kind=%v label=%q val=%q depth=%d count=%d}, want %+v",
-				i, got.Kind, got.Label, got.Value, got.Depth, got.Count, w)
+		if got.Kind != w.kind || got.Label != w.label || got.Value != w.value || got.Depth != w.depth || got.TreePrefix != w.treePrefix || got.Count != w.count {
+			t.Fatalf("item %d mismatch: got {kind=%v label=%q val=%q depth=%d treePrefix=%q count=%d}, want %+v",
+				i, got.Kind, got.Label, got.Value, got.Depth, got.TreePrefix, got.Count, w)
 		}
 	}
 
-	// Rendered sidebar shows folder chevrons, folder icons, counts, HEAD check, ahead badge, and leaf labels.
-	for _, want := range []string{"▾ \ue5fe feat (3)", "▾ \ue5fe sub (1)", "\ue725 c", "✓ a ↑2", "\ue725 b", "\ue725 main"} {
+	// Rendered sidebar shows tree connectors, folder icons with trailing slash, HEAD check, ahead badge, and leaf labels.
+	for _, want := range []string{
+		"  \ue5fe chore/",
+		"  └─ \ue725 deps",
+		"  \ue5fe feat/",
+		"  ├─ \ue5fe sub/",
+		"  │  └─ \ue725 c",
+		"  ├─ ✓ a ↑2",
+		"  └─ \ue725 b",
+		"  \ue725 main",
+	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected %q in rendered sidebar:\n%s", want, out)
+		}
+	}
+	for _, unwanted := range []string{"▾", "▸", "feat (3)", "sub (1)", "chore (1)"} {
+		if strings.Contains(out, unwanted) {
+			t.Fatalf("did not expect %q in rendered sidebar:\n%s", unwanted, out)
 		}
 	}
 
@@ -5974,32 +6256,44 @@ func TestSidebarRemoteBranchTreeGrouping(t *testing.T) {
 	out := ansi.Strip(app.View())
 
 	wantOrder := []struct {
-		kind  sidebarItemKind
-		label string
-		value string
-		depth int
-		count int
+		kind       sidebarItemKind
+		label      string
+		value      string
+		depth      int
+		treePrefix string
+		count      int
 	}{
-		{sbRemote, "☁ origin", "", 0, 0},
-		{sbBranchFolder, "docx-tk", "docx-tk", 1, 2},
-		{sbRemote, "base-arm64", "origin/docx-tk/base-arm64", 2, 0},
-		{sbRemote, "cmd-matrix", "origin/docx-tk/cmd-matrix", 2, 0},
-		{sbRemote, "main", "origin/main", 1, 0},
+		{sbRemote, "☁ origin", "", 0, "", 0},
+		{sbBranchFolder, "docx-tk", "docx-tk", 1, "  ", 2},
+		{sbRemote, "base-arm64", "origin/docx-tk/base-arm64", 2, "  ├─ ", 0},
+		{sbRemote, "cmd-matrix", "origin/docx-tk/cmd-matrix", 2, "  └─ ", 0},
+		{sbRemote, "main", "origin/main", 1, "  ", 0},
 	}
 	if len(app.sidebar.TopItems) != len(wantOrder) {
 		t.Fatalf("expected %d remote TopItems, got %d: %+v", len(wantOrder), len(app.sidebar.TopItems), app.sidebar.TopItems)
 	}
 	for i, w := range wantOrder {
 		got := app.sidebar.TopItems[i]
-		if got.Kind != w.kind || got.Label != w.label || got.Value != w.value || got.Depth != w.depth || got.Count != w.count {
-			t.Fatalf("remote item %d mismatch: got {kind=%v label=%q val=%q depth=%d count=%d}, want %+v",
-				i, got.Kind, got.Label, got.Value, got.Depth, got.Count, w)
+		if got.Kind != w.kind || got.Label != w.label || got.Value != w.value || got.Depth != w.depth || got.TreePrefix != w.treePrefix || got.Count != w.count {
+			t.Fatalf("remote item %d mismatch: got {kind=%v label=%q val=%q depth=%d treePrefix=%q count=%d}, want %+v",
+				i, got.Kind, got.Label, got.Value, got.Depth, got.TreePrefix, got.Count, w)
 		}
 	}
 
-	for _, want := range []string{"☁ origin", "▾ \ue5fe docx-tk (2)", "\ue725 base-arm64", "\ue725 cmd-matrix", "\ue725 main"} {
+	for _, want := range []string{
+		"  ☁ origin",
+		"    \ue5fe docx-tk/",
+		"    ├─ \ue725 base-arm64",
+		"    └─ \ue725 cmd-matrix",
+		"    \ue725 main",
+	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected %q in rendered remote tree:\n%s", want, out)
+		}
+	}
+	for _, unwanted := range []string{"▾", "▸", "docx-tk (2)"} {
+		if strings.Contains(out, unwanted) {
+			t.Fatalf("did not expect %q in rendered remote tree:\n%s", unwanted, out)
 		}
 	}
 
@@ -6048,6 +6342,10 @@ func TestSidebarBranchFolderCollapseExpandAndFilter(t *testing.T) {
 	}
 	if app.sidebar.TopItems[1].Label != "ops" || app.sidebar.TopItems[2].Label != "deploy" || app.sidebar.TopItems[3].Label != "main" {
 		t.Fatalf("expected ops/deploy/main intact after collapsing feat, got %+v", app.sidebar.TopItems)
+	}
+	collapsedOut := ansi.Strip(app.View())
+	if !strings.Contains(collapsedOut, "  \ue5ff feat/") || !strings.Contains(collapsedOut, "  \ue5fe ops/") || !strings.Contains(collapsedOut, "  └─ \ue725 deploy") {
+		t.Fatalf("expected collapsed folder icon and tree connectors in rendered sidebar:\n%s", collapsedOut)
 	}
 
 	// Collapsing local:feat must not affect remote:origin:feat.

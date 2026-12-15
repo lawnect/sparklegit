@@ -357,6 +357,8 @@ type I18n struct {
 	SettingRandomTheme        string
 	SettingShowWelcome        string
 	SettingAutoUpdate         string
+	SettingCheckNow           string
+	SettingChecking           string
 	SettingAutoFetch      string
 	SettingAutoFetchOff   string
 	SettingAutoFetchEvery string
@@ -369,6 +371,8 @@ type I18n struct {
 	StatusUpdatingBrew        string
 	StatusUpdateComplete      string
 	StatusUpdateCompleteNoVer string
+	StatusUpToDate            string
+	StatusUpdateCheckFailed   string
 	BtnRestart                string
 	TooltipRestart            string
 	LayoutVertical     string
@@ -780,6 +784,8 @@ func enMessages() I18n {
 		SettingRandomTheme:        "Random Theme (Day/Night)",
 		SettingShowWelcome:        "Show Welcome on Startup",
 		SettingAutoUpdate:         "Auto-check Updates",
+		SettingCheckNow:           "Check Now",
+		SettingChecking:           "Checking…",
 		SettingAutoFetch:      "Auto-Fetch",
 		SettingAutoFetchOff:   "Off",
 		SettingAutoFetchEvery: "Every %dm",
@@ -792,6 +798,8 @@ func enMessages() I18n {
 		StatusUpdatingBrew:        "Updating via Homebrew...",
 		StatusUpdateComplete:      "✓ Updated to %s — click Restart",
 		StatusUpdateCompleteNoVer: "✓ Update complete — click Restart",
+		StatusUpToDate:            "✓ Up to date (%s)",
+		StatusUpdateCheckFailed:   "Update check failed",
 		BtnRestart:                "Restart",
 		TooltipRestart:            "Restart SparkleGit to apply update",
 		LayoutVertical:     "Vertical Split",
@@ -1105,6 +1113,8 @@ func koMessages() I18n {
 		SettingRandomTheme:        "시작 시 랜덤 테마 (낮/밤)",
 		SettingShowWelcome:        "시작 시 웰컴 보기",
 		SettingAutoUpdate:         "자동 업데이트 확인",
+		SettingCheckNow:           "지금 확인",
+		SettingChecking:           "확인 중…",
 		SettingAutoFetch:      "자동 Fetch",
 		SettingAutoFetchOff:   "꺼짐",
 		SettingAutoFetchEvery: "%d분마다",
@@ -1117,6 +1127,8 @@ func koMessages() I18n {
 		StatusUpdatingBrew:        "Homebrew로 업데이트 중...",
 		StatusUpdateComplete:      "✓ %s 업데이트 완료 — 우하단 다시 시작을 누르세요",
 		StatusUpdateCompleteNoVer: "✓ 업데이트 완료 — 우하단 다시 시작을 누르세요",
+		StatusUpToDate:            "✓ 최신 버전입니다 (%s)",
+		StatusUpdateCheckFailed:   "업데이트 확인 실패",
 		BtnRestart:                "다시 시작",
 		TooltipRestart:            "새 버전 적용을 위해 SparkleGit 다시 시작",
 		LayoutVertical:     "세로 분할",
@@ -1354,6 +1366,8 @@ func jaMessages() I18n {
 	m.SettingRandomTheme = "起動時ランダムテーマ (昼/夜)"
 	m.SettingShowWelcome = "起動時にウェルカム画面を表示"
 	m.SettingAutoUpdate = "自動アップデート確認"
+	m.SettingCheckNow = "今すぐ確認"
+	m.SettingChecking = "確認中…"
 	m.SettingAutoFetch = "自動 Fetch"
 	m.SettingAutoFetchOff = "オフ"
 	m.SettingAutoFetchEvery = "%d分ごと"
@@ -1366,6 +1380,8 @@ func jaMessages() I18n {
 	m.StatusUpdatingBrew = "Homebrew でアップデート中..."
 	m.StatusUpdateComplete = "✓ %s へアップデート完了 — 右下の再起動をクリック"
 	m.StatusUpdateCompleteNoVer = "✓ アップデート完了 — 右下の再起動をクリック"
+	m.StatusUpToDate = "✓ 最新バージョンです (%s)"
+	m.StatusUpdateCheckFailed = "アップデート確認に失敗しました"
 	m.BtnRestart = "再起動"
 	m.TooltipRestart = "SparkleGit を再起動して更新を適用"
 	m.LayoutVertical = "縦分割"
@@ -1570,6 +1586,8 @@ func zhCNMessages() I18n {
 	m.SettingRandomTheme = "启动时随机主题 (昼/夜)"
 	m.SettingShowWelcome = "启动时显示欢迎页"
 	m.SettingAutoUpdate = "自动检查更新"
+	m.SettingCheckNow = "立即检查"
+	m.SettingChecking = "检查中…"
 	m.SettingAutoFetch = "自动 Fetch"
 	m.SettingAutoFetchOff = "关闭"
 	m.SettingAutoFetchEvery = "每 %d 分钟"
@@ -1582,6 +1600,8 @@ func zhCNMessages() I18n {
 	m.StatusUpdatingBrew = "正在通过 Homebrew 更新..."
 	m.StatusUpdateComplete = "✓ 已更新到 %s — 点击右下角重启"
 	m.StatusUpdateCompleteNoVer = "✓ 更新完成 — 点击右下角重启"
+	m.StatusUpToDate = "✓ 已是最新版本 (%s)"
+	m.StatusUpdateCheckFailed = "检查更新失败"
 	m.BtnRestart = "重启"
 	m.TooltipRestart = "重启 SparkleGit 以应用更新"
 	m.LayoutVertical = "左右分栏"
@@ -1777,6 +1797,8 @@ func esMessages() I18n {
 	m.SettingRandomTheme = "Tema aleatorio (Día/Noche)"
 	m.SettingShowWelcome = "Mostrar bienvenida al iniciar"
 	m.SettingAutoUpdate = "Buscar actualizaciones"
+	m.SettingCheckNow = "Comprobar"
+	m.SettingChecking = "Comprobando…"
 	m.SettingAutoFetch = "Auto-Fetch"
 	m.SettingAutoFetchOff = "Desactivado"
 	m.SettingAutoFetchEvery = "Cada %dm"
@@ -1789,6 +1811,8 @@ func esMessages() I18n {
 	m.StatusUpdatingBrew = "Actualizando vía Homebrew..."
 	m.StatusUpdateComplete = "✓ Actualizado a %s — haz clic en Reiniciar"
 	m.StatusUpdateCompleteNoVer = "✓ Actualización lista — haz clic en Reiniciar"
+	m.StatusUpToDate = "✓ Actualizado (%s)"
+	m.StatusUpdateCheckFailed = "Error al buscar actualizaciones"
 	m.BtnRestart = "Reiniciar"
 	m.TooltipRestart = "Reiniciar SparkleGit para aplicar la actualización"
 	m.LayoutVertical = "División vertical"
@@ -1984,6 +2008,8 @@ func frMessages() I18n {
 	m.SettingRandomTheme = "Thème aléatoire (Jour/Nuit)"
 	m.SettingShowWelcome = "Afficher l'accueil au démarrage"
 	m.SettingAutoUpdate = "Mises à jour auto"
+	m.SettingCheckNow = "Vérifier"
+	m.SettingChecking = "Vérification…"
 	m.SettingAutoFetch = "Auto-Fetch"
 	m.SettingAutoFetchOff = "Désactivé"
 	m.SettingAutoFetchEvery = "Toutes les %dm"
@@ -1996,6 +2022,8 @@ func frMessages() I18n {
 	m.StatusUpdatingBrew = "Mise à jour via Homebrew..."
 	m.StatusUpdateComplete = "✓ Mis à jour vers %s — cliquez sur Redémarrer"
 	m.StatusUpdateCompleteNoVer = "✓ Mise à jour prête — cliquez sur Redémarrer"
+	m.StatusUpToDate = "✓ À jour (%s)"
+	m.StatusUpdateCheckFailed = "Échec de vérification des mises à jour"
 	m.BtnRestart = "Redémarrer"
 	m.TooltipRestart = "Redémarrer SparkleGit pour appliquer la mise à jour"
 	m.LayoutVertical = "Vue verticale"
@@ -2186,6 +2214,8 @@ func deMessages() I18n {
 	m.SettingRandomTheme = "Zufälliges Design (Tag/Nacht)"
 	m.SettingShowWelcome = "Willkommen beim Start anzeigen"
 	m.SettingAutoUpdate = "Automatische Updates"
+	m.SettingCheckNow = "Jetzt prüfen"
+	m.SettingChecking = "Prüfe…"
 	m.SettingAutoFetch = "Auto-Fetch"
 	m.SettingAutoFetchOff = "Aus"
 	m.SettingAutoFetchEvery = "Alle %dm"
@@ -2198,6 +2228,8 @@ func deMessages() I18n {
 	m.StatusUpdatingBrew = "Aktualisiere über Homebrew..."
 	m.StatusUpdateComplete = "✓ Auf %s aktualisiert — Neustart klicken"
 	m.StatusUpdateCompleteNoVer = "✓ Update bereit — Neustart klicken"
+	m.StatusUpToDate = "✓ Aktuell (%s)"
+	m.StatusUpdateCheckFailed = "Update-Prüfung fehlgeschlagen"
 	m.BtnRestart = "Neustart"
 	m.TooltipRestart = "SparkleGit neu starten, um das Update anzuwenden"
 	m.LayoutVertical = "Vertikal"

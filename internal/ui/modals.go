@@ -2251,6 +2251,7 @@ func (m *App) renderSettingsModal(innerW int) string {
 	}
 
 	type settingRow struct {
+		id       settingsRowID
 		icon     string
 		iconFg   lipgloss.Color
 		label    string
@@ -2348,6 +2349,7 @@ func (m *App) renderSettingsModal(innerW int) string {
 	rows := make([]settingRow, 0, len(ids))
 	for i, id := range ids {
 		r := rowByID[id]
+		r.id = id
 		r.action = fmt.Sprintf("settings:item:%d", i)
 		rows = append(rows, r)
 	}
@@ -2365,8 +2367,26 @@ func (m *App) renderSettingsModal(innerW int) string {
 		if r.value != "" {
 			valSt = lipgloss.NewStyle().Background(bg).Foreground(r.valFg).Bold(r.valFg != ColorTextMuted).Render(r.value)
 		}
+		var checkBtnSt string
+		var checkBtnW int
+		if r.id == settingsRowAutoUpdate {
+			btnTxt := "[" + m.tr.SettingCheckNow + "]"
+			btnFg := ColorBlue
+			if m.updateChecking {
+				btnTxt = "[" + m.tr.SettingChecking + "]"
+				btnFg = ColorYellow
+			}
+			checkBtnSt = lipgloss.NewStyle().Background(ColorButtonBg).Foreground(btnFg).Bold(true).Render(btnTxt)
+			checkBtnW = lipgloss.Width(checkBtnSt)
+		}
 		valW := lipgloss.Width(valSt)
-		availLeft := max(8, innerW-valW-4)
+		rightSt := valSt
+		rightW := valW
+		if checkBtnW > 0 {
+			rightSt = checkBtnSt + lipgloss.NewStyle().Background(bg).Render(" ") + valSt
+			rightW = checkBtnW + 1 + valW
+		}
+		availLeft := max(8, innerW-rightW-4)
 		lblFg := r.labelFg
 		if lblFg == "" {
 			lblFg = fg
@@ -2388,18 +2408,30 @@ func (m *App) renderSettingsModal(innerW int) string {
 				lipgloss.NewStyle().Background(bg).Foreground(lblFg).Bold(isSel || r.labelFg != "").Render(truncateText(r.label, max(4, availLeft-5)))
 		}
 		leftW := lipgloss.Width(leftTxt)
-		gapW := max(1, innerW-leftW-valW-2)
+		gapW := max(1, innerW-leftW-rightW-2)
 		gap := lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", gapW))
 		trail := lipgloss.NewStyle().Background(bg).Render("  ")
 
 		y := len(lines)
+		if checkBtnW > 0 {
+			btnX1 := leftW + gapW
+			btnX2 := min(innerW, btnX1+checkBtnW)
+			if btnX2 > btnX1 {
+				m.modal.RelHits = append(m.modal.RelHits, modalHit{
+					X1: btnX1,
+					X2: btnX2,
+					Y:  y,
+					ID: "settings:check_update_now",
+				})
+			}
+		}
 		m.modal.RelHits = append(m.modal.RelHits, modalHit{
 			X1: 0,
 			X2: innerW,
 			Y:  y,
 			ID: r.action,
 		})
-		lines = append(lines, padStyledRight(leftTxt+gap+valSt+trail, innerW, bg))
+		lines = append(lines, padStyledRight(leftTxt+gap+rightSt+trail, innerW, bg))
 	}
 
 	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg), dashDiv)
@@ -2453,7 +2485,7 @@ func (m *App) appFontRowValue(maxW int) string {
 	name := strings.TrimSpace(m.appFontName)
 	if name == "" {
 		if m.tr.Lang == "ko" {
-			return "기본 (JetBrainsMono) ▸"
+			return "기본 (D2Coding) ▸"
 		}
 		return "Default (JetBrainsMono) ▸"
 	}
@@ -2469,7 +2501,7 @@ func (m *App) appFontText(key string) string {
 		case "name_label":
 			return "글꼴 이름:"
 		case "name_hint":
-			return "예: D2Coding, MesloLGS NF · 비워두면 기본 JetBrainsMono"
+			return "예: JetBrainsMono Nerd Font, MesloLGS NF · 비워두면 기본 D2Coding"
 		case "size_label":
 			return "글꼴 크기 (9–28):"
 		case "reset":
@@ -2569,7 +2601,11 @@ func (m *App) renderAppFontModal(innerW int) string {
 	lblSt := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextBright).Bold(true)
 	lines = append(lines, padStyledRight(lblSt.Render("  "+m.appFontText("name_label")), innerW, ColorSidebarBg))
 	nameStart := len(lines)
-	lines = append(lines, renderModalInputBoxFocus(&m.modal.FontNameInput, "Aa ", "JetBrainsMono Nerd Font Mono", innerW, m.modal.FontFieldFocus == 0)...)
+	namePlaceholder := "JetBrainsMono Nerd Font Mono"
+	if m.tr.Lang == "ko" {
+		namePlaceholder = "D2Coding"
+	}
+	lines = append(lines, renderModalInputBoxFocus(&m.modal.FontNameInput, "Aa ", namePlaceholder, innerW, m.modal.FontFieldFocus == 0)...)
 	for y := nameStart; y < len(lines); y++ {
 		m.modal.RelHits = append(m.modal.RelHits, modalHit{X1: 0, X2: innerW, Y: y, ID: "font:focus:0"})
 	}
@@ -3221,6 +3257,12 @@ func (m *App) renderLicensesModal(innerW int) string {
 			scope:   "macOS App",
 			license: "SIL Open Font License 1.1",
 			author:  "JetBrains s.r.o. & Nerd Fonts",
+		},
+		{
+			name:    "D2Coding",
+			scope:   "macOS App",
+			license: "SIL Open Font License 1.1",
+			author:  "Naver Corporation (github.com/naver/d2codingfont)",
 		},
 	}
 

@@ -213,6 +213,7 @@ type App struct {
 	latestVersion         string
 	latestReleaseURL      string
 	brewInstall           update.BrewInstallKind
+	updateChecking        bool
 	updateInProgress      bool
 	updateCompleted       bool
 	updatedVersion        string
@@ -265,6 +266,7 @@ type statusClearMsg struct {
 type updateCheckResultMsg struct {
 	result update.Result
 	err    error
+	manual bool
 }
 
 type brewUpgradeDoneMsg struct {
@@ -1218,6 +1220,7 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case updateCheckResultMsg:
+		m.updateChecking = false
 		if msg.err == nil && m.cfg != nil {
 			m.cfg.LastUpdateCheckUnix = time.Now().Unix()
 			m.cfg.CachedLatestVersion = strings.TrimSpace(msg.result.LatestVersion)
@@ -1227,7 +1230,15 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.updateCompleted || m.updateInProgress {
 			return m, nil
 		}
-		if msg.err == nil && m.cfg.IsAutoUpdateCheckEnabled() {
+		if msg.err != nil {
+			if msg.manual {
+				m.statusMsg = ""
+				m.statusErr = m.tr.StatusUpdateCheckFailed
+			}
+			return m, nil
+		}
+		if msg.manual || m.cfg.IsAutoUpdateCheckEnabled() {
+			wasUpdateShown := m.isSettingsUpdateRowVisible()
 			if msg.result.Available && msg.result.LatestVersion != "" {
 				m.updateAvailable = true
 				m.latestVersion = msg.result.LatestVersion
@@ -1235,12 +1246,28 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.latestReleaseURL == "" {
 					m.latestReleaseURL = update.DefaultReleasesHTMLURL
 				}
+				if msg.manual {
+					m.statusErr = ""
+					m.statusMsg = fmt.Sprintf(m.tr.SettingUpdateAvail, msg.result.LatestVersion)
+				}
 			} else {
 				m.updateAvailable = false
 				m.latestVersion = ""
 				m.latestReleaseURL = ""
+				if msg.manual {
+					m.statusErr = ""
+					m.statusMsg = fmt.Sprintf(m.tr.StatusUpToDate, AppVersion)
+				}
 			}
 			m.toolbar.ShowUpdateBadge = m.shouldShowUpdateBadge()
+			nowUpdateShown := m.isSettingsUpdateRowVisible()
+			if m.modal.Kind == ModalSettings && wasUpdateShown != nowUpdateShown {
+				if !nowUpdateShown && m.modal.SettingsCursor > 0 {
+					m.modal.SettingsCursor--
+				} else if nowUpdateShown {
+					m.modal.SettingsCursor++
+				}
+			}
 		}
 		return m, nil
 
@@ -5917,6 +5944,8 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 			models = []string{ai.ModelDefault}
 		}
 		return m.applyModelPicker(models[clamp(m.modal.ModelCursor, 0, len(models)-1)])
+	case "settings:check_update_now":
+		return m.checkUpdateNowCmd()
 	case "font:reset":
 		m.modal.FontNameInput.SetValue("")
 		m.modal.FontSizeInput.SetValue("13.5")
@@ -8377,15 +8406,32 @@ func (m *App) shouldShowUpdateBadge() bool {
 	return m.cfg.IsAutoUpdateCheckEnabled() && m.updateAvailable && m.latestVersion != ""
 }
 
-func (m *App) checkUpdateCmd() tea.Cmd {
+func (m *App) runUpdateCheckCmd(manual bool) tea.Cmd {
 	if testing.Testing() && update.LatestReleaseURL == update.DefaultLatestReleaseAPIURL {
 		return nil
 	}
 	currentVersion := AppVersion
 	return func() tea.Msg {
 		res, err := update.CheckLatest(context.Background(), currentVersion)
-		return updateCheckResultMsg{result: res, err: err}
+		return updateCheckResultMsg{result: res, err: err, manual: manual}
 	}
+}
+
+func (m *App) checkUpdateCmd() tea.Cmd {
+	return m.runUpdateCheckCmd(false)
+}
+
+func (m *App) checkUpdateNowCmd() tea.Cmd {
+	if m.updateChecking || m.updateInProgress {
+		return nil
+	}
+	cmd := m.runUpdateCheckCmd(true)
+	if cmd == nil {
+		return nil
+	}
+	m.updateChecking = true
+	m.statusErr = ""
+	return cmd
 }
 
 func (m *App) toggleAutoUpdateCheck() tea.Cmd {

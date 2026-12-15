@@ -48,8 +48,9 @@ type sidebarItem struct {
 	StashIdx  int
 	Count     int
 	HasCount  bool
-	Depth     int
-	FolderKey string
+	Depth      int
+	TreePrefix string
+	FolderKey  string
 	Collapsed bool
 	Ahead     int
 	Behind    int
@@ -340,44 +341,69 @@ func buildBranchTreeItems(
 	sortTree(root)
 
 	out := make([]sidebarItem, 0, root.leafCount+len(root.folderList))
-	var flatten func(n *branchTreeNode, depth int)
-	flatten = func(n *branchTreeNode, depth int) {
-		for _, ch := range n.folderList {
+	baseIndent := strings.Repeat("  ", baseDepth)
+	var flatten func(n *branchTreeNode, indent string, relDepth int)
+	flatten = func(n *branchTreeNode, indent string, relDepth int) {
+		depth := baseDepth + relDepth
+		for i, ch := range n.folderList {
+			isLast := i == len(n.folderList)-1 && len(n.leaves) == 0
+			prefix := baseIndent
+			nextIndent := baseIndent
+			if relDepth > 0 {
+				branch := "├─ "
+				nextIndent = indent + "│  "
+				if isLast {
+					branch = "└─ "
+					nextIndent = indent + "   "
+				}
+				prefix = indent + branch
+			}
 			key := keyPrefix + ch.folderPath
 			collapsed := !forceExpand && collapsedMap != nil && collapsedMap[key]
 			out = append(out, sidebarItem{
-				Kind:      sbBranchFolder,
-				Label:     ch.name,
-				Value:     ch.folderPath,
-				FolderKey: key,
-				Collapsed: collapsed,
-				Count:     ch.leafCount,
-				HasCount:  true,
-				Depth:     depth,
+				Kind:       sbBranchFolder,
+				Label:      ch.name,
+				Value:      ch.folderPath,
+				FolderKey:  key,
+				Collapsed:  collapsed,
+				Count:      ch.leafCount,
+				HasCount:   true,
+				Depth:      depth,
+				TreePrefix: prefix,
 			})
 			if !collapsed {
-				flatten(ch, depth+1)
+				flatten(ch, nextIndent, relDepth+1)
 			}
 		}
-		for _, entry := range n.leaves {
+		for i, entry := range n.leaves {
+			isLast := i == len(n.leaves)-1
+			prefix := baseIndent
+			if relDepth > 0 {
+				branch := "├─ "
+				if isLast {
+					branch = "└─ "
+				}
+				prefix = indent + branch
+			}
 			lf := entry.leaf
 			kind := sbBranch
 			if lf.isRemote {
 				kind = sbRemote
 			}
 			out = append(out, sidebarItem{
-				Kind:      kind,
-				Label:     entry.leafName,
-				Value:     lf.fullName,
-				Hash:      lf.hash,
-				IsCurrent: lf.isHead,
-				Depth:     depth,
-				Ahead:     lf.ahead,
-				Behind:    lf.behind,
+				Kind:       kind,
+				Label:      entry.leafName,
+				Value:      lf.fullName,
+				Hash:       lf.hash,
+				IsCurrent:  lf.isHead,
+				Depth:      depth,
+				TreePrefix: prefix,
+				Ahead:      lf.ahead,
+				Behind:     lf.behind,
 			})
 		}
 	}
-	flatten(root, baseDepth)
+	flatten(root, baseIndent, 0)
 	return out
 }
 
@@ -1435,52 +1461,30 @@ func (m *App) renderSidebarScrollList(items []sidebarItem, width, listH, listSta
 		case sbBranchFolder:
 			bg := ColorSidebarBg
 			fg := ColorTextBright
-			chevFg := ColorTextMuted
 			iconFg := ColorBlue
-			countFg := ColorTextMuted
 			if isSelected {
 				bg = ColorSelectionDim
-				chevFg = ColorTextBright
-				countFg = ColorTextBright
 			}
-			indent := "  " + strings.Repeat("  ", item.Depth)
-			chev := "▾ "
+			prefix := rowStyle(ColorBorder, bg, isSelected).Render("  " + item.TreePrefix)
 			folderIcon := "\ue5fe "
 			if item.Collapsed {
-				chev = "▸ "
 				folderIcon = "\ue5ff "
 			}
-			leadStr := rowStyle(ColorText, bg, isSelected).Render(indent)
-			chevStr := rowStyle(chevFg, bg, isSelected).Render(chev)
 			iconStr := rowStyle(iconFg, bg, isSelected).Bold(true).Render(folderIcon)
-			prefixW := lipgloss.Width(leadStr) + lipgloss.Width(chevStr) + lipgloss.Width(iconStr)
-			avail := max(1, contentW-prefixW)
-
-			countStr := ""
-			countW := 0
-			if item.HasCount && item.Count > 0 {
-				rawCnt := fmt.Sprintf(" (%d)", item.Count)
-				if lipgloss.Width(rawCnt)+2 < avail {
-					countStr = rowStyle(countFg, bg, isSelected).Render(rawCnt)
-					countW = lipgloss.Width(rawCnt)
-				}
-			}
-			nameAvail := max(1, avail-countW)
-			nameText := truncateText(item.Label, nameAvail)
+			avail := max(1, contentW-lipgloss.Width(prefix)-lipgloss.Width(iconStr))
+			nameText := truncateText(item.Label+"/", avail)
 			nameStr := rowStyle(fg, bg, isSelected).Bold(true).Render(nameText)
-			rowContent := leadStr + chevStr + iconStr + nameStr + countStr
-			lines = append(lines, padRowRight(rowContent, contentW, bg, isSelected)+sb[r]+sbGap)
+			lines = append(lines, padRowRight(prefix+iconStr+nameStr, contentW, bg, isSelected)+sb[r]+sbGap)
 		case sbBranch:
-			indent := "  " + strings.Repeat("  ", item.Depth)
 			abRaw := formatAheadBehind(item.Ahead, item.Behind)
 			if item.IsCurrent {
 				headBg := ColorDiffHunkBg
 				if isSelected {
 					headBg = ColorSelectionDim
 				}
-				lead := lipgloss.NewStyle().Background(headBg).Foreground(ColorText).Render(indent)
+				prefix := lipgloss.NewStyle().Background(headBg).Foreground(ColorBorder).Render("  " + item.TreePrefix)
 				check := lipgloss.NewStyle().Background(headBg).Foreground(ColorGreen).Bold(true).Render("✓ ")
-				avail := max(1, contentW-lipgloss.Width(lead)-lipgloss.Width(check))
+				avail := max(1, contentW-lipgloss.Width(prefix)-lipgloss.Width(check))
 				abPart := ""
 				abW := 0
 				if abRaw != "" && lipgloss.Width(abRaw)+2 < avail {
@@ -1489,7 +1493,7 @@ func (m *App) renderSidebarScrollList(items []sidebarItem, width, listH, listSta
 				}
 				lblText := truncateText(item.Label, max(1, avail-abW))
 				lbl := lipgloss.NewStyle().Background(headBg).Foreground(ColorTextBright).Bold(true).Render(lblText)
-				lines = append(lines, padStyledRight(lead+check+lbl+abPart, contentW, headBg)+sb[r]+sbGap)
+				lines = append(lines, padStyledRight(prefix+check+lbl+abPart, contentW, headBg)+sb[r]+sbGap)
 			} else {
 				bg := ColorSidebarBg
 				fg := ColorText
@@ -1501,9 +1505,9 @@ func (m *App) renderSidebarScrollList(items []sidebarItem, width, listH, listSta
 					iconFg = ColorTextBright
 					abFg = ColorTextBright
 				}
-				lead := rowStyle(ColorText, bg, isSelected).Render(indent)
+				prefix := rowStyle(ColorBorder, bg, isSelected).Render("  " + item.TreePrefix)
 				icon := rowStyle(iconFg, bg, isSelected).Render("\ue725 ")
-				avail := max(1, contentW-lipgloss.Width(lead)-lipgloss.Width(icon))
+				avail := max(1, contentW-lipgloss.Width(prefix)-lipgloss.Width(icon))
 				abPart := ""
 				abW := 0
 				if abRaw != "" && lipgloss.Width(abRaw)+2 < avail {
@@ -1512,7 +1516,7 @@ func (m *App) renderSidebarScrollList(items []sidebarItem, width, listH, listSta
 				}
 				lblText := truncateText(item.Label, max(1, avail-abW))
 				lbl := rowStyle(fg, bg, isSelected).Bold(isSelected).Render(lblText)
-				lines = append(lines, padRowRight(lead+icon+lbl+abPart, contentW, bg, isSelected)+sb[r]+sbGap)
+				lines = append(lines, padRowRight(prefix+icon+lbl+abPart, contentW, bg, isSelected)+sb[r]+sbGap)
 			}
 		case sbRemote:
 			bg := ColorSidebarBg
@@ -1525,18 +1529,17 @@ func (m *App) renderSidebarScrollList(items []sidebarItem, width, listH, listSta
 				lbl := rowStyle(ColorTextBright, bg, isSelected).Bold(true).Render(truncateText(item.Label, avail))
 				lines = append(lines, padRowRight(lead+lbl, contentW, bg, isSelected)+sb[r]+sbGap)
 			} else {
-				indent := "  " + strings.Repeat("  ", item.Depth)
 				fg := ColorText
 				iconFg := ColorTextMuted
 				if isSelected {
 					fg = ColorTextBright
 					iconFg = ColorTextBright
 				}
-				lead := rowStyle(ColorText, bg, isSelected).Render(indent)
+				prefix := rowStyle(ColorBorder, bg, isSelected).Render("  " + item.TreePrefix)
 				icon := rowStyle(iconFg, bg, isSelected).Render("\ue725 ")
-				avail := max(1, contentW-lipgloss.Width(lead)-lipgloss.Width(icon))
+				avail := max(1, contentW-lipgloss.Width(prefix)-lipgloss.Width(icon))
 				lbl := rowStyle(fg, bg, isSelected).Bold(isSelected).Render(truncateText(item.Label, avail))
-				lines = append(lines, padRowRight(lead+icon+lbl, contentW, bg, isSelected)+sb[r]+sbGap)
+				lines = append(lines, padRowRight(prefix+icon+lbl, contentW, bg, isSelected)+sb[r]+sbGap)
 			}
 		case sbTag:
 			tagName := strings.TrimPrefix(item.Label, "◇ ")
