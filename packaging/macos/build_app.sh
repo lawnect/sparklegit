@@ -92,18 +92,17 @@ build_app() {
     "JetBrainsMonoNerdFontMono-Bold.ttf" \
     "https://github.com/ryanoasis/nerd-fonts/raw/v3.3.0/patched-fonts/JetBrainsMono/Ligatures/Bold/JetBrainsMonoNerdFontMono-Bold.ttf"
 
-  swift build --package-path "${SWIFT_PKG_DIR}" -c release --arch arm64 --arch x86_64
-  local swift_bin_dir
-  swift_bin_dir="$(swift build --package-path "${SWIFT_PKG_DIR}" -c release --arch arm64 --arch x86_64 --show-bin-path)"
-  local universal_bin="${swift_bin_dir}/SparkleGit"
-  if [[ ! -f "${universal_bin}" && -f "${SWIFT_PKG_DIR}/.build/apple/Products/Release/SparkleGit" ]]; then
-    universal_bin="${SWIFT_PKG_DIR}/.build/apple/Products/Release/SparkleGit"
+  swift build --package-path "${SWIFT_PKG_DIR}" -c release --arch arm64
+  swift build --package-path "${SWIFT_PKG_DIR}" -c release --arch x86_64
+  local arm64_app_bin x86_64_app_bin
+  arm64_app_bin="$(swift build --package-path "${SWIFT_PKG_DIR}" -c release --arch arm64 --show-bin-path)/SparkleGit"
+  x86_64_app_bin="$(swift build --package-path "${SWIFT_PKG_DIR}" -c release --arch x86_64 --show-bin-path)/SparkleGit"
+  if [[ ! -f "${arm64_app_bin}" ]]; then
+    echo "Missing built arm64 executable: ${arm64_app_bin}" >&2
+    exit 1
   fi
-  if [[ ! -f "${universal_bin}" && -f "${SWIFT_PKG_DIR}/.build/out/Products/Release/SparkleGit" ]]; then
-    universal_bin="${SWIFT_PKG_DIR}/.build/out/Products/Release/SparkleGit"
-  fi
-  if [[ ! -f "${universal_bin}" ]]; then
-    echo "Missing built universal executable: ${universal_bin}" >&2
+  if [[ ! -f "${x86_64_app_bin}" ]]; then
+    echo "Missing built x86_64 executable: ${x86_64_app_bin}" >&2
     exit 1
   fi
 
@@ -113,7 +112,7 @@ build_app() {
   lipo -create "${ARM64_BIN}" "${AMD64_BIN}" -output "${APP_DIR}/Contents/MacOS/skg"
   chmod 755 "${APP_DIR}/Contents/MacOS/skg"
 
-  cp "${universal_bin}" "${APP_DIR}/Contents/MacOS/SparkleGit"
+  lipo -create "${arm64_app_bin}" "${x86_64_app_bin}" -output "${APP_DIR}/Contents/MacOS/SparkleGit"
   chmod 755 "${APP_DIR}/Contents/MacOS/SparkleGit"
 
   cp "${SCRIPT_DIR}/AppIcon.icns" "${APP_DIR}/Contents/Resources/AppIcon.icns"
