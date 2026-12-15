@@ -15,14 +15,15 @@ import (
 )
 
 const (
-	appDirName      = "sparklegit"
-	configFileName  = "config.json"
-	themesDirName   = "themes"
-	defaultTheme    = "sparkle-dark"
-	defaultLayout   = "vertical"
-	defaultLanguage = "auto"
-	defaultAIAgent  = "auto"
-	maxRecentRepos  = 20
+	appDirName            = "sparklegit"
+	configFileName        = "config.json"
+	themesDirName         = "themes"
+	defaultTheme          = "sparkle-dark"
+	defaultLayout         = "vertical"
+	defaultLanguage       = "auto"
+	defaultAIAgent        = "auto"
+	defaultAutoFetchMins  = 10
+	maxRecentRepos        = 20
 )
 
 // GitHubAuth holds GitHub OAuth credentials and cached user profile metadata.
@@ -44,13 +45,15 @@ type Config struct {
 	GitHub              GitHubAuth        `json:"github"`
 	WorkspaceDir        string            `json:"workspace_dir,omitempty"`
 	DefaultCloneDir     string            `json:"default_clone_dir,omitempty"`
-	Theme               string            `json:"theme,omitempty"`
-	Language            string            `json:"language,omitempty"`
+	Theme                string            `json:"theme,omitempty"`
+	RandomThemeOnStartup bool              `json:"random_theme_on_startup,omitempty"`
+	Language             string            `json:"language,omitempty"`
 	Layout              string            `json:"layout,omitempty"`
 	TransparentBg       bool              `json:"transparent_bg"`
 	CompactTags         bool              `json:"compact_tags"`
 	WordWrap            bool              `json:"word_wrap"`
-	RestoreLastSession  bool              `json:"restore_last_session"`
+	RestoreLastSession   bool              `json:"restore_last_session"`
+	ShowWelcomeOnStartup *bool             `json:"show_welcome_on_startup,omitempty"`
 	LastActiveView      string            `json:"last_active_view,omitempty"`
 	LastSidebarMode     string            `json:"last_sidebar_mode,omitempty"`
 	RepoViews           map[string]string `json:"repo_views,omitempty"`
@@ -60,6 +63,11 @@ type Config struct {
 	AIAutoMode          bool              `json:"ai_auto_mode,omitempty"`
 	TelemetryEnabled    *bool             `json:"telemetry_enabled,omitempty"`
 	TelemetryClientID   string            `json:"telemetry_client_id,omitempty"`
+	AutoUpdateCheck     *bool             `json:"auto_update_check,omitempty"`
+	LastUpdateCheckUnix int64             `json:"last_update_check_unix,omitempty"`
+	CachedLatestVersion string            `json:"cached_latest_version,omitempty"`
+	CachedReleaseURL    string            `json:"cached_release_url,omitempty"`
+	AutoFetchMinutes    *int              `json:"auto_fetch_minutes,omitempty"`
 }
 
 // ConfigDir returns the directory where sparklegit stores its configuration.
@@ -328,6 +336,122 @@ func (c *Config) SetTelemetryEnabled(enabled bool) {
 		return
 	}
 	c.TelemetryEnabled = &enabled
+}
+
+// IsAutoUpdateCheckEnabled reports whether automatic update checks are enabled.
+// It defaults to true when unset (nil).
+func (c *Config) IsAutoUpdateCheckEnabled() bool {
+	if c == nil || c.AutoUpdateCheck == nil {
+		return true
+	}
+	return *c.AutoUpdateCheck
+}
+
+// SetAutoUpdateCheck explicitly enables or disables automatic update checks in the config.
+func (c *Config) SetAutoUpdateCheck(enabled bool) {
+	if c == nil {
+		return
+	}
+	c.AutoUpdateCheck = &enabled
+}
+
+// IsShowWelcomeOnStartup reports whether launching without an explicit repository
+// path should open the Welcome screen. When unset, it defaults to !RestoreLastSession.
+func (c *Config) IsShowWelcomeOnStartup() bool {
+	if c == nil {
+		return true
+	}
+	if c.ShowWelcomeOnStartup != nil {
+		return *c.ShowWelcomeOnStartup
+	}
+	return !c.RestoreLastSession
+}
+
+// SetShowWelcomeOnStartup explicitly controls whether the Welcome screen is shown
+// on startup when launched without an explicit repository path.
+func (c *Config) SetShowWelcomeOnStartup(show bool) {
+	if c == nil {
+		return
+	}
+	c.ShowWelcomeOnStartup = &show
+}
+
+// IsRandomThemeOnStartup reports whether a day/night-aware random theme is
+// selected on startup.
+func (c *Config) IsRandomThemeOnStartup() bool {
+	if c == nil {
+		return false
+	}
+	return c.RandomThemeOnStartup
+}
+
+// SetRandomThemeOnStartup enables or disables day/night-aware random theme
+// selection on startup.
+func (c *Config) SetRandomThemeOnStartup(enabled bool) {
+	if c == nil {
+		return
+	}
+	c.RandomThemeOnStartup = enabled
+}
+
+// ShouldCheckUpdateNow reports whether at least 24 hours have passed since the
+// last successful update check (or no check timestamp has been recorded yet).
+func (c *Config) ShouldCheckUpdateNow(now time.Time) bool {
+	if c == nil || c.LastUpdateCheckUnix <= 0 {
+		return true
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	return now.Sub(time.Unix(c.LastUpdateCheckUnix, 0)) >= 24*time.Hour
+}
+
+// GetAutoFetchMinutes returns the periodic background auto-fetch interval in minutes.
+// It defaults to 10 when unset (nil); 0 disables auto-fetch and negative values clamp to 0.
+func (c *Config) GetAutoFetchMinutes() int {
+	if c == nil || c.AutoFetchMinutes == nil {
+		return defaultAutoFetchMins
+	}
+	if *c.AutoFetchMinutes < 0 {
+		return 0
+	}
+	return *c.AutoFetchMinutes
+}
+
+// SetAutoFetchMinutes sets the periodic background auto-fetch interval in minutes.
+// Negative values clamp to 0 (Off).
+func (c *Config) SetAutoFetchMinutes(minutes int) {
+	if c == nil {
+		return
+	}
+	if minutes < 0 {
+		minutes = 0
+	}
+	c.AutoFetchMinutes = &minutes
+}
+
+// IsAutoFetchEnabled reports whether periodic background auto-fetch is enabled.
+func (c *Config) IsAutoFetchEnabled() bool {
+	return c.GetAutoFetchMinutes() > 0
+}
+
+// NextAutoFetchMinutes cycles through auto-fetch interval presets:
+// 10 -> 15 -> 30 -> 0 (Off) -> 5 -> 10. Any non-preset value jumps to 10.
+func NextAutoFetchMinutes(current int) int {
+	switch current {
+	case 10:
+		return 15
+	case 15:
+		return 30
+	case 30:
+		return 0
+	case 0:
+		return 5
+	case 5:
+		return 10
+	default:
+		return defaultAutoFetchMins
+	}
 }
 
 // EnsureTelemetryClientID returns the persisted anonymous UUID v4 client ID,

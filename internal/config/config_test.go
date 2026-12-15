@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func TestConfigDir(t *testing.T) {
@@ -659,5 +660,265 @@ func TestTelemetryConfigPersistenceAndUUIDv4(t *testing.T) {
 	}
 	if reloaded.IsTelemetryEnabled() {
 		t.Fatalf("reloaded IsTelemetryEnabled() = true, want false")
+	}
+}
+
+func TestAutoUpdateCheckDefaultsAndPersistence(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+
+	var nilCfg *Config
+	if !nilCfg.IsAutoUpdateCheckEnabled() {
+		t.Fatalf("nil Config.IsAutoUpdateCheckEnabled() = false, want true")
+	}
+	nilCfg.SetAutoUpdateCheck(false)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if !cfg.IsAutoUpdateCheckEnabled() {
+		t.Fatalf("default Config.IsAutoUpdateCheckEnabled() = false, want true")
+	}
+
+	cfg.SetAutoUpdateCheck(false)
+	if cfg.IsAutoUpdateCheckEnabled() {
+		t.Fatalf("IsAutoUpdateCheckEnabled() = true after SetAutoUpdateCheck(false), want false")
+	}
+	if err := Save(cfg); err != nil {
+		t.Fatalf("Save() unexpected error: %v", err)
+	}
+
+	reloaded, err := Load()
+	if err != nil {
+		t.Fatalf("Load() after Save unexpected error: %v", err)
+	}
+	if reloaded.IsAutoUpdateCheckEnabled() {
+		t.Fatalf("reloaded IsAutoUpdateCheckEnabled() = true, want false")
+	}
+
+	reloaded.SetAutoUpdateCheck(true)
+	if !reloaded.IsAutoUpdateCheckEnabled() {
+		t.Fatalf("IsAutoUpdateCheckEnabled() = false after SetAutoUpdateCheck(true), want true")
+	}
+}
+
+func TestAutoFetchMinutesDefaultsPersistenceAndCycling(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+
+	var nilCfg *Config
+	if got := nilCfg.GetAutoFetchMinutes(); got != 10 {
+		t.Fatalf("nil Config.GetAutoFetchMinutes() = %d, want 10", got)
+	}
+	if !nilCfg.IsAutoFetchEnabled() {
+		t.Fatal("nil Config.IsAutoFetchEnabled() = false, want true")
+	}
+	nilCfg.SetAutoFetchMinutes(0)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if got := cfg.GetAutoFetchMinutes(); got != 10 {
+		t.Fatalf("default GetAutoFetchMinutes() = %d, want 10", got)
+	}
+	if !cfg.IsAutoFetchEnabled() {
+		t.Fatal("default IsAutoFetchEnabled() = false, want true")
+	}
+
+	// Negative values clamp to 0 and disable auto-fetch.
+	cfg.SetAutoFetchMinutes(-5)
+	if got := cfg.GetAutoFetchMinutes(); got != 0 {
+		t.Fatalf("GetAutoFetchMinutes() after negative set = %d, want 0", got)
+	}
+	if cfg.IsAutoFetchEnabled() {
+		t.Fatal("IsAutoFetchEnabled() = true when minutes=0, want false")
+	}
+
+	// 0 (Off) must persist across Save and Load (not revert to default 10).
+	if err := Save(cfg); err != nil {
+		t.Fatalf("Save() unexpected error: %v", err)
+	}
+	reloaded, err := Load()
+	if err != nil {
+		t.Fatalf("Load() after Save unexpected error: %v", err)
+	}
+	if reloaded.AutoFetchMinutes == nil {
+		t.Fatal("expected reloaded.AutoFetchMinutes to be non-nil when saved as 0")
+	}
+	if got := reloaded.GetAutoFetchMinutes(); got != 0 {
+		t.Fatalf("reloaded GetAutoFetchMinutes() = %d, want 0", got)
+	}
+	if reloaded.IsAutoFetchEnabled() {
+		t.Fatal("reloaded IsAutoFetchEnabled() = true, want false")
+	}
+
+	// Non-zero preset persists across Save and Load.
+	reloaded.SetAutoFetchMinutes(15)
+	if err := Save(reloaded); err != nil {
+		t.Fatalf("Save(15) unexpected error: %v", err)
+	}
+	reloaded15, err := Load()
+	if err != nil {
+		t.Fatalf("Load() after Save(15) unexpected error: %v", err)
+	}
+	if got := reloaded15.GetAutoFetchMinutes(); got != 15 {
+		t.Fatalf("reloaded15 GetAutoFetchMinutes() = %d, want 15", got)
+	}
+	if !reloaded15.IsAutoFetchEnabled() {
+		t.Fatal("reloaded15 IsAutoFetchEnabled() = false, want true")
+	}
+
+	// Preset cycling: 10 -> 15 -> 30 -> 0 -> 5 -> 10, and non-preset -> 10.
+	cycle := []struct {
+		cur  int
+		want int
+	}{
+		{10, 15},
+		{15, 30},
+		{30, 0},
+		{0, 5},
+		{5, 10},
+		{1, 10},
+		{7, 10},
+		{-3, 10},
+		{60, 10},
+	}
+	for _, tc := range cycle {
+		if got := NextAutoFetchMinutes(tc.cur); got != tc.want {
+			t.Fatalf("NextAutoFetchMinutes(%d) = %d, want %d", tc.cur, got, tc.want)
+		}
+	}
+}
+
+func TestShouldCheckUpdateNowAndPersistence(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	now := time.Unix(1_700_000_000, 0)
+	var nilCfg *Config
+	if !nilCfg.ShouldCheckUpdateNow(now) {
+		t.Fatal("nil Config.ShouldCheckUpdateNow() = false, want true")
+	}
+
+	cfg := &Config{}
+	if !cfg.ShouldCheckUpdateNow(now) {
+		t.Fatal("unset LastUpdateCheckUnix ShouldCheckUpdateNow() = false, want true")
+	}
+
+	cfg.LastUpdateCheckUnix = now.Add(-23 * time.Hour).Unix()
+	if cfg.ShouldCheckUpdateNow(now) {
+		t.Fatal("23h old check ShouldCheckUpdateNow() = true, want false")
+	}
+
+	cfg.LastUpdateCheckUnix = now.Add(-24 * time.Hour).Unix()
+	if !cfg.ShouldCheckUpdateNow(now) {
+		t.Fatal("24h old check ShouldCheckUpdateNow() = false, want true")
+	}
+
+	cfg.CachedLatestVersion = "v1.2.3"
+	cfg.CachedReleaseURL = "https://github.com/lawnect/sparklegit/releases/tag/v1.2.3"
+	if err := Save(cfg); err != nil {
+		t.Fatalf("Save() error: %v", err)
+	}
+	reloaded, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	if reloaded.LastUpdateCheckUnix != cfg.LastUpdateCheckUnix ||
+		reloaded.CachedLatestVersion != cfg.CachedLatestVersion ||
+		reloaded.CachedReleaseURL != cfg.CachedReleaseURL {
+		t.Fatalf("reloaded update cache = (%d, %q, %q), want (%d, %q, %q)",
+			reloaded.LastUpdateCheckUnix, reloaded.CachedLatestVersion, reloaded.CachedReleaseURL,
+			cfg.LastUpdateCheckUnix, cfg.CachedLatestVersion, cfg.CachedReleaseURL)
+	}
+}
+
+func TestShowWelcomeOnStartupDefaultsAndPersistence(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	var nilCfg *Config
+	if !nilCfg.IsShowWelcomeOnStartup() {
+		t.Fatal("nil Config.IsShowWelcomeOnStartup() = false, want true")
+	}
+
+	cfg := &Config{}
+	if !cfg.IsShowWelcomeOnStartup() {
+		t.Fatal("default IsShowWelcomeOnStartup() = false, want true")
+	}
+
+	cfgRestore := &Config{RestoreLastSession: true}
+	if cfgRestore.IsShowWelcomeOnStartup() {
+		t.Fatal("unset ShowWelcomeOnStartup with RestoreLastSession=true should return false")
+	}
+
+	cfgRestore.SetShowWelcomeOnStartup(true)
+	if !cfgRestore.IsShowWelcomeOnStartup() {
+		t.Fatal("explicit SetShowWelcomeOnStartup(true) should override RestoreLastSession")
+	}
+
+	cfg.SetShowWelcomeOnStartup(false)
+	if cfg.IsShowWelcomeOnStartup() {
+		t.Fatal("SetShowWelcomeOnStartup(false) should return false")
+	}
+	if err := Save(cfg); err != nil {
+		t.Fatalf("Save() error: %v", err)
+	}
+	reloaded, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	if reloaded.ShowWelcomeOnStartup == nil || reloaded.IsShowWelcomeOnStartup() {
+		t.Fatalf("expected persisted ShowWelcomeOnStartup=false, got %v", reloaded.ShowWelcomeOnStartup)
+	}
+}
+
+func TestRandomThemeOnStartupDefaultsAndPersistence(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	var nilCfg *Config
+	if nilCfg.IsRandomThemeOnStartup() {
+		t.Fatal("nil Config.IsRandomThemeOnStartup() = true, want false")
+	}
+	nilCfg.SetRandomThemeOnStartup(true)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	if cfg.IsRandomThemeOnStartup() {
+		t.Fatal("default IsRandomThemeOnStartup() = true, want false")
+	}
+
+	cfg.SetRandomThemeOnStartup(true)
+	if !cfg.IsRandomThemeOnStartup() {
+		t.Fatal("IsRandomThemeOnStartup() = false after SetRandomThemeOnStartup(true), want true")
+	}
+	if err := Save(cfg); err != nil {
+		t.Fatalf("Save() unexpected error: %v", err)
+	}
+
+	reloaded, err := Load()
+	if err != nil {
+		t.Fatalf("Load() after Save unexpected error: %v", err)
+	}
+	if !reloaded.IsRandomThemeOnStartup() {
+		t.Fatal("reloaded IsRandomThemeOnStartup() = false, want true")
+	}
+
+	reloaded.SetRandomThemeOnStartup(false)
+	if reloaded.IsRandomThemeOnStartup() {
+		t.Fatal("IsRandomThemeOnStartup() = true after SetRandomThemeOnStartup(false), want false")
+	}
+	if err := Save(reloaded); err != nil {
+		t.Fatalf("Save(false) unexpected error: %v", err)
+	}
+
+	reloadedFalse, err := Load()
+	if err != nil {
+		t.Fatalf("Load() after Save(false) unexpected error: %v", err)
+	}
+	if reloadedFalse.IsRandomThemeOnStartup() {
+		t.Fatal("reloadedFalse IsRandomThemeOnStartup() = true, want false")
 	}
 }
