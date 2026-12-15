@@ -4,10 +4,14 @@ INSTALL_DIR ?= $(HOME)/.local/bin
 
 -include .env
 
+VERSION ?= $(shell git describe --tags --abbrev=0 2>/dev/null || echo v0.0.1)
 GA_MEASUREMENT_ID ?=
 GA_API_SECRET ?=
 LDFLAGS ?=
 
+ifneq ($(VERSION),)
+override LDFLAGS += -X github.com/papership/sparklegit/internal/ui.AppVersion=$(VERSION)
+endif
 ifneq ($(GA_MEASUREMENT_ID),)
 override LDFLAGS += -X github.com/papership/sparklegit/internal/analytics.DefaultMeasurementID=$(GA_MEASUREMENT_ID)
 endif

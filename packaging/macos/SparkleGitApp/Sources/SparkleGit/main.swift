@@ -291,6 +291,7 @@ final class SparkleGitWindowController: NSWindowController, LocalProcessTerminal
     private let onProcessExit: (SparkleGitWindowController) -> Void
     private var processExited = false
     private var isClosing = false
+    private var lastSyncedBackgroundColor: NSColor?
 
     init(
         directory: String,
@@ -333,6 +334,8 @@ final class SparkleGitWindowController: NSWindowController, LocalProcessTerminal
         window.contentView = terminal
         super.init(window: window)
 
+        self.lastSyncedBackgroundColor = ThemeColor.background.usingColorSpace(.sRGB)
+
         window.delegate = self
         terminal.processDelegate = self
     }
@@ -346,12 +349,106 @@ final class SparkleGitWindowController: NSWindowController, LocalProcessTerminal
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(terminalView)
+        syncCellResizeIncrements(snapCurrentSize: false)
+        DispatchQueue.main.async { [weak self] in
+            self?.syncCellResizeIncrements(snapCurrentSize: true)
+        }
         startSparkleGitProcess()
     }
 
     func updateFont(_ font: NSFont) {
         terminalView.font = font
         terminalView.fallbackFonts = resolveFallbackFonts(for: font)
+        syncCellResizeIncrements(snapCurrentSize: true)
+    }
+
+    func syncCellResizeIncrements(snapCurrentSize: Bool) {
+        guard let window else { return }
+        let cellSize = currentCellSize()
+        let cellWidth = max(1, cellSize.width)
+        let cellHeight = max(1, cellSize.height)
+
+        window.contentResizeIncrements = NSSize(width: cellWidth, height: cellHeight)
+
+        guard snapCurrentSize, !window.styleMask.contains(.fullScreen) else {
+            return
+        }
+
+        let currentContentSize = window.contentView?.bounds.size ?? window.contentLayoutRect.size
+        guard currentContentSize.width > 0, currentContentSize.height > 0 else {
+            return
+        }
+
+        let minContentSize = window.contentRect(forFrameRect: NSRect(origin: .zero, size: window.minSize)).size
+        let minCols = max(1, Int(ceil(minContentSize.width / cellWidth)))
+        let minRows = max(1, Int(ceil(minContentSize.height / cellHeight)))
+        let targetCols = max(minCols, Int((currentContentSize.width / cellWidth).rounded()))
+        let targetRows = max(minRows, Int((currentContentSize.height / cellHeight).rounded()))
+
+        let snappedSize = NSSize(
+            width: CGFloat(targetCols) * cellWidth,
+            height: CGFloat(targetRows) * cellHeight
+        )
+
+        if abs(currentContentSize.width - snappedSize.width) > 0.5
+            || abs(currentContentSize.height - snappedSize.height) > 0.5 {
+            window.setContentSize(snappedSize)
+        }
+    }
+
+    func syncWindowBackgroundIfNeeded() {
+        guard let window,
+              let currentColor = terminalView.nativeBackgroundColor.usingColorSpace(.sRGB) else {
+            return
+        }
+
+        var red: CGFloat = 0
+        var green: CGFloat = 0
+        var blue: CGFloat = 0
+        var alpha: CGFloat = 1
+        currentColor.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
+
+        if let previous = lastSyncedBackgroundColor {
+            var prevRed: CGFloat = 0
+            var prevGreen: CGFloat = 0
+            var prevBlue: CGFloat = 0
+            var prevAlpha: CGFloat = 1
+            previous.getRed(&prevRed, green: &prevGreen, blue: &prevBlue, alpha: &prevAlpha)
+            let epsilon: CGFloat = 0.001
+            if abs(red - prevRed) < epsilon
+                && abs(green - prevGreen) < epsilon
+                && abs(blue - prevBlue) < epsilon {
+                return
+            }
+        }
+
+        lastSyncedBackgroundColor = currentColor
+        window.backgroundColor = currentColor
+
+        let luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+        let targetAppearanceName: NSAppearance.Name = luminance > 0.5 ? .aqua : .darkAqua
+        if window.appearance?.name != targetAppearanceName {
+            window.appearance = NSAppearance(named: targetAppearanceName)
+        }
+    }
+
+    private func currentCellSize() -> NSSize {
+        let dimensions = terminalView.terminalDimensions
+        let optimalSize = terminalView.getOptimalFrameSize().size
+        if dimensions.cols > 0, dimensions.rows > 0,
+           optimalSize.width > 0, optimalSize.height > 0 {
+            let cellWidth = optimalSize.width / CGFloat(dimensions.cols)
+            let cellHeight = optimalSize.height / CGFloat(dimensions.rows)
+            if cellWidth > 0, cellHeight > 0 {
+                return NSSize(width: cellWidth, height: cellHeight)
+            }
+        }
+
+        let font = terminalView.font
+        let fallbackHeight = max(1, ceil(font.ascender - font.descender + font.leading))
+        let measuredWidth = ("M" as NSString).size(withAttributes: [.font: font]).width
+        let fallbackWidth = max(1, measuredWidth > 0 ? measuredWidth : font.pointSize * 0.6)
+        return NSSize(width: fallbackWidth, height: fallbackHeight)
     }
 
     private func startSparkleGitProcess() {
@@ -369,6 +466,9 @@ final class SparkleGitWindowController: NSWindowController, LocalProcessTerminal
             execName: "skg",
             currentDirectory: targetDirectory
         )
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            self?.syncWindowBackgroundIfNeeded()
+        }
     }
 
     private func resolveSkgExecutablePath() -> String? {
@@ -402,6 +502,10 @@ final class SparkleGitWindowController: NSWindowController, LocalProcessTerminal
     }
 
     // MARK: - NSWindowDelegate
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        syncCellResizeIncrements(snapCurrentSize: false)
+    }
 
     func windowWillClose(_ notification: Notification) {
         isClosing = true
@@ -649,6 +753,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleFontSyncTimer(_ timer: Timer) {
         pollAppFontSyncFile()
+        for controller in windowControllers {
+            controller.syncWindowBackgroundIfNeeded()
+        }
     }
 
     private func pollAppFontSyncFile() {
@@ -819,7 +926,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         viewMenu.addItem(
             withTitle: "Change Font...",
             action: #selector(changeFontDialog(_:)),
-            keyEquivalent: "t"
+            keyEquivalent: ""
         )
         viewMenu.addItem(
             withTitle: "Reset Font",
