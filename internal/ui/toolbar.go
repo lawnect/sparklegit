@@ -147,7 +147,7 @@ func (m *App) renderToolbar(width int) string {
 		if m.aiChat.Loading || m.aiChat.RunningCmd {
 			aiIcon = ansi.Strip(m.spinner.View())
 		}
-		aiLabel := m.aiHelperText("title")
+		aiLabel := m.tr.AssistantTitle
 		if width < 90 {
 			aiLabel = ""
 		}

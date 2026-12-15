@@ -138,7 +138,8 @@ type App struct {
 	transparent bool
 	compactTags bool
 	wordWrap    bool
-	lang        string
+	langChoice  string // Session selection, including "auto".
+	lang        string // Resolved language used for rendering.
 	tr          I18n
 
 	// Standalone macOS app font state
@@ -624,9 +625,6 @@ func NewApp(cfg *config.Config, initialRepoPath string) *App {
 	sp.Spinner = spinner.Dot
 	sp.Style = lipgloss.NewStyle().Foreground(ColorBlue)
 
-	resolvedLang := config.ResolveLanguage(cfg.Language)
-	tr := GetI18n(resolvedLang)
-
 	layoutMode := "vertical"
 	if strings.EqualFold(strings.TrimSpace(cfg.Layout), "horizontal") {
 		layoutMode = "horizontal"
@@ -678,8 +676,6 @@ func NewApp(cfg *config.Config, initialRepoPath string) *App {
 		transparent:            cfg.TransparentBg,
 		compactTags:            cfg.CompactTags,
 		wordWrap:               cfg.WordWrap,
-		lang:                   resolvedLang,
-		tr:                     tr,
 		welcome:                newWelcomeState(),
 		sidebar:                newSidebarState(),
 		commitsView:            newCommitsState(),
@@ -699,11 +695,10 @@ func NewApp(cfg *config.Config, initialRepoPath string) *App {
 		restartChipX2:          -1,
 		restartChipY:           -1,
 		spinner:                sp,
-		statusMsg:              tr.StatusReady,
 	}
 
 	app.loadAppFontState()
-	app.syncInputPlaceholders()
+	app.SetLanguage(cfg.Language)
 
 	app.applyStartupTheme(time.Now(), !testing.Testing())
 
@@ -875,16 +870,32 @@ func (m *App) filesPreviewWidth(mainW int) int {
 	return mainW
 }
 
-// SetLanguage switches UI language ("auto", "en", "ko", "ja", "zh-CN", "es", "fr", "de") for this session.
+// SetLanguage changes the current session. Only applying the picker saves a preference.
 func (m *App) SetLanguage(lang string) {
-	m.lang = config.ResolveLanguage(lang)
-	m.tr = GetI18n(m.lang)
+	showReady := m.lang == "" || m.statusMsg == m.tr.StatusReady
+	m.tr = GetI18n(lang)
+	m.lang = m.tr.Lang
+	m.langChoice = m.lang
+	if choice := strings.TrimSpace(lang); choice == "" || strings.EqualFold(choice, "auto") {
+		m.langChoice = "auto"
+	}
+	if showReady {
+		m.statusMsg = m.tr.StatusReady
+	}
 	m.syncInputPlaceholders()
 }
 
+func (m *App) languageLabel() string {
+	name := LangNativeName(m.lang)
+	if m.langChoice == "auto" {
+		return "Auto (" + name + ")"
+	}
+	return name
+}
+
 func (m *App) syncInputPlaceholders() {
-	m.sidebar.Filter.Placeholder = m.sidebarTagFilterPlaceholder()
-	m.aiChat.Input.Placeholder = m.aiHelperText("placeholder")
+	m.sidebar.Filter.Placeholder = m.tr.FilterTags
+	m.aiChat.Input.Placeholder = m.tr.ChatPlaceholder
 	m.changesView.Subject.Placeholder = m.tr.SubjectPlaceh
 	m.changesView.Body.Placeholder = m.tr.BodyPlaceh
 	m.modal.QLPathInput.Placeholder = m.tr.ModalQLPathPlaceh
@@ -2003,7 +2014,7 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.statusErr = ""
 		m.changesView.Subject.SetValue(msg.subject)
 		m.changesView.Body.SetValue(msg.body)
-		m.statusMsg = fmt.Sprintf(m.aiText("generated"), msg.agent)
+		m.statusMsg = fmt.Sprintf(m.tr.StatusAIGenerated, msg.agent)
 		if m.activeView == ViewLocalChanges && m.focus == FocusDetail && m.modal.Kind == ModalNone {
 			if m.changesView.SubFocus == changesFocusBody {
 				return m, m.changesView.Body.Focus()
@@ -4546,7 +4557,7 @@ func (m *App) applyLangPicker(chosen LangOption) tea.Cmd {
 			"lang": m.lang,
 		})
 	}
-	m.statusMsg = m.tr.WelcomeLanguage + ": " + LangNativeName(chosen.Code)
+	m.statusMsg = m.tr.WelcomeLanguage + ": " + m.languageLabel()
 	m.finishModalOrReturn()
 	return nil
 }
@@ -4623,7 +4634,7 @@ func (m *App) applyAgentAndModelPicker() tea.Cmd {
 	if m.isAIDisabled() {
 		m.closeAIHelperPanel()
 	}
-	m.statusMsg = m.aiText("setting_agent") + ": " + summary
+	m.statusMsg = m.tr.SettingAIAgent + ": " + summary
 	m.finishModalOrReturn()
 	return nil
 }
@@ -4637,7 +4648,7 @@ func (m *App) applyAgentPicker(chosen ai.AgentInfo) tea.Cmd {
 		m.cfg.AIAgent = chosen.ID
 		_ = config.Save(m.cfg)
 	}
-	m.statusMsg = m.aiText("setting_agent") + ": " + chosen.Name
+	m.statusMsg = m.tr.SettingAIAgent + ": " + chosen.Name
 	m.finishModalOrReturn()
 	return nil
 }
@@ -4653,9 +4664,9 @@ func (m *App) applyModelPicker(chosen string) tea.Cmd {
 	}
 	lbl := chosen
 	if lbl == ai.ModelDefault || lbl == "" {
-		lbl = m.aiText("model_default")
+		lbl = m.tr.ModelDefault
 	}
-	m.statusMsg = m.aiText("setting_model") + ": " + lbl
+	m.statusMsg = m.tr.SettingAIModel + ": " + lbl
 	m.finishModalOrReturn()
 	return nil
 }
@@ -4702,7 +4713,7 @@ func (m *App) switchGitHubAuthTab(tab int) tea.Cmd {
 func (m *App) submitGHToken() tea.Cmd {
 	tok := strings.TrimSpace(m.modal.TokenInput.Value())
 	if tok == "" {
-		m.modal.AuthError = m.ghAuthText("pat_empty")
+		m.modal.AuthError = m.tr.TokenRequired
 		return nil
 	}
 	m.authGen++
@@ -4733,7 +4744,7 @@ func (m *App) importGHCLITokenCmd() tea.Cmd {
 func (m *App) submitGHClientID() tea.Cmd {
 	cid := strings.TrimSpace(m.modal.ClientIDInput.Value())
 	if cid == "" {
-		m.modal.AuthError = "Please enter a valid GitHub OAuth App Client ID"
+		m.modal.AuthError = m.tr.ClientIDRequired
 		return nil
 	}
 	if m.cfg != nil {
@@ -8797,12 +8808,8 @@ func (m *App) openLangPickerModal() tea.Cmd {
 	m.modal.LangCursor = 0
 	m.modal.LangOffset = 0
 	m.modal.LangSnap = true
-	activeCode := "auto"
-	if m.cfg != nil && strings.TrimSpace(m.cfg.Language) != "" {
-		activeCode = strings.ToLower(strings.TrimSpace(m.cfg.Language))
-	}
 	for i, opt := range SupportedLanguages() {
-		if strings.ToLower(opt.Code) == activeCode {
+		if opt.Code == m.langChoice {
 			m.modal.LangCursor = i
 			break
 		}
@@ -9454,7 +9461,7 @@ func (m *App) triggerAIGenerateCommit() tea.Cmd {
 	}
 	m.aiGenerating = true
 	m.statusErr = ""
-	m.statusMsg = m.aiText("generating")
+	m.statusMsg = m.tr.StatusAIGenerating
 	return m.generateAICommitMsgCmd()
 }
 
@@ -12074,10 +12081,7 @@ func (m *App) tooltipTextForAction(id string) string {
 		}
 		return "Show Detail Panel"
 	case "ai_helper:close":
-		if ko {
-			return "닫기 [Esc]"
-		}
-		return "Close [Esc]"
+		return m.tr.BtnClose + " [Esc]"
 	case "ai_helper:history":
 		if ko {
 			return "대화 기록"
@@ -12145,7 +12149,7 @@ func (m *App) tooltipTextForAction(id string) string {
 		return label + " · " + shortenHome(repoPath)
 	case "ai_helper":
 		if m.width < 90 {
-			return m.aiHelperText("tooltip")
+			return m.tr.AssistantTitle + " [A]"
 		}
 		return ""
 	case "tab:add":

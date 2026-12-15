@@ -635,7 +635,7 @@ func TestGitHubAuthModalQuickAndDeviceTabs(t *testing.T) {
 
 	raw := app.View()
 	stripped := ansi.Strip(raw)
-	if !strings.Contains(stripped, "GitHub CLI (gh)") || !strings.Contains(stripped, "OAuth Device Flow") {
+	if !strings.Contains(stripped, app.tr.SignInCLI) || !strings.Contains(stripped, app.tr.DeviceFlow) {
 		t.Fatalf("expected GitHub CLI button and OAuth Device Flow tab in rendered modal:\n%s", stripped)
 	}
 

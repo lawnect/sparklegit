@@ -125,7 +125,6 @@ type sidebarState struct {
 
 func newSidebarState() sidebarState {
 	ti := newUnifiedTextInput()
-	ti.Placeholder = "Filter tags..."
 	ti.Prompt = "⌕ "
 	ti.CharLimit = 80
 	ti.Width = 22
@@ -988,29 +987,8 @@ func (m *App) renderSidebar(width, height int) string {
 	return joinPaneLines(all, width, height, ColorSidebarBg)
 }
 
-func (m *App) sidebarTagFilterPlaceholder() string {
-	switch m.tr.Lang {
-	case "ko":
-		return "태그 검색..."
-	case "ja":
-		return "タグを検索..."
-	case "zh-CN":
-		return "搜索标签..."
-	case "zh-TW":
-		return "搜尋標籤..."
-	case "es":
-		return "Filtrar etiquetas..."
-	case "fr":
-		return "Filtrer les tags..."
-	case "de":
-		return "Tags filtern..."
-	default:
-		return "Filter tags..."
-	}
-}
-
 func (m *App) renderSidebarTagFilterBox(width int) []string {
-	m.sidebar.Filter.Placeholder = m.sidebarTagFilterPlaceholder()
+	m.sidebar.Filter.Placeholder = m.tr.FilterTags
 	m.sidebar.Filter.Prompt = "⌕ "
 
 	boxInnerW := max(6, width-4)

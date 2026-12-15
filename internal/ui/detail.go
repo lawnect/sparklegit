@@ -210,8 +210,6 @@ func (m *App) emptyStateText(key string) string {
 			return "파일 없음"
 		case "no_ci_runs":
 			return "CI 실행 기록 없음"
-		case "ai_empty":
-			return "Git이나 저장소에 대해 물어보세요"
 		case "select_file":
 			return "파일을 선택하세요"
 		case "no_repo_files":
@@ -243,8 +241,6 @@ func (m *App) emptyStateText(key string) string {
 			return "ファイルなし"
 		case "no_ci_runs":
 			return "CI 実行なし"
-		case "ai_empty":
-			return "Git やリポジトリについて質問"
 		case "select_file":
 			return "ファイルを選択"
 		case "no_repo_files":
@@ -276,8 +272,6 @@ func (m *App) emptyStateText(key string) string {
 			return "无文件"
 		case "no_ci_runs":
 			return "暂无 CI 运行记录"
-		case "ai_empty":
-			return "询问有关 Git 或此仓库的问题"
 		case "select_file":
 			return "请选择文件"
 		case "no_repo_files":
@@ -309,8 +303,6 @@ func (m *App) emptyStateText(key string) string {
 		return "No Files"
 	case "no_ci_runs":
 		return "No CI Runs"
-	case "ai_empty":
-		return "Ask about Git or this repo"
 	case "select_file":
 		return "Select a File"
 	case "no_repo_files":

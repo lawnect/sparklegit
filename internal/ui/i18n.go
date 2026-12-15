@@ -81,6 +81,11 @@ func LangNativeName(code string) string {
 
 // I18n holds all localized UI strings for SparkleGit.
 type I18n struct {
+	promptsLabels
+	assistantLabels
+	helpLabels
+	authLabels
+	welcomeLabels
 	Lang string
 
 	// Toolbar
@@ -392,7 +397,6 @@ type I18n struct {
 	OpenHint           string
 	ComposerHint       string
 	WelcomeBrowseHintR string
-	WelcomeFooterShort string
 	MetaState          string
 	MetaBranches       string
 	StateOpen          string
@@ -422,7 +426,16 @@ type I18n struct {
 
 // GetI18n resolves lang via config.ResolveLanguage and returns the matching catalog.
 func GetI18n(lang string) I18n {
-	resolved := config.ResolveLanguage(lang)
+	m := languageMessages(config.ResolveLanguage(lang))
+	m.promptsLabels = promptsTranslations[m.Lang]
+	m.assistantLabels = assistantTranslations[m.Lang]
+	m.helpLabels = helpTranslations[m.Lang]
+	m.authLabels = authTranslations[m.Lang]
+	m.welcomeLabels = welcomeTranslations[m.Lang]
+	return m
+}
+
+func languageMessages(resolved string) I18n {
 	switch resolved {
 	case "ko":
 		return koMessages()
@@ -806,7 +819,6 @@ func enMessages() I18n {
 		OpenHint:           "[o] Open",
 		ComposerHint:       "[Ctrl+S] Commit  [Alt+A] Amend  [S] Stash",
 		WelcomeBrowseHintR: "[s] Dev · [Bksp] Up",
-		WelcomeFooterShort: "↑/↓ · Enter · Tab · ? · q ",
 		MetaState:          "State:",
 		MetaBranches:       "Branches:",
 		StateOpen:          "OPEN",
@@ -1132,7 +1144,6 @@ func koMessages() I18n {
 		OpenHint:           "[o] 열기",
 		ComposerHint:       "[Ctrl+S] 커밋  [Alt+A] Amend  [S] 스태시",
 		WelcomeBrowseHintR: "[s] 개발폴더 · [Bksp] 상위",
-		WelcomeFooterShort: "↑/↓ 이동 · Enter 열기 · Tab 전환 · ? 도움말 · q 종료 ",
 		MetaState:          "상태:",
 		MetaBranches:       "브랜치:",
 		StateOpen:          "열림",
@@ -1164,6 +1175,19 @@ func koMessages() I18n {
 func jaMessages() I18n {
 	m := enMessages()
 	m.Lang = "ja"
+	m.ModalGHTitle = "GitHub アカウントとデバイス認証"
+	m.ModalGHSignedIn = "● GitHub にログイン済み"
+	m.ModalGHCodePrompt = "GitHub でこのワンタイムコードを入力して SparkleGit を認証してください。"
+	m.ModalGHWaiting = "GitHub の認証を待っています…"
+	m.ModalGHNoClientID = "GitHub OAuth App のクライアント ID が未設定です。"
+	m.ModalGHClientHint1 = "github.com/settings/developers で無料の OAuth App を作成し、"
+	m.ModalGHClientHint2 = "「Enable Device Flow」を有効にするか、SPARKLEGIT_GITHUB_CLIENT_ID を設定してください。"
+	m.ModalGHClientLabel = "クライアント ID："
+	m.ModalQLTabLocal = "1. フォルダエクスプローラー"
+	m.ModalQLTabGitHub = "2. GitHub からクローン"
+	m.ModalBranchTitle = "ブランチを作成"
+	m.ModalStashTitle = "変更をスタッシュ"
+	m.ModalPRTitle = "プルリクエストを作成"
 	m.BtnQuick = "開く"
 	m.BtnStash = "スタッシュ"
 	m.BtnBranch = "ブランチ"
@@ -1296,7 +1320,6 @@ func jaMessages() I18n {
 	m.OpenHint = "[o] 開く"
 	m.ComposerHint = "[Ctrl+S] コミット  [Alt+A] Amend  [S] スタッシュ"
 	m.WelcomeBrowseHintR = "[s] 開発フォルダ · [Bksp] 上へ"
-	m.WelcomeFooterShort = "↑/↓ · Enter · Tab · ? · q "
 	m.MetaState = "状態:"
 	m.MetaBranches = "ブランチ:"
 	m.StateOpen = "オープン"
@@ -1368,6 +1391,19 @@ func jaMessages() I18n {
 func zhCNMessages() I18n {
 	m := enMessages()
 	m.Lang = "zh-CN"
+	m.ModalGHTitle = "GitHub 账户与设备授权"
+	m.ModalGHSignedIn = "● 已登录 GitHub"
+	m.ModalGHCodePrompt = "在 GitHub 输入此一次性代码以授权 SparkleGit："
+	m.ModalGHWaiting = "正在等待 GitHub 授权…"
+	m.ModalGHNoClientID = "尚未配置 GitHub OAuth 应用的客户端 ID。"
+	m.ModalGHClientHint1 = "请在 github.com/settings/developers 创建免费的 OAuth 应用，"
+	m.ModalGHClientHint2 = "勾选「Enable Device Flow」，或设置 SPARKLEGIT_GITHUB_CLIENT_ID。"
+	m.ModalGHClientLabel = "客户端 ID："
+	m.ModalQLTabLocal = "1. 文件夹浏览器"
+	m.ModalQLTabGitHub = "2. 从 GitHub 克隆"
+	m.ModalBranchTitle = "创建分支"
+	m.ModalStashTitle = "储藏更改"
+	m.ModalPRTitle = "创建拉取请求"
 	m.BtnQuick = "打开"
 	m.BtnStash = "贮藏"
 	m.BtnBranch = "分支"
@@ -1500,7 +1536,6 @@ func zhCNMessages() I18n {
 	m.OpenHint = "[o] 打开"
 	m.ComposerHint = "[Ctrl+S] 提交  [Alt+A] Amend  [S] 贮藏"
 	m.WelcomeBrowseHintR = "[s] 开发目录 · [Bksp] 上级"
-	m.WelcomeFooterShort = "↑/↓ · Enter · Tab · ? · q "
 	m.MetaState = "状态:"
 	m.MetaBranches = "分支:"
 	m.StateOpen = "开启"
@@ -1572,6 +1607,19 @@ func zhCNMessages() I18n {
 func esMessages() I18n {
 	m := enMessages()
 	m.Lang = "es"
+	m.ModalGHTitle = "Cuenta de GitHub y acceso por dispositivo"
+	m.ModalGHSignedIn = "● Sesión iniciada en GitHub"
+	m.ModalGHCodePrompt = "Introduce este código de un solo uso en GitHub para autorizar SparkleGit:"
+	m.ModalGHWaiting = "Esperando la autorización de GitHub…"
+	m.ModalGHNoClientID = "Aún no se ha configurado el ID de cliente de la aplicación OAuth de GitHub."
+	m.ModalGHClientHint1 = "Crea una aplicación OAuth gratuita en github.com/settings/developers"
+	m.ModalGHClientHint2 = "con «Enable Device Flow» activado, o define SPARKLEGIT_GITHUB_CLIENT_ID."
+	m.ModalGHClientLabel = "ID de cliente:"
+	m.ModalQLTabLocal = "1. Explorador de carpetas"
+	m.ModalQLTabGitHub = "2. Clonar de GitHub"
+	m.ModalBranchTitle = "Crear rama"
+	m.ModalStashTitle = "Guardar en stash"
+	m.ModalPRTitle = "Crear pull request"
 	m.BtnQuick = "Abrir"
 	m.BtnBranch = "Rama"
 	m.BtnTheme = "Tema"
@@ -1695,7 +1743,6 @@ func esMessages() I18n {
 	m.OpenHint = "[o] Abrir"
 	m.ComposerHint = "[Ctrl+S] Commit  [Alt+A] Amend  [S] Stash"
 	m.WelcomeBrowseHintR = "[s] Dev · [Bksp] Subir"
-	m.WelcomeFooterShort = "↑/↓ · Enter · Tab · ? · q "
 	m.MetaState = "Estado:"
 	m.MetaBranches = "Ramas:"
 	m.StateOpen = "ABIERTO"
@@ -1767,6 +1814,19 @@ func esMessages() I18n {
 func frMessages() I18n {
 	m := enMessages()
 	m.Lang = "fr"
+	m.ModalGHTitle = "Compte GitHub et connexion par code appareil"
+	m.ModalGHSignedIn = "● Connexion à GitHub établie"
+	m.ModalGHCodePrompt = "Saisissez ce code à usage unique sur GitHub pour autoriser SparkleGit :"
+	m.ModalGHWaiting = "En attente de l’autorisation de GitHub…"
+	m.ModalGHNoClientID = "L’identifiant client de l’application OAuth GitHub n’est pas configuré."
+	m.ModalGHClientHint1 = "Créez une application OAuth gratuite sur github.com/settings/developers"
+	m.ModalGHClientHint2 = "avec « Enable Device Flow » activé, ou définissez SPARKLEGIT_GITHUB_CLIENT_ID."
+	m.ModalGHClientLabel = "Identifiant client :"
+	m.ModalQLTabLocal = "1. Explorateur de dossiers"
+	m.ModalQLTabGitHub = "2. Cloner depuis GitHub"
+	m.ModalBranchTitle = "Créer une branche"
+	m.ModalStashTitle = "Remiser les changements"
+	m.ModalPRTitle = "Créer une pull request"
 	m.BtnQuick = "Ouvrir"
 	m.BtnBranch = "Branche"
 	m.BtnTheme = "Thème"
@@ -1890,7 +1950,6 @@ func frMessages() I18n {
 	m.OpenHint = "[o] Ouvrir"
 	m.ComposerHint = "[Ctrl+S] Commit  [Alt+A] Amend  [S] Stash"
 	m.WelcomeBrowseHintR = "[s] Dev · [Bksp] Parent"
-	m.WelcomeFooterShort = "↑/↓ · Enter · Tab · ? · q "
 	m.MetaState = "État :"
 	m.MetaBranches = "Branches :"
 	m.StateOpen = "OUVERT"
@@ -1962,6 +2021,19 @@ func frMessages() I18n {
 func deMessages() I18n {
 	m := enMessages()
 	m.Lang = "de"
+	m.ModalGHTitle = "GitHub-Konto und Geräteanmeldung"
+	m.ModalGHSignedIn = "● Bei GitHub angemeldet"
+	m.ModalGHCodePrompt = "Diesen Einmalcode auf GitHub eingeben, um SparkleGit zu autorisieren:"
+	m.ModalGHWaiting = "Warten auf GitHub-Autorisierung…"
+	m.ModalGHNoClientID = "Die Client-ID der GitHub-OAuth-App ist noch nicht festgelegt."
+	m.ModalGHClientHint1 = "Eine kostenlose OAuth-App auf github.com/settings/developers erstellen"
+	m.ModalGHClientHint2 = "und „Enable Device Flow“ aktivieren oder SPARKLEGIT_GITHUB_CLIENT_ID setzen."
+	m.ModalGHClientLabel = "Client-ID:"
+	m.ModalQLTabLocal = "1. Ordner-Browser"
+	m.ModalQLTabGitHub = "2. Von GitHub klonen"
+	m.ModalBranchTitle = "Branch erstellen"
+	m.ModalStashTitle = "Änderungen stashen"
+	m.ModalPRTitle = "Pull Request erstellen"
 	m.BtnQuick = "Öffnen"
 	m.BtnTheme = "Design"
 	m.BtnSettings = "Einstellungen"
@@ -2080,7 +2152,6 @@ func deMessages() I18n {
 	m.OpenHint = "[o] Öffnen"
 	m.ComposerHint = "[Ctrl+S] Commit  [Alt+A] Amend  [S] Stash"
 	m.WelcomeBrowseHintR = "[s] Dev · [Bksp] Hoch"
-	m.WelcomeFooterShort = "↑/↓ · Enter · Tab · ? · q "
 	m.MetaState = "Status:"
 	m.MetaBranches = "Branches:"
 	m.StateOpen = "OFFEN"
