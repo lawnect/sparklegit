@@ -19,6 +19,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 type fileTreeEntry struct {
@@ -650,18 +651,42 @@ func formatFilePreviewContentForFile(filename, rawText, truncMsg string, truncat
 	dimSt := surfaceStyle(ColorTextDim, ColorBg)
 	mutedSt := StyleMuted
 	codeW := max(8, width-9) // "  %4d │ " is 9 cols
-	expanded := strings.ReplaceAll(strings.ReplaceAll(rawText, "\r\n", "\n"), "\t", "    ")
+	expanded := rawText
+	if strings.ContainsRune(expanded, '\r') {
+		expanded = strings.ReplaceAll(expanded, "\r\n", "\n")
+	}
+	if strings.ContainsRune(expanded, '\t') {
+		expanded = strings.ReplaceAll(expanded, "\t", "    ")
+	}
 	hlLines := highlightCodeLines(filename, expanded, ColorBg)
 	var b strings.Builder
+	b.Grow(len(expanded)*2 + 128)
 	leadPad := surfaceStyle(ColorText, ColorBg).Render("  ")
+	contPrefix := dimSt.Render("     │ ")
+	dimProbe := dimSt.Render("X")
+	dimIdx := strings.IndexByte(dimProbe, 'X')
+	opaque := !TransparentMode
 	for i, hl := range hlLines {
+		if !strings.ContainsAny(hl, "\n\r\t") && (len(hl) <= codeW || ansi.StringWidth(hl) <= codeW) {
+			b.WriteString(leadPad)
+			writeLineNumGutter(&b, dimSt, dimProbe, dimIdx, i+1)
+			if hl != "" {
+				if opaque {
+					b.WriteString(paintSolidBg(hl, ColorBg))
+				} else {
+					b.WriteString(hl)
+				}
+			}
+			b.WriteByte('\n')
+			continue
+		}
 		sub := wrapHighlightedLine(hl, codeW, wordWrap, ColorBg)
 		for si, sl := range sub {
 			b.WriteString(leadPad)
 			if si == 0 {
-				b.WriteString(dimSt.Render(fmt.Sprintf("%4d │ ", i+1)))
+				writeLineNumGutter(&b, dimSt, dimProbe, dimIdx, i+1)
 			} else {
-				b.WriteString(dimSt.Render("     │ "))
+				b.WriteString(contPrefix)
 			}
 			b.WriteString(sl)
 			b.WriteByte('\n')
@@ -671,6 +696,22 @@ func formatFilePreviewContentForFile(filename, rawText, truncMsg string, truncat
 		b.WriteString(leadPad + mutedSt.Render(truncMsg) + "\n")
 	}
 	return b.String()
+}
+
+func writeLineNumGutter(b *strings.Builder, dimSt lipgloss.Style, dimProbe string, dimIdx, lineNum int) {
+	if dimIdx < 0 {
+		b.WriteString(dimSt.Render(fmt.Sprintf("%4d │ ", lineNum)))
+		return
+	}
+	b.WriteString(dimProbe[:dimIdx])
+	var buf [16]byte
+	num := strconv.AppendInt(buf[:0], int64(lineNum), 10)
+	for pad := 4 - len(num); pad > 0; pad-- {
+		b.WriteByte(' ')
+	}
+	b.Write(num)
+	b.WriteString(" │ ")
+	b.WriteString(dimProbe[dimIdx+1:])
 }
 
 func isMutedTreeEntry(name string) bool {

@@ -848,7 +848,7 @@ func (m *App) currentDiffWidth() int {
 	case ViewFiles:
 		diffW = m.filesPreviewWidth(mainW) - 2
 	}
-	return max(10, diffW)
+	return max(8, diffW)
 }
 
 func (m *App) isFilesAISplit() bool {
@@ -1585,13 +1585,6 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.modal.Kind == ModalQuickPreview && m.modal.QuickPreview.Kind == "commit" && m.modal.QuickPreview.Hash == msg.hash {
 			m.modal.QuickPreview.Rendered = nil
 		}
-		if m.activeView == ViewCommits {
-			short := msg.hash
-			if len(short) > 7 {
-				short = short[:7]
-			}
-			m.detail.setDiffContent("Commit "+short, msg.diff, m.currentDiffWidth(), m.wordWrap)
-		}
 		return m, nil
 
 	case diffLoadedMsg:
@@ -1705,6 +1698,7 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.modal.ConflictFocus = clamp(m.modal.ConflictFocus, 0, 1)
 		}
 		m.modal.Conflicts = msg.files
+		m.modal.clearConflictCache()
 		m.modal.ConflictTrackedPaths = recordTrackedConflictPaths(m.modal.ConflictTrackedPaths, msg.files)
 		m.modal.ConflictStaged = mergeStagedList(msg.staged, m.modal.ConflictTrackedPaths, msg.files)
 		if msg.selectPath != "" {
@@ -5756,6 +5750,7 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 					ch.UseOurs = true
 					ch.UseTheirs = false
 				}
+				m.modal.clearConflictRenderCache()
 				m.statusErr = ""
 			}
 			return nil
@@ -5769,6 +5764,7 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 					ch.UseTheirs = true
 					ch.UseOurs = false
 				}
+				m.modal.clearConflictRenderCache()
 				m.statusErr = ""
 			}
 			return nil
@@ -10625,6 +10621,7 @@ func countChosenConflictHunks(choices []git.ConflictHunkChoice) int {
 }
 
 func (m *App) initConflictHunkChoices() {
+	m.modal.clearConflictRenderCache()
 	if len(m.modal.Conflicts) == 0 {
 		m.modal.ConflictHunkChoices = nil
 		return
@@ -10726,12 +10723,14 @@ func (m *App) selectConflictFile(idx int) {
 		m.modal.ConflictCursor = 0
 		m.modal.ConflictScroll = 0
 		m.modal.ConflictHunkChoices = nil
+		m.modal.clearConflictCache()
 		return
 	}
 	idx = clamp(idx, 0, len(m.modal.Conflicts)-1)
 	if idx != m.modal.ConflictCursor {
 		m.modal.ConflictCursor = idx
 		m.modal.ConflictScroll = 0
+		m.modal.clearConflictCache()
 		m.initConflictHunkChoices()
 	}
 	if m.modal.ConflictTreeExpanded == nil {
@@ -10815,6 +10814,7 @@ func (m *App) captureConflictSnapshot() *conflictModalSnapshot {
 
 func (m *App) applyConflictSnapshot(snap *conflictModalSnapshot) {
 	m.modal.Kind = ModalMergeConflict
+	m.modal.clearConflictCache()
 	m.modal.Conflicts = append([]git.ConflictFile(nil), snap.Files...)
 	m.modal.ConflictTrackedPaths = make(map[string]bool, len(snap.TrackedPaths))
 	for k, v := range snap.TrackedPaths {

@@ -100,6 +100,15 @@ type confirmState struct {
 	ConflictReturn *conflictModalSnapshot
 }
 
+type conflictVisRow struct {
+	rendered    string
+	hunkIdx     int
+	oursBtnX1   int
+	oursBtnX2   int
+	theirsBtnX1 int
+	theirsBtnX2 int
+}
+
 type modalState struct {
 	Kind                   modalKind
 	Conflicts              []git.ConflictFile
@@ -124,6 +133,30 @@ type modalState struct {
 	ConflictStagedH        int
 	ConflictStagedExpanded map[string]bool
 	ConflictHunkChoices    []git.ConflictHunkChoice
+
+	// Merge conflict parse & render caches (avoid O(N) re-parse/re-style per scroll tick)
+	conflictParsedValid     bool
+	conflictParsedPath      string
+	conflictParsedContent   string
+	conflictParsedIsKo      bool
+	conflictParsedHash      uint64
+	conflictParsedRows      []conflictSBSRow
+	conflictParsedHunkCount int
+
+	conflictRenderValid       bool
+	conflictRenderPath        string
+	conflictRenderContentLen  int
+	conflictRenderContentHash uint64
+	conflictRenderTreeW       int
+	conflictRenderLeftPaneW   int
+	conflictRenderRightPaneW  int
+	conflictRenderWordWrap    bool
+	conflictRenderTheme       string
+	conflictRenderTransparent bool
+	conflictRenderIsKo        bool
+	conflictRenderChoicesSig  string
+	conflictRenderMeta        []conflictVisRow
+	conflictRenderRows        []string
 
 	// GitHub Auth modal (Quick Sign-In via gh CLI / PAT, or OAuth Device Flow)
 	AuthTab       int // 0 = Quick Sign-In (gh CLI / Token), 1 = OAuth Device Flow
@@ -450,6 +483,7 @@ func (m *App) closeModal() {
 	m.modal.ConflictStagedH = 0
 	m.modal.ConflictStagedExpanded = nil
 	m.modal.ConflictHunkChoices = nil
+	m.modal.clearConflictCache()
 	m.modal.Confirm = confirmState{}
 	m.modal.ReturnToSettings = false
 	m.settingsAutoFetchOpen = false
@@ -3812,6 +3846,65 @@ func renderConflictActionPill(icon, label string, fg, bg lipgloss.Color, bold bo
 	return pad + lblSt.Render(label) + pad
 }
 
+func (s *modalState) clearConflictRenderCache() {
+	s.conflictRenderValid = false
+	s.conflictRenderPath = ""
+	s.conflictRenderContentLen = 0
+	s.conflictRenderContentHash = 0
+	s.conflictRenderTreeW = 0
+	s.conflictRenderLeftPaneW = 0
+	s.conflictRenderRightPaneW = 0
+	s.conflictRenderWordWrap = false
+	s.conflictRenderTheme = ""
+	s.conflictRenderTransparent = false
+	s.conflictRenderIsKo = false
+	s.conflictRenderChoicesSig = ""
+	s.conflictRenderMeta = nil
+	s.conflictRenderRows = nil
+}
+
+func (s *modalState) clearConflictCache() {
+	s.conflictParsedValid = false
+	s.conflictParsedPath = ""
+	s.conflictParsedContent = ""
+	s.conflictParsedIsKo = false
+	s.conflictParsedHash = 0
+	s.conflictParsedRows = nil
+	s.conflictParsedHunkCount = 0
+	s.clearConflictRenderCache()
+}
+
+func conflictContentHash(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return h
+}
+
+func conflictHunkChoicesSig(choices []git.ConflictHunkChoice) string {
+	if len(choices) == 0 {
+		return ""
+	}
+	buf := make([]byte, len(choices))
+	for i, ch := range choices {
+		b := byte('0')
+		if ch.UseOurs {
+			b |= 1
+		}
+		if ch.UseTheirs {
+			b |= 2
+		}
+		buf[i] = b
+	}
+	return string(buf)
+}
+
 func (m *App) renderMergeConflictModal(innerW, innerH int) string {
 	isKo := m.tr.Lang == "ko"
 	n := len(m.modal.Conflicts)
@@ -3827,8 +3920,26 @@ func (m *App) renderMergeConflictModal(innerW, innerH int) string {
 
 	var parsed []conflictSBSRow
 	var hunkCount int
+	var contentHash uint64
 	if selected != nil && !selected.Binary && selected.Content != "" {
-		parsed, hunkCount = parseConflictSideBySideWithCount(selected.Content, isKo)
+		if m.modal.conflictParsedValid &&
+			m.modal.conflictParsedPath == selected.Path &&
+			m.modal.conflictParsedContent == selected.Content &&
+			m.modal.conflictParsedIsKo == isKo {
+			parsed = m.modal.conflictParsedRows
+			hunkCount = m.modal.conflictParsedHunkCount
+			contentHash = m.modal.conflictParsedHash
+		} else {
+			parsed, hunkCount = parseConflictSideBySideWithCount(selected.Content, isKo)
+			contentHash = conflictContentHash(selected.Content)
+			m.modal.conflictParsedValid = true
+			m.modal.conflictParsedPath = selected.Path
+			m.modal.conflictParsedContent = selected.Content
+			m.modal.conflictParsedIsKo = isKo
+			m.modal.conflictParsedHash = contentHash
+			m.modal.conflictParsedRows = parsed
+			m.modal.conflictParsedHunkCount = hunkCount
+		}
 		if hunkCount > 0 {
 			if len(m.modal.ConflictHunkChoices) != hunkCount {
 				m.modal.ConflictHunkChoices = make([]git.ConflictHunkChoice, hunkCount)
@@ -4355,14 +4466,6 @@ func (m *App) renderMergeConflictModal(innerW, innerH int) string {
 		return lipgloss.NewStyle().Background(ColorBg).Render(strings.Repeat(" ", max(0, w)))
 	}
 
-	type conflictVisRow struct {
-		rendered    string
-		hunkIdx     int
-		oursBtnX1   int
-		oursBtnX2   int
-		theirsBtnX1 int
-		theirsBtnX2 int
-	}
 	var diffRows []string
 	var visMeta []conflictVisRow
 	if n == 0 {
@@ -4405,234 +4508,265 @@ func (m *App) renderMergeConflictModal(innerW, innerH int) string {
 			Render("  " + truncateText(msg, max(8, diffAreaW-4)))
 		diffRows = append(diffRows, padStyledRight(txt, diffAreaW, ColorBg))
 	} else if selected != nil {
-		renderHalf := func(num, text string, kind sbsKind, w int, isRight bool, hunkIdx int) []string {
-			if kind == sbsEmpty {
-				return []string{renderBlankDiffHalf(w)}
-			}
-			bg := ColorBg
-			numFg := ColorTextDim
-			txtFg := ColorText
-			txtBold := false
-			prefix := " "
-			pfxFg := ColorText
-			pfxBold := false
-			borderCh := ""
-			borderFg := ColorTextDim
-			borderBold := false
+		hunkChoicesSig := conflictHunkChoicesSig(m.modal.ConflictHunkChoices)
+		if m.modal.conflictRenderValid &&
+			m.modal.conflictRenderPath == selected.Path &&
+			m.modal.conflictRenderContentLen == len(selected.Content) &&
+			m.modal.conflictRenderContentHash == contentHash &&
+			m.modal.conflictRenderTreeW == treeW &&
+			m.modal.conflictRenderLeftPaneW == leftPaneW &&
+			m.modal.conflictRenderRightPaneW == rightPaneW &&
+			m.modal.conflictRenderWordWrap == m.wordWrap &&
+			m.modal.conflictRenderTheme == m.theme.Name &&
+			m.modal.conflictRenderTransparent == TransparentMode &&
+			m.modal.conflictRenderIsKo == isKo &&
+			m.modal.conflictRenderChoicesSig == hunkChoicesSig {
+			visMeta = m.modal.conflictRenderMeta
+			diffRows = m.modal.conflictRenderRows
+		} else {
+			renderHalf := func(num, text string, kind sbsKind, w int, isRight bool, hunkIdx int) []string {
+				if kind == sbsEmpty {
+					return []string{renderBlankDiffHalf(w)}
+				}
+				bg := ColorBg
+				numFg := ColorTextDim
+				txtFg := ColorText
+				txtBold := false
+				prefix := " "
+				pfxFg := ColorText
+				pfxBold := false
+				borderCh := ""
+				borderFg := ColorTextDim
+				borderBold := false
 
-			hasChoice := hunkIdx >= 0 && hunkIdx < len(m.modal.ConflictHunkChoices)
-			if hasChoice {
-				ch := m.modal.ConflictHunkChoices[hunkIdx]
-				if !isRight && kind == sbsAdd {
-					if ch.UseOurs {
+				hasChoice := hunkIdx >= 0 && hunkIdx < len(m.modal.ConflictHunkChoices)
+				if hasChoice {
+					ch := m.modal.ConflictHunkChoices[hunkIdx]
+					if !isRight && kind == sbsAdd {
+						if ch.UseOurs {
+							bg = ColorDiffAddBg
+							borderCh = "┃"
+							borderFg = ColorGreen
+							borderBold = true
+							numFg = ColorGreen
+							prefix = "+"
+							pfxFg = ColorGreen
+							pfxBold = true
+							txtFg = ColorTextBright
+							txtBold = true
+						} else if ch.UseTheirs {
+							bg = ColorBg
+							borderCh = "│"
+							borderFg = ColorTextDim
+							numFg = ColorTextDim
+							prefix = " "
+							pfxFg = ColorTextDim
+							txtFg = ColorTextDim
+						} else {
+							bg = ColorDiffAddBg
+							borderCh = " "
+							borderFg = ColorGreen
+							numFg = ColorGreen
+							prefix = "+"
+							pfxFg = ColorGreen
+							txtFg = ColorGreen
+						}
+					} else if isRight && kind == sbsDel {
+						if ch.UseTheirs {
+							bg = ColorDiffDelBg
+							borderCh = "┃"
+							borderFg = ColorRed
+							borderBold = true
+							numFg = ColorRed
+							prefix = ">"
+							pfxFg = ColorRed
+							pfxBold = true
+							txtFg = ColorTextBright
+							txtBold = true
+						} else if ch.UseOurs {
+							bg = ColorBg
+							borderCh = "│"
+							borderFg = ColorTextDim
+							numFg = ColorTextDim
+							prefix = " "
+							pfxFg = ColorTextDim
+							txtFg = ColorTextDim
+						} else {
+							bg = ColorDiffDelBg
+							borderCh = " "
+							borderFg = ColorRed
+							numFg = ColorRed
+							prefix = ">"
+							pfxFg = ColorRed
+							txtFg = ColorRed
+						}
+					}
+				} else {
+					switch kind {
+					case sbsAdd:
 						bg = ColorDiffAddBg
-						borderCh = "┃"
-						borderFg = ColorGreen
-						borderBold = true
 						numFg = ColorGreen
-						prefix = "+"
-						pfxFg = ColorGreen
-						pfxBold = true
-						txtFg = ColorTextBright
-						txtBold = true
-					} else if ch.UseTheirs {
-						bg = ColorBg
-						borderCh = "│"
-						borderFg = ColorTextDim
-						numFg = ColorTextDim
-						prefix = " "
-						pfxFg = ColorTextDim
-						txtFg = ColorTextDim
-					} else {
-						bg = ColorDiffAddBg
-						borderCh = " "
-						borderFg = ColorGreen
-						numFg = ColorGreen
-						prefix = "+"
-						pfxFg = ColorGreen
 						txtFg = ColorGreen
-					}
-				} else if isRight && kind == sbsDel {
-					if ch.UseTheirs {
+						prefix = "+"
+						pfxFg = ColorGreen
+					case sbsDel:
 						bg = ColorDiffDelBg
-						borderCh = "┃"
-						borderFg = ColorRed
-						borderBold = true
 						numFg = ColorRed
-						prefix = ">"
-						pfxFg = ColorRed
-						pfxBold = true
-						txtFg = ColorTextBright
-						txtBold = true
-					} else if ch.UseOurs {
-						bg = ColorBg
-						borderCh = "│"
-						borderFg = ColorTextDim
-						numFg = ColorTextDim
-						prefix = " "
-						pfxFg = ColorTextDim
-						txtFg = ColorTextDim
-					} else {
-						bg = ColorDiffDelBg
-						borderCh = " "
-						borderFg = ColorRed
-						numFg = ColorRed
-						prefix = ">"
-						pfxFg = ColorRed
 						txtFg = ColorRed
+						pfxFg = ColorRed
+						if isRight {
+							prefix = ">"
+						}
 					}
 				}
-			} else {
-				switch kind {
-				case sbsAdd:
-					bg = ColorDiffAddBg
-					numFg = ColorGreen
-					txtFg = ColorGreen
-					prefix = "+"
-					pfxFg = ColorGreen
-				case sbsDel:
-					bg = ColorDiffDelBg
-					numFg = ColorRed
-					txtFg = ColorRed
-					pfxFg = ColorRed
-					if isRight {
-						prefix = ">"
-					}
-				}
-			}
 
-			borderW := 0
-			if borderCh != "" {
-				borderW = 1
-			}
-			numW := 5
-			if w < 18 {
-				numW = 0
-			}
-			txtAvail := max(4, w-numW-1-borderW)
-			var sub []string
-			if m.wordWrap {
-				sub = wrapPlainLines(text, txtAvail)
-			} else {
-				sub = []string{truncateText(text, txtAvail)}
-			}
-			out := make([]string, len(sub))
-			borderSt := lipgloss.NewStyle().Background(bg).Foreground(borderFg).Bold(borderBold)
-			numSt := lipgloss.NewStyle().Background(bg).Foreground(numFg)
-			pfxSt := lipgloss.NewStyle().Background(bg).Foreground(pfxFg).Bold(pfxBold)
-			txtSt := lipgloss.NewStyle().Background(bg).Foreground(txtFg).Bold(txtBold)
-			for si, sl := range sub {
-				borderPart := ""
-				if borderW > 0 {
-					borderPart = borderSt.Render(borderCh)
+				borderW := 0
+				if borderCh != "" {
+					borderW = 1
 				}
-				numPart := ""
-				if numW > 0 {
+				numW := 5
+				if w < 18 {
+					numW = 0
+				}
+				txtAvail := max(4, w-numW-1-borderW)
+				var sub []string
+				if m.wordWrap {
+					sub = wrapPlainLines(text, txtAvail)
+				} else {
+					sub = []string{truncateText(text, txtAvail)}
+				}
+				out := make([]string, len(sub))
+				borderSt := lipgloss.NewStyle().Background(bg).Foreground(borderFg).Bold(borderBold)
+				numSt := lipgloss.NewStyle().Background(bg).Foreground(numFg)
+				pfxSt := lipgloss.NewStyle().Background(bg).Foreground(pfxFg).Bold(pfxBold)
+				txtSt := lipgloss.NewStyle().Background(bg).Foreground(txtFg).Bold(txtBold)
+				for si, sl := range sub {
+					borderPart := ""
+					if borderW > 0 {
+						borderPart = borderSt.Render(borderCh)
+					}
+					numPart := ""
+					if numW > 0 {
+						if si == 0 {
+							numPart = numSt.Render(padLeft(num, numW-1) + " ")
+						} else {
+							numPart = numSt.Render(strings.Repeat(" ", numW))
+						}
+					}
+					pfx := " "
 					if si == 0 {
-						numPart = numSt.Render(padLeft(num, numW-1) + " ")
-					} else {
-						numPart = numSt.Render(strings.Repeat(" ", numW))
+						pfx = prefix
 					}
+					out[si] = padStyledRight(borderPart+numPart+pfxSt.Render(pfx)+txtSt.Render(sl), w, bg)
 				}
-				pfx := " "
-				if si == 0 {
-					pfx = prefix
-				}
-				out[si] = padStyledRight(borderPart+numPart+pfxSt.Render(pfx)+txtSt.Render(sl), w, bg)
+				return out
 			}
-			return out
-		}
 
-		renderHunkHeaderSide := func(label string, checked bool, checkColor lipgloss.Color, paneW int) (string, int, int) {
-			btnText := "[ ] Select"
-			if isKo {
-				btnText = "[ ] 선택"
-			}
-			btnFg := ColorTextMuted
-			if checked {
-				btnText = "[✓] Select"
+			renderHunkHeaderSide := func(label string, checked bool, checkColor lipgloss.Color, paneW int) (string, int, int) {
+				btnText := "[ ] Select"
 				if isKo {
-					btnText = "[✓] 선택"
+					btnText = "[ ] 선택"
 				}
-				btnFg = checkColor
+				btnFg := ColorTextMuted
+				if checked {
+					btnText = "[✓] Select"
+					if isKo {
+						btnText = "[✓] 선택"
+					}
+					btnFg = checkColor
+				}
+				btnStr := paintSolidBg(
+					lipgloss.NewStyle().Background(ColorButtonBg).Foreground(btnFg).Bold(checked).Render(" "+btnText+" "),
+					ColorButtonBg,
+				)
+				btnW := lipgloss.Width(btnStr)
+				if paneW >= btnW+5 {
+					maxLblW := max(2, paneW-btnW-3)
+					lblStr := lipgloss.NewStyle().Background(ColorDiffHunkBg).Foreground(ColorYellow).Bold(true).
+						Render(" " + truncateText(label, maxLblW))
+					lblW := lipgloss.Width(lblStr)
+					gapW := max(1, paneW-lblW-btnW-1)
+					gapPart := lipgloss.NewStyle().Background(ColorDiffHunkBg).Render(strings.Repeat(" ", gapW))
+					tailSp := lipgloss.NewStyle().Background(ColorDiffHunkBg).Render(" ")
+					btnRelX1 := lblW + gapW
+					btnRelX2 := btnRelX1 + btnW
+					return padStyledRight(lblStr+gapPart+btnStr+tailSp, paneW, ColorDiffHunkBg), btnRelX1, btnRelX2
+				}
+				compactBtn := paintSolidBg(
+					lipgloss.NewStyle().Background(ColorButtonBg).Foreground(btnFg).Bold(checked).
+						Render(truncateText(btnText, max(1, paneW-1))),
+					ColorButtonBg,
+				)
+				cW := lipgloss.Width(compactBtn)
+				tailW := 0
+				if paneW > cW {
+					tailW = 1
+				}
+				leadW := max(0, paneW-cW-tailW)
+				leadPart := lipgloss.NewStyle().Background(ColorDiffHunkBg).Render(strings.Repeat(" ", leadW))
+				tailPart := lipgloss.NewStyle().Background(ColorDiffHunkBg).Render(strings.Repeat(" ", tailW))
+				return padStyledRight(leadPart+compactBtn+tailPart, paneW, ColorDiffHunkBg), leadW, leadW + cW
 			}
-			btnStr := paintSolidBg(
-				lipgloss.NewStyle().Background(ColorButtonBg).Foreground(btnFg).Bold(checked).Render(" "+btnText+" "),
-				ColorButtonBg,
-			)
-			btnW := lipgloss.Width(btnStr)
-			if paneW >= btnW+5 {
-				maxLblW := max(2, paneW-btnW-3)
-				lblStr := lipgloss.NewStyle().Background(ColorDiffHunkBg).Foreground(ColorYellow).Bold(true).
-					Render(" " + truncateText(label, maxLblW))
-				lblW := lipgloss.Width(lblStr)
-				gapW := max(1, paneW-lblW-btnW-1)
-				gapPart := lipgloss.NewStyle().Background(ColorDiffHunkBg).Render(strings.Repeat(" ", gapW))
-				tailSp := lipgloss.NewStyle().Background(ColorDiffHunkBg).Render(" ")
-				btnRelX1 := lblW + gapW
-				btnRelX2 := btnRelX1 + btnW
-				return padStyledRight(lblStr+gapPart+btnStr+tailSp, paneW, ColorDiffHunkBg), btnRelX1, btnRelX2
-			}
-			compactBtn := paintSolidBg(
-				lipgloss.NewStyle().Background(ColorButtonBg).Foreground(btnFg).Bold(checked).
-					Render(truncateText(btnText, max(1, paneW-1))),
-				ColorButtonBg,
-			)
-			cW := lipgloss.Width(compactBtn)
-			tailW := 0
-			if paneW > cW {
-				tailW = 1
-			}
-			leadW := max(0, paneW-cW-tailW)
-			leadPart := lipgloss.NewStyle().Background(ColorDiffHunkBg).Render(strings.Repeat(" ", leadW))
-			tailPart := lipgloss.NewStyle().Background(ColorDiffHunkBg).Render(strings.Repeat(" ", tailW))
-			return padStyledRight(leadPart+compactBtn+tailPart, paneW, ColorDiffHunkBg), leadW, leadW + cW
-		}
 
-		visMeta = make([]conflictVisRow, 0, len(parsed))
-		for _, pr := range parsed {
-			if pr.IsHunk {
-				var ch git.ConflictHunkChoice
-				if pr.HunkIdx >= 0 && pr.HunkIdx < len(m.modal.ConflictHunkChoices) {
-					ch = m.modal.ConflictHunkChoices[pr.HunkIdx]
+			visMeta = make([]conflictVisRow, 0, len(parsed))
+			for _, pr := range parsed {
+				if pr.IsHunk {
+					var ch git.ConflictHunkChoice
+					if pr.HunkIdx >= 0 && pr.HunkIdx < len(m.modal.ConflictHunkChoices) {
+						ch = m.modal.ConflictHunkChoices[pr.HunkIdx]
+					}
+					lHunk, lBtnX1, lBtnX2 := renderHunkHeaderSide(pr.HunkLabel, ch.UseOurs, ColorGreen, leftPaneW)
+					rHunk, rBtnX1, rBtnX2 := renderHunkHeaderSide(pr.HunkLabel, ch.UseTheirs, ColorRed, rightPaneW)
+					visMeta = append(visMeta, conflictVisRow{
+						rendered:    lHunk + midSep + rHunk,
+						hunkIdx:     pr.HunkIdx,
+						oursBtnX1:   treeW + 1 + lBtnX1,
+						oursBtnX2:   treeW + 1 + lBtnX2,
+						theirsBtnX1: treeW + 1 + leftPaneW + 1 + rBtnX1,
+						theirsBtnX2: treeW + 1 + leftPaneW + 1 + rBtnX2,
+					})
+					continue
 				}
-				lHunk, lBtnX1, lBtnX2 := renderHunkHeaderSide(pr.HunkLabel, ch.UseOurs, ColorGreen, leftPaneW)
-				rHunk, rBtnX1, rBtnX2 := renderHunkHeaderSide(pr.HunkLabel, ch.UseTheirs, ColorRed, rightPaneW)
-				visMeta = append(visMeta, conflictVisRow{
-					rendered:    lHunk + midSep + rHunk,
-					hunkIdx:     pr.HunkIdx,
-					oursBtnX1:   treeW + 1 + lBtnX1,
-					oursBtnX2:   treeW + 1 + lBtnX2,
-					theirsBtnX1: treeW + 1 + leftPaneW + 1 + rBtnX1,
-					theirsBtnX2: treeW + 1 + leftPaneW + 1 + rBtnX2,
-				})
-				continue
+				lRows := renderHalf(pr.LeftNum, pr.LeftText, pr.LeftKind, leftPaneW, false, pr.HunkIdx)
+				rRows := renderHalf(pr.RightNum, pr.RightText, pr.RightKind, rightPaneW, true, pr.HunkIdx)
+				rowN := max(len(lRows), len(rRows))
+				for k := 0; k < rowN; k++ {
+					lStr := renderBlankDiffHalf(leftPaneW)
+					if k < len(lRows) {
+						lStr = lRows[k]
+					}
+					rStr := renderBlankDiffHalf(rightPaneW)
+					if k < len(rRows) {
+						rStr = rRows[k]
+					}
+					visMeta = append(visMeta, conflictVisRow{
+						rendered: lStr + midSep + rStr,
+						hunkIdx:  -1,
+					})
+				}
 			}
-			lRows := renderHalf(pr.LeftNum, pr.LeftText, pr.LeftKind, leftPaneW, false, pr.HunkIdx)
-			rRows := renderHalf(pr.RightNum, pr.RightText, pr.RightKind, rightPaneW, true, pr.HunkIdx)
-			rowN := max(len(lRows), len(rRows))
-			for k := 0; k < rowN; k++ {
-				lStr := renderBlankDiffHalf(leftPaneW)
-				if k < len(lRows) {
-					lStr = lRows[k]
-				}
-				rStr := renderBlankDiffHalf(rightPaneW)
-				if k < len(rRows) {
-					rStr = rRows[k]
-				}
-				visMeta = append(visMeta, conflictVisRow{
-					rendered: lStr + midSep + rStr,
-					hunkIdx:  -1,
-				})
+			diffRows = make([]string, len(visMeta))
+			for i, vm := range visMeta {
+				diffRows[i] = vm.rendered
 			}
+			m.modal.conflictRenderValid = true
+			m.modal.conflictRenderPath = selected.Path
+			m.modal.conflictRenderContentLen = len(selected.Content)
+			m.modal.conflictRenderContentHash = contentHash
+			m.modal.conflictRenderTreeW = treeW
+			m.modal.conflictRenderLeftPaneW = leftPaneW
+			m.modal.conflictRenderRightPaneW = rightPaneW
+			m.modal.conflictRenderWordWrap = m.wordWrap
+			m.modal.conflictRenderTheme = m.theme.Name
+			m.modal.conflictRenderTransparent = TransparentMode
+			m.modal.conflictRenderIsKo = isKo
+			m.modal.conflictRenderChoicesSig = hunkChoicesSig
+			m.modal.conflictRenderMeta = visMeta
+			m.modal.conflictRenderRows = diffRows
 		}
 		m.modal.ConflictTotal = len(visMeta)
 		maxOff := max(0, len(visMeta)-bodyH)
 		m.modal.ConflictScroll = clamp(m.modal.ConflictScroll, 0, maxOff)
-		diffRows = make([]string, len(visMeta))
-		for i, vm := range visMeta {
-			diffRows[i] = vm.rendered
-		}
 	}
 
 	totalDiffRows := m.modal.ConflictTotal

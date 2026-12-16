@@ -1,14 +1,18 @@
 package ui
 
 import (
+	"container/list"
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/viewport"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
 	"github.com/papership/sparklegit/internal/git"
 	"github.com/papership/sparklegit/internal/github"
 )
@@ -77,12 +81,18 @@ type detailState struct {
 	TabHits            []hitRegion
 	DiffTitle          string
 	RawDiff            string
+	LastColorizedDiff  string
 	LastColorizedWidth int
 	LastColorizedWrap  bool
+	LastColorizedTheme string
+	LastColorizedTrans bool
 	RawPreview         string
 	PreviewTruncated   bool
+	LastPreviewRaw     string
 	LastPreviewWidth   int
 	LastPreviewWrap    bool
+	LastPreviewTheme   string
+	LastPreviewTrans   bool
 	CommitStatsLineIdx int
 	GHFullTitle        string
 	GHHeaderState      string
@@ -315,10 +325,14 @@ func (m *App) emptyStateText(key string) string {
 func (d *detailState) setDiffContent(title, rawDiff string, width int, wordWrap bool) {
 	d.DiffTitle = title
 	d.RawDiff = rawDiff
+	d.LastColorizedDiff = rawDiff
 	d.LastColorizedWidth = width
 	d.LastColorizedWrap = wordWrap
+	d.LastColorizedTheme = CurrentTheme.Name
+	d.LastColorizedTrans = TransparentMode
 	d.RawPreview = ""
 	d.PreviewTruncated = false
+	d.LastPreviewRaw = ""
 	d.LastPreviewWidth = 0
 	d.DiffVP.SetContent(colorizeDiff(rawDiff, width, wordWrap))
 	d.DiffVP.GotoTop()
@@ -327,11 +341,15 @@ func (d *detailState) setDiffContent(title, rawDiff string, width int, wordWrap 
 func (d *detailState) setFilePreview(title, rawText, truncMsg string, truncated bool, width int, wordWrap bool) {
 	d.DiffTitle = title
 	d.RawDiff = ""
+	d.LastColorizedDiff = ""
 	d.LastColorizedWidth = 0
 	d.RawPreview = rawText
 	d.PreviewTruncated = truncated
+	d.LastPreviewRaw = rawText
 	d.LastPreviewWidth = width
 	d.LastPreviewWrap = wordWrap
+	d.LastPreviewTheme = CurrentTheme.Name
+	d.LastPreviewTrans = TransparentMode
 	d.DiffVP.SetContent(formatFilePreviewContentForFile(title, rawText, truncMsg, truncated, width, wordWrap))
 	d.DiffVP.GotoTop()
 }
@@ -547,6 +565,117 @@ func (d *detailState) selectedChangedItem() *commitTreeFlatItem {
 	return &d.ChangedFlat[idx]
 }
 
+const (
+	maxColorizeDiffBytes = 512 * 1024
+	maxColorizeDiffLines = 10000
+	maxColorizeLineBytes = 8192
+	colorizeDiffCacheMax = 8
+	diffSpaces128         = "                                                                                                                                "
+)
+
+type colorizeDiffCacheKey struct {
+	rawHash      uint64
+	rawLen       int
+	width        int
+	wordWrap     bool
+	themeName    string
+	bgHex        string
+	addBgHex     string
+	delBgHex     string
+	hunkBgHex    string
+	transparent  bool
+	colorProfile any
+}
+
+type colorizeDiffCacheEntry struct {
+	key      colorizeDiffCacheKey
+	raw      string
+	rendered string
+}
+
+var (
+	colorizeDiffCacheMu    sync.Mutex
+	colorizeDiffCacheLRU   = list.New()
+	colorizeDiffCacheIndex = make(map[colorizeDiffCacheKey]*list.Element, colorizeDiffCacheMax)
+)
+
+type diffStyleAffix struct {
+	style  lipgloss.Style
+	prefix string
+	suffix string
+	ok     bool
+}
+
+func makeDiffStyleAffix(st lipgloss.Style) diffStyleAffix {
+	probe := st.Render("X")
+	if idx := strings.IndexByte(probe, 'X'); idx >= 0 {
+		return diffStyleAffix{
+			style:  st,
+			prefix: probe[:idx],
+			suffix: probe[idx+1:],
+			ok:     true,
+		}
+	}
+	return diffStyleAffix{style: st}
+}
+
+func writeDiffSpaces(out *strings.Builder, n int) {
+	for n > 0 {
+		chunk := n
+		if chunk > len(diffSpaces128) {
+			chunk = len(diffSpaces128)
+		}
+		out.WriteString(diffSpaces128[:chunk])
+		n -= chunk
+	}
+}
+
+func plainDisplayWidth(s string) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] >= 0x7f {
+			return runewidth.StringWidth(s)
+		}
+	}
+	return len(s)
+}
+
+func getColorizeDiffCache(key colorizeDiffCacheKey, raw string) (string, bool) {
+	colorizeDiffCacheMu.Lock()
+	defer colorizeDiffCacheMu.Unlock()
+	if elem, ok := colorizeDiffCacheIndex[key]; ok {
+		entry := elem.Value.(*colorizeDiffCacheEntry)
+		if entry.raw == raw {
+			colorizeDiffCacheLRU.MoveToFront(elem)
+			return entry.rendered, true
+		}
+	}
+	return "", false
+}
+
+func putColorizeDiffCache(key colorizeDiffCacheKey, raw, rendered string) {
+	colorizeDiffCacheMu.Lock()
+	defer colorizeDiffCacheMu.Unlock()
+	if elem, ok := colorizeDiffCacheIndex[key]; ok {
+		colorizeDiffCacheLRU.MoveToFront(elem)
+		entry := elem.Value.(*colorizeDiffCacheEntry)
+		entry.raw = raw
+		entry.rendered = rendered
+		return
+	}
+	if colorizeDiffCacheLRU.Len() >= colorizeDiffCacheMax {
+		if oldest := colorizeDiffCacheLRU.Back(); oldest != nil {
+			colorizeDiffCacheLRU.Remove(oldest)
+			delete(colorizeDiffCacheIndex, oldest.Value.(*colorizeDiffCacheEntry).key)
+		}
+	}
+	elem := colorizeDiffCacheLRU.PushFront(&colorizeDiffCacheEntry{
+		key:      key,
+		raw:      raw,
+		rendered: rendered,
+	})
+	colorizeDiffCacheIndex[key] = elem
+}
+
 func colorizeDiff(raw string, width int, wordWrap bool) string {
 	if strings.TrimSpace(raw) == "" {
 		return padSurface(surfaceStyle(ColorTextMuted, ColorBg).Render("  (no diff to display)"), max(20, width), ColorBg)
@@ -554,8 +683,45 @@ func colorizeDiff(raw string, width int, wordWrap bool) string {
 	if width < 20 {
 		width = 80
 	}
+
+	cacheKey := colorizeDiffCacheKey{
+		rawHash:      fnv64aString(raw),
+		rawLen:       len(raw),
+		width:        width,
+		wordWrap:     wordWrap,
+		themeName:    CurrentTheme.Name,
+		bgHex:        string(ColorBg),
+		addBgHex:     string(ColorDiffAddBg),
+		delBgHex:     string(ColorDiffDelBg),
+		hunkBgHex:    string(ColorDiffHunkBg),
+		transparent:  TransparentMode,
+		colorProfile: lipgloss.ColorProfile(),
+	}
+	if cached, ok := getColorizeDiffCache(cacheKey, raw); ok {
+		return cached
+	}
+
 	wrapW := max(8, width-2)
-	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	work := raw
+	truncated := false
+	if len(work) > maxColorizeDiffBytes {
+		cut := maxColorizeDiffBytes
+		if nl := strings.IndexByte(work[cut:], '\n'); nl >= 0 && nl < 4096 {
+			cut += nl
+		} else if nl := strings.LastIndexByte(work[:cut], '\n'); nl > 0 {
+			cut = nl
+		} else {
+			for cut > 0 && !utf8.RuneStart(work[cut]) {
+				cut--
+			}
+		}
+		work = work[:cut]
+		truncated = true
+	}
+	if strings.ContainsRune(work, '\r') {
+		work = strings.ReplaceAll(work, "\r\n", "\n")
+	}
+	lines := strings.Split(work, "\n")
 	diffFileCount := 0
 	for _, l := range lines {
 		if strings.HasPrefix(l, "diff --git ") {
@@ -564,30 +730,117 @@ func colorizeDiff(raw string, width int, wordWrap bool) string {
 	}
 	stripSingleHeader := diffFileCount <= 1
 
-	out := make([]string, 0, len(lines))
+	metaAffix := makeDiffStyleAffix(surfaceStyle(ColorYellow, ColorBg).Bold(true))
+	fileAffix := makeDiffStyleAffix(surfaceStyle(ColorOrange, ColorBg).Bold(true))
+	hunkAffix := makeDiffStyleAffix(StyleDiffHunk)
+	addAffix := makeDiffStyleAffix(StyleDiffAdd)
+	delAffix := makeDiffStyleAffix(StyleDiffDel)
+	ctxAffix := makeDiffStyleAffix(surfaceStyle(ColorText, ColorBg))
+	truncAffix := makeDiffStyleAffix(surfaceStyle(ColorTextMuted, ColorBg))
+	bgPadAffix := makeDiffStyleAffix(lipgloss.NewStyle().Background(ColorBg))
 	padLead := surfaceStyle(ColorText, ColorBg).Render("  ")
+	opaque := !TransparentMode
 
-	emitLine := func(line string, fullBg bool, bg lipgloss.Color, st lipgloss.Style) {
-		expanded := strings.ReplaceAll(line, "\t", "    ")
-		var sub []string
-		if wordWrap {
-			sub = wrapPlainLines(expanded, wrapW)
-		} else {
-			sub = []string{truncateText(expanded, wrapW)}
+	var out strings.Builder
+	out.Grow(len(work) + len(lines)*24)
+	lineCount := 0
+	lineCapped := false
+
+	writeRendered := func(sl string, fullBg, isCtx bool, bg lipgloss.Color, affix diffStyleAffix) {
+		if lineCount > 0 {
+			out.WriteByte('\n')
 		}
-		for _, sl := range sub {
+		lineCount++
+		slW := plainDisplayWidth(sl)
+		lineW := 2 + slW
+		if !affix.ok || lineW > width || strings.IndexByte(sl, '\x1b') >= 0 {
 			if fullBg {
-				out = append(out, padStyledRight(st.Render("  "+sl), width, bg))
+				out.WriteString(padStyledRight(affix.style.Render("  "+sl), width, bg))
 			} else {
-				out = append(out, padSurface(padLead+st.Render(sl), width, ColorBg))
+				out.WriteString(padSurface(padLead+affix.style.Render(sl), width, ColorBg))
+			}
+			return
+		}
+		padN := width - lineW
+		if fullBg {
+			out.WriteString(affix.prefix)
+			out.WriteString("  ")
+			out.WriteString(sl)
+			writeDiffSpaces(&out, padN)
+			out.WriteString(affix.suffix)
+			return
+		}
+		if isCtx && opaque {
+			out.WriteString(affix.prefix)
+			out.WriteString("  ")
+			out.WriteString(sl)
+			writeDiffSpaces(&out, padN)
+			out.WriteString(affix.suffix)
+			return
+		}
+		out.WriteString(padLead)
+		out.WriteString(affix.prefix)
+		out.WriteString(sl)
+		out.WriteString(affix.suffix)
+		if padN > 0 {
+			if opaque {
+				if bgPadAffix.ok {
+					out.WriteString(bgPadAffix.prefix)
+					writeDiffSpaces(&out, padN)
+					out.WriteString(bgPadAffix.suffix)
+				} else {
+					out.WriteString(lipgloss.NewStyle().Background(ColorBg).Render(strings.Repeat(" ", padN)))
+				}
+			} else {
+				writeDiffSpaces(&out, padN)
 			}
 		}
 	}
 
+	emitLine := func(line string, fullBg, isCtx bool, bg lipgloss.Color, affix diffStyleAffix) {
+		if lineCount >= maxColorizeDiffLines {
+			lineCapped = true
+			return
+		}
+		expanded := line
+		if strings.ContainsRune(expanded, '\t') {
+			expanded = strings.ReplaceAll(expanded, "\t", "    ")
+		}
+		if len(expanded) > maxColorizeLineBytes {
+			cut := maxColorizeLineBytes
+			for cut > 0 && !utf8.RuneStart(expanded[cut]) {
+				cut--
+			}
+			expanded = expanded[:cut] + "…"
+		}
+		if len(expanded) <= wrapW || plainDisplayWidth(expanded) <= wrapW {
+			writeRendered(expanded, fullBg, isCtx, bg, affix)
+			return
+		}
+		if !wordWrap {
+			writeRendered(truncateText(expanded, wrapW), fullBg, isCtx, bg, affix)
+			return
+		}
+		sub := wrapPlainLines(expanded, wrapW)
+		for _, sl := range sub {
+			if lineCount >= maxColorizeDiffLines {
+				lineCapped = true
+				return
+			}
+			writeRendered(sl, fullBg, isCtx, bg, affix)
+		}
+	}
+
 	renderLines := func(skipHeader bool) {
-		out = out[:0]
+		out.Reset()
+		lineCount = 0
+		lineCapped = false
 		inFileHeader := skipHeader
 		for _, line := range lines {
+			if lineCount >= maxColorizeDiffLines {
+				lineCapped = true
+				break
+			}
 			isHeaderLine := strings.HasPrefix(line, "diff --git ") ||
 				strings.HasPrefix(line, "index ") ||
 				strings.HasPrefix(line, "old mode ") ||
@@ -605,26 +858,32 @@ func colorizeDiff(raw string, width int, wordWrap bool) string {
 			switch {
 			case strings.HasPrefix(line, "diff --git") || strings.HasPrefix(line, "index ") ||
 				strings.HasPrefix(line, "new file") || strings.HasPrefix(line, "deleted file"):
-				emitLine(line, false, ColorBg, surfaceStyle(ColorYellow, ColorBg).Bold(true))
+				emitLine(line, false, false, ColorBg, metaAffix)
 			case strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---"):
-				emitLine(line, false, ColorBg, surfaceStyle(ColorOrange, ColorBg).Bold(true))
+				emitLine(line, false, false, ColorBg, fileAffix)
 			case strings.HasPrefix(line, "@@"):
-				emitLine(line, true, ColorDiffHunkBg, StyleDiffHunk)
+				emitLine(line, true, false, ColorDiffHunkBg, hunkAffix)
 			case strings.HasPrefix(line, "+"):
-				emitLine(line, true, ColorDiffAddBg, StyleDiffAdd)
+				emitLine(line, true, false, ColorDiffAddBg, addAffix)
 			case strings.HasPrefix(line, "-"):
-				emitLine(line, true, ColorDiffDelBg, StyleDiffDel)
+				emitLine(line, true, false, ColorDiffDelBg, delAffix)
 			default:
-				emitLine(line, false, ColorBg, surfaceStyle(ColorText, ColorBg))
+				emitLine(line, false, true, ColorBg, ctxAffix)
 			}
 		}
 	}
 
 	renderLines(stripSingleHeader)
-	if stripSingleHeader && len(out) == 0 {
+	if stripSingleHeader && lineCount == 0 {
 		renderLines(false)
 	}
-	return strings.Join(out, "\n")
+	if truncated || lineCapped {
+		notice := truncateText("… (diff truncated for display)", wrapW)
+		writeRendered(notice, false, false, ColorBg, truncAffix)
+	}
+	res := out.String()
+	putColorizeDiffCache(cacheKey, raw, res)
+	return res
 }
 
 func (m *App) renderDetailPane(width, height int) string {
@@ -789,10 +1048,17 @@ func (m *App) renderWorkingDiffContent(width, height int) []string {
 		return renderEmptyState(width, height, "✓", m.emptyStateText("no_diff"), ColorBg)
 	}
 
-	if m.detail.RawDiff != "" && (m.detail.LastColorizedWidth != contentW || m.detail.LastColorizedWrap != m.wordWrap) {
+	if m.detail.RawDiff != "" && (m.detail.LastColorizedDiff != m.detail.RawDiff ||
+		m.detail.LastColorizedWidth != contentW ||
+		m.detail.LastColorizedWrap != m.wordWrap ||
+		m.detail.LastColorizedTheme != m.theme.Name ||
+		m.detail.LastColorizedTrans != TransparentMode) {
 		m.detail.DiffVP.SetContent(colorizeDiff(m.detail.RawDiff, contentW, m.wordWrap))
+		m.detail.LastColorizedDiff = m.detail.RawDiff
 		m.detail.LastColorizedWidth = contentW
 		m.detail.LastColorizedWrap = m.wordWrap
+		m.detail.LastColorizedTheme = m.theme.Name
+		m.detail.LastColorizedTrans = TransparentMode
 	}
 	m.detail.DiffVP.Width = contentW
 	m.detail.DiffVP.Height = height
@@ -821,10 +1087,17 @@ func (m *App) renderFilePreviewDetailPane(width, height, contentW int, focused b
 		lines = append(lines, renderEmptyState(width, bodyH, "\ue5ff", m.emptyStateText("select_file"), ColorBg)...)
 		return joinPaneLines(lines, width, height, ColorBg)
 	}
-	if m.detail.RawPreview != "" && (m.detail.LastPreviewWidth != contentW || m.detail.LastPreviewWrap != m.wordWrap) {
+	if m.detail.RawPreview != "" && (m.detail.LastPreviewRaw != m.detail.RawPreview ||
+		m.detail.LastPreviewWidth != contentW ||
+		m.detail.LastPreviewWrap != m.wordWrap ||
+		m.detail.LastPreviewTheme != m.theme.Name ||
+		m.detail.LastPreviewTrans != TransparentMode) {
 		m.detail.DiffVP.SetContent(formatFilePreviewContentForFile(m.detail.DiffTitle, m.detail.RawPreview, m.tr.FileTruncated, m.detail.PreviewTruncated, contentW, m.wordWrap))
+		m.detail.LastPreviewRaw = m.detail.RawPreview
 		m.detail.LastPreviewWidth = contentW
 		m.detail.LastPreviewWrap = m.wordWrap
+		m.detail.LastPreviewTheme = m.theme.Name
+		m.detail.LastPreviewTrans = TransparentMode
 	}
 	return m.renderDiffVPBox(m.tr.DetailPreviewPrefix+m.detail.DiffTitle, width, height, bodyH, contentW, focused)
 }
@@ -2040,14 +2313,19 @@ func (m *App) renderGHInlineCommentComposer(width, taH int) []string {
 }
 
 func wrapPlainLines(s string, width int) []string {
-	if width <= 4 || lipgloss.Width(s) <= width {
+	if width <= 4 || len(s) <= width || plainDisplayWidth(s) <= width {
 		return []string{s}
 	}
-	var out []string
+	out := make([]string, 0, len(s)/width+1)
 	var cur strings.Builder
 	curW := 0
 	for _, r := range s {
-		rw := lipgloss.Width(string(r))
+		var rw int
+		if r >= 0x20 && r < 0x7f {
+			rw = 1
+		} else {
+			rw = runewidth.RuneWidth(r)
+		}
 		if curW+rw > width && curW > 0 {
 			out = append(out, cur.String())
 			cur.Reset()

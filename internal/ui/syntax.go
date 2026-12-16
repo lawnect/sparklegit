@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"container/list"
 	"math"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,39 +16,134 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-const maxSyntaxHighlightBytes = 512 * 1024
+const (
+	maxSyntaxHighlightBytes  = 512 * 1024
+	syntaxHighlightCacheSize = 16
+)
+
+type syntaxHighlightCacheKey struct {
+	kind         string
+	target       string
+	contentHash  uint64
+	contentLen   int
+	themeName    string
+	chromaStyle  string
+	bgHex        string
+	textHex      string
+	redHex       string
+	transparent  bool
+	colorProfile any
+}
+
+type syntaxHighlightCacheEntry struct {
+	key   syntaxHighlightCacheKey
+	lines []string
+}
 
 var (
 	syntaxLexerMu    sync.RWMutex
 	syntaxLexerCache = make(map[string]chroma.Lexer)
+
+	syntaxHighlightMu    sync.Mutex
+	syntaxHighlightLRU   = list.New()
+	syntaxHighlightIndex = make(map[syntaxHighlightCacheKey]*list.Element, syntaxHighlightCacheSize)
 )
 
 // highlightCodeLines syntax-highlights source for a filename or language name
 // and returns one styled line per source line using bg as the surface background.
 func highlightCodeLines(filenameOrLang, source string, bg lipgloss.Color) []string {
-	norm := normalizeSyntaxNewlines(source)
-	if len(norm) > maxSyntaxHighlightBytes {
-		return plainHighlightLines(norm, bg)
-	}
-	lexer := resolveCodeLinesLexer(filenameOrLang)
-	if lexer == nil {
-		return plainHighlightLines(norm, bg)
-	}
-	return highlightWithLexer(lexer, norm, bg)
+	return highlightCodeCached("file", filenameOrLang, source, bg, resolveCodeLinesLexer)
 }
 
 // highlightCodeBlock syntax-highlights a fenced code block using its language tag
 // and returns one styled line per source line using bg as the surface background.
 func highlightCodeBlock(lang, source string, bg lipgloss.Color) []string {
+	return highlightCodeCached("block", lang, source, bg, resolveCodeBlockLexer)
+}
+
+func highlightCodeCached(kind, target, source string, bg lipgloss.Color, resolve func(string) chroma.Lexer) []string {
 	norm := normalizeSyntaxNewlines(source)
+	style := chromaStyleForCurrentTheme()
+	styleName := ""
+	if style != nil {
+		styleName = style.Name
+	}
+	key := syntaxHighlightCacheKey{
+		kind:         kind,
+		target:       target,
+		contentHash:  fnv64aString(norm),
+		contentLen:   len(norm),
+		themeName:    CurrentTheme.Name,
+		chromaStyle:  styleName,
+		bgHex:        string(bg),
+		textHex:      string(ColorText),
+		redHex:       string(ColorRed),
+		transparent:  TransparentMode,
+		colorProfile: lipgloss.ColorProfile(),
+	}
+	if cached, ok := getSyntaxHighlightCache(key); ok {
+		return cached
+	}
+
+	var lines []string
 	if len(norm) > maxSyntaxHighlightBytes {
-		return plainHighlightLines(norm, bg)
+		lines = plainHighlightLines(norm, bg)
+	} else {
+		lexer := resolve(target)
+		if lexer == nil {
+			lines = plainHighlightLines(norm, bg)
+		} else {
+			lines = highlightWithLexer(lexer, norm, bg)
+		}
 	}
-	lexer := resolveCodeBlockLexer(lang)
-	if lexer == nil {
-		return plainHighlightLines(norm, bg)
+	putSyntaxHighlightCache(key, lines)
+	return slices.Clone(lines)
+}
+
+func fnv64aString(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
 	}
-	return highlightWithLexer(lexer, norm, bg)
+	return h
+}
+
+func getSyntaxHighlightCache(key syntaxHighlightCacheKey) ([]string, bool) {
+	syntaxHighlightMu.Lock()
+	defer syntaxHighlightMu.Unlock()
+	if elem, ok := syntaxHighlightIndex[key]; ok {
+		syntaxHighlightLRU.MoveToFront(elem)
+		entry := elem.Value.(*syntaxHighlightCacheEntry)
+		return slices.Clone(entry.lines), true
+	}
+	return nil, false
+}
+
+func putSyntaxHighlightCache(key syntaxHighlightCacheKey, lines []string) {
+	stored := slices.Clone(lines)
+	syntaxHighlightMu.Lock()
+	defer syntaxHighlightMu.Unlock()
+	if elem, ok := syntaxHighlightIndex[key]; ok {
+		syntaxHighlightLRU.MoveToFront(elem)
+		elem.Value.(*syntaxHighlightCacheEntry).lines = stored
+		return
+	}
+	if syntaxHighlightLRU.Len() >= syntaxHighlightCacheSize {
+		if oldest := syntaxHighlightLRU.Back(); oldest != nil {
+			syntaxHighlightLRU.Remove(oldest)
+			delete(syntaxHighlightIndex, oldest.Value.(*syntaxHighlightCacheEntry).key)
+		}
+	}
+	elem := syntaxHighlightLRU.PushFront(&syntaxHighlightCacheEntry{
+		key:   key,
+		lines: stored,
+	})
+	syntaxHighlightIndex[key] = elem
 }
 
 func normalizeSyntaxNewlines(source string) string {
@@ -275,7 +372,9 @@ func wrapHighlightedLine(styled string, codeW int, wordWrap bool, bg lipgloss.Co
 		return []string{""}
 	}
 	var raw []string
-	if wordWrap {
+	if !strings.ContainsAny(styled, "\n\r\t") && (len(styled) <= codeW || ansi.StringWidth(styled) <= codeW) {
+		raw = []string{styled}
+	} else if wordWrap {
 		wrapped := ansi.Hardwrap(styled, codeW, true)
 		raw = strings.Split(wrapped, "\n")
 	} else {
@@ -286,7 +385,7 @@ func wrapHighlightedLine(styled string, codeW int, wordWrap bool, bg lipgloss.Co
 	}
 	if !TransparentMode {
 		for i, r := range raw {
-			raw[i] = paintOpaqueBg(r, bg)
+			raw[i] = paintSolidBg(r, bg)
 		}
 	}
 	return raw

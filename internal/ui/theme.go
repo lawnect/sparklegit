@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -4941,8 +4942,28 @@ func padRowRight(s string, width int, bg lipgloss.Color, selected bool) string {
 	return padSurface(s, width, bg)
 }
 
+type bgANSICacheKey struct {
+	profile any
+	bg      string
+}
+
+var bgANSIPrefixCache sync.Map
+
 // bgANSIPrefix returns the ANSI SGR background escape prefix for bg.
 func bgANSIPrefix(bg lipgloss.Color) string {
+	key := bgANSICacheKey{profile: lipgloss.ColorProfile(), bg: string(bg)}
+	if v, ok := bgANSIPrefixCache.Load(key); ok {
+		return v.(string)
+	}
+	prefix := computeBgANSIPrefix(bg)
+	bgANSIPrefixCache.Store(key, prefix)
+	return prefix
+}
+
+func computeBgANSIPrefix(bg lipgloss.Color) string {
+	if bg == "" {
+		return ""
+	}
 	probe := lipgloss.NewStyle().Background(bg).Render("X")
 	if idx := strings.Index(probe, "X"); idx > 0 {
 		return probe[:idx]
@@ -4970,37 +4991,75 @@ func paintSolidBg(s string, bg lipgloss.Color) string {
 	if bgANSI == "" {
 		return s
 	}
-	lines := strings.Split(s, "\n")
 	var out strings.Builder
-	for li, line := range lines {
-		if li > 0 {
+	out.Grow(len(s) + len(bgANSI)*2 + 8)
+	rem := s
+	first := true
+	for {
+		if !first {
 			out.WriteByte('\n')
 		}
-		out.WriteString(bgANSI)
-		i := 0
-		for i < len(line) {
-			if line[i] == '\x1b' && i+1 < len(line) && line[i+1] == '[' {
-				j := i + 2
-				for j < len(line) && ((line[j] >= '0' && line[j] <= '9') || line[j] == ';') {
-					j++
-				}
-				if j < len(line) && line[j] == 'm' {
-					seq := line[i : j+1]
-					params := line[i+2 : j]
-					out.WriteString(seq)
-					if sgrResetsBg(params) && j+1 < len(line) {
-						out.WriteString(bgANSI)
-					}
-					i = j + 1
-					continue
-				}
-			}
-			out.WriteByte(line[i])
-			i++
+		first = false
+		var line string
+		if nl := strings.IndexByte(rem, '\n'); nl >= 0 {
+			line = rem[:nl]
+			rem = rem[nl+1:]
+		} else {
+			line = rem
+			rem = ""
+			paintSolidBgLine(&out, line, bgANSI)
+			break
 		}
-		out.WriteString("\x1b[0m")
+		paintSolidBgLine(&out, line, bgANSI)
 	}
 	return out.String()
+}
+
+func paintSolidBgLine(out *strings.Builder, line, bgANSI string) {
+	out.WriteString(bgANSI)
+	i := 0
+	for i < len(line) {
+		if line[i] == '\x1b' && i+1 < len(line) && line[i+1] == '[' {
+			j := i + 2
+			for j < len(line) && ((line[j] >= '0' && line[j] <= '9') || line[j] == ';') {
+				j++
+			}
+			if j < len(line) && line[j] == 'm' {
+				out.WriteString(line[i : j+1])
+				params := line[i+2 : j]
+				if sgrResetsBg(params) && j+1 < len(line) {
+					out.WriteString(bgANSI)
+				}
+				i = j + 1
+				continue
+			}
+		}
+		out.WriteByte(line[i])
+		i++
+	}
+	out.WriteString("\x1b[0m")
+}
+
+func nextSGRToken(params string, pos int) (tok string, next int, ok bool) {
+	if pos > len(params) {
+		return "", pos, false
+	}
+	rem := params[pos:]
+	if semi := strings.IndexByte(rem, ';'); semi >= 0 {
+		return rem[:semi], pos + semi + 1, true
+	}
+	return rem, len(params) + 1, true
+}
+
+func skipSGRTokens(params string, pos, count int) int {
+	for i := 0; i < count; i++ {
+		_, next, ok := nextSGRToken(params, pos)
+		if !ok {
+			return next
+		}
+		pos = next
+	}
+	return pos
 }
 
 func sgrResetsBg(params string) bool {
@@ -5008,27 +5067,31 @@ func sgrResetsBg(params string) bool {
 		return true
 	}
 	resets := false
-	parts := strings.Split(params, ";")
-	for k := 0; k < len(parts); k++ {
-		p := parts[k]
+	pos := 0
+	for {
+		p, next, ok := nextSGRToken(params, pos)
+		if !ok {
+			break
+		}
+		pos = next
 		switch p {
 		case "", "0", "49":
 			resets = true
 		case "38":
-			if k+1 < len(parts) {
-				if parts[k+1] == "2" {
-					k += 4
-				} else if parts[k+1] == "5" {
-					k += 2
+			if nextTok, after, hasNext := nextSGRToken(params, pos); hasNext {
+				if nextTok == "2" {
+					pos = skipSGRTokens(params, after, 3)
+				} else if nextTok == "5" {
+					pos = skipSGRTokens(params, after, 1)
 				}
 			}
 		case "48":
 			resets = false
-			if k+1 < len(parts) {
-				if parts[k+1] == "2" {
-					k += 4
-				} else if parts[k+1] == "5" {
-					k += 2
+			if nextTok, after, hasNext := nextSGRToken(params, pos); hasNext {
+				if nextTok == "2" {
+					pos = skipSGRTokens(params, after, 3)
+				} else if nextTok == "5" {
+					pos = skipSGRTokens(params, after, 1)
 				}
 			}
 		case "40", "41", "42", "43", "44", "45", "46", "47",

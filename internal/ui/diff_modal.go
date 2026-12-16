@@ -2,12 +2,14 @@ package ui
 
 import (
 	"fmt"
+	"hash/maphash"
 	"path/filepath"
 	"strconv"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/papership/sparklegit/internal/git"
 	"github.com/papership/sparklegit/internal/github"
 )
@@ -46,6 +48,79 @@ type sideBySideDiffState struct {
 	Staged       bool
 	Files        []string
 	FileIdx      int
+
+	cachedVisRows     []string
+	cachedLeftW       int
+	cachedRightW      int
+	cachedWrap        bool
+	cachedTheme       string
+	cachedTransparent bool
+	cachedLineCount   int
+	cachedRawSig      uint64
+}
+
+var sbsSigSeed = maphash.MakeSeed()
+
+func sbsLinesSignature(lines []sbsLine) uint64 {
+	var h maphash.Hash
+	h.SetSeed(sbsSigSeed)
+	var kindBuf [2]byte
+	for i := range lines {
+		ln := &lines[i]
+		kindBuf[0] = byte(ln.LeftKind)
+		kindBuf[1] = byte(ln.RightKind)
+		_, _ = h.Write(kindBuf[:])
+		_, _ = h.WriteString(ln.LeftNum)
+		_ = h.WriteByte(0)
+		_, _ = h.WriteString(ln.LeftText)
+		_ = h.WriteByte(0)
+		_, _ = h.WriteString(ln.RightNum)
+		_ = h.WriteByte(0)
+		_, _ = h.WriteString(ln.RightText)
+		_ = h.WriteByte(0)
+	}
+	return h.Sum64()
+}
+
+func singleLineVisualWidth(s string) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] >= 0x7f {
+			return lipgloss.Width(s)
+		}
+	}
+	return len(s)
+}
+
+func paintSolidBgWithPrefix(s, bgANSI string) string {
+	if s == "" || bgANSI == "" {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s) + len(bgANSI)*4 + 4)
+	out.WriteString(bgANSI)
+	i := 0
+	for i < len(s) {
+		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && ((s[j] >= '0' && s[j] <= '9') || s[j] == ';') {
+				j++
+			}
+			if j < len(s) && s[j] == 'm' {
+				seq := s[i : j+1]
+				params := s[i+2 : j]
+				out.WriteString(seq)
+				if sgrResetsBg(params) && j+1 < len(s) {
+					out.WriteString(bgANSI)
+				}
+				i = j + 1
+				continue
+			}
+		}
+		out.WriteByte(s[i])
+		i++
+	}
+	out.WriteString("\x1b[0m")
+	return out.String()
 }
 
 func (s *sideBySideDiffState) totalRows() int {
@@ -312,120 +387,50 @@ func (m *App) renderSideBySideDiffModal(innerW, innerH int) string {
 
 	if len(s.Lines) == 0 {
 		s.TotalVisRows = 0
+		s.cachedVisRows = nil
+		s.cachedLineCount = 0
 		empty := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextMuted).Render("  " + m.tr.NoDiff)
 		lines = append(lines, padStyledRight(empty, innerW, ColorSidebarBg))
+		blankRow := padStyledRight("", innerW, ColorSidebarBg)
 		for i := 1; i < bodyH; i++ {
-			lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
+			lines = append(lines, blankRow)
 		}
 	} else {
-		midSep := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorBorder).Render("│")
-		renderBlankHalf := func(w int) string {
-			return lipgloss.NewStyle().Background(ColorSidebarBg).Render(strings.Repeat(" ", max(0, w)))
+		rawSig := sbsLinesSignature(s.Lines)
+		if s.cachedVisRows == nil ||
+			s.cachedLeftW != leftW ||
+			s.cachedRightW != rightW ||
+			s.cachedWrap != m.wordWrap ||
+			s.cachedTheme != m.theme.Name ||
+			s.cachedTransparent != TransparentMode ||
+			s.cachedLineCount != len(s.Lines) ||
+			s.cachedRawSig != rawSig {
+			s.cachedVisRows = buildSideBySideVisRows(s.Lines, leftW, rightW, m.wordWrap)
+			s.cachedLeftW = leftW
+			s.cachedRightW = rightW
+			s.cachedWrap = m.wordWrap
+			s.cachedTheme = m.theme.Name
+			s.cachedTransparent = TransparentMode
+			s.cachedLineCount = len(s.Lines)
+			s.cachedRawSig = rawSig
 		}
-		renderHalfLines := func(num, text string, kind sbsKind, w int) []string {
-			bg := ColorSidebarBg
-			numFg := ColorTextDim
-			txtFg := ColorText
-			prefix := " "
-			switch kind {
-			case sbsDel:
-				bg = ColorDiffDelBg
-				numFg = ColorRed
-				txtFg = ColorRed
-				prefix = "-"
-			case sbsAdd:
-				bg = ColorDiffAddBg
-				numFg = ColorGreen
-				txtFg = ColorGreen
-				prefix = "+"
-			case sbsHunk:
-				bg = ColorDiffHunkBg
-				numFg = ColorCyan
-				txtFg = ColorCyan
-				prefix = " "
-			case sbsEmpty:
-				return []string{renderBlankHalf(w)}
-			}
-			expanded := strings.ReplaceAll(text, "\t", "    ")
-			if kind == sbsHunk {
-				hunkAvail := max(4, w-2)
-				var sub []string
-				if m.wordWrap {
-					sub = wrapPlainLines(expanded, hunkAvail)
-				} else {
-					sub = []string{truncateText(expanded, hunkAvail)}
-				}
-				out := make([]string, len(sub))
-				for si, sl := range sub {
-					h := lipgloss.NewStyle().Background(bg).Foreground(txtFg).Bold(true).Render(" " + sl)
-					out[si] = padStyledRight(h, w, bg)
-				}
-				return out
-			}
-			numW := 5
-			if w < 18 {
-				numW = 0
-			}
-			txtAvail := max(4, w-numW-1)
-			var sub []string
-			if m.wordWrap {
-				sub = wrapPlainLines(expanded, txtAvail)
-			} else {
-				sub = []string{truncateText(expanded, txtAvail)}
-			}
-			out := make([]string, len(sub))
-			numSt := lipgloss.NewStyle().Background(bg).Foreground(numFg)
-			txtSt := lipgloss.NewStyle().Background(bg).Foreground(txtFg)
-			for si, sl := range sub {
-				numPart := ""
-				if numW > 0 {
-					if si == 0 {
-						numPart = numSt.Render(padLeft(num, numW-1) + " ")
-					} else {
-						numPart = numSt.Render(strings.Repeat(" ", numW))
-					}
-				}
-				pfx := " "
-				if si == 0 {
-					pfx = prefix
-				}
-				txtPart := txtSt.Render(pfx + sl)
-				out[si] = padStyledRight(numPart+txtPart, w, bg)
-			}
-			return out
-		}
-
-		visRows := make([]string, 0, len(s.Lines))
-		for _, ln := range s.Lines {
-			lRows := renderHalfLines(ln.LeftNum, ln.LeftText, ln.LeftKind, leftW)
-			rRows := renderHalfLines(ln.RightNum, ln.RightText, ln.RightKind, rightW)
-			rowN := max(len(lRows), len(rRows))
-			for k := 0; k < rowN; k++ {
-				lStr := ""
-				if k < len(lRows) {
-					lStr = lRows[k]
-				} else {
-					lStr = renderBlankHalf(leftW)
-				}
-				rStr := ""
-				if k < len(rRows) {
-					rStr = rRows[k]
-				} else {
-					rStr = renderBlankHalf(rightW)
-				}
-				visRows = append(visRows, lStr+midSep+rStr)
-			}
-		}
+		visRows := s.cachedVisRows
 
 		s.TotalVisRows = len(visRows)
 		maxOff := max(0, len(visRows)-bodyH)
 		s.Offset = clamp(s.Offset, 0, maxOff)
 		sb := renderScrollbarOn(bodyH, len(visRows), s.Offset, bodyH, ColorSidebarBg)
 
+		var emptyVisRow string
+		if s.Offset+bodyH > len(visRows) {
+			midSep := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorBorder).Render("│")
+			emptyVisRow = padStyledRight(strings.Repeat(" ", max(0, leftW))+midSep, contentW, ColorSidebarBg)
+		}
+
 		for r := 0; r < bodyH; r++ {
 			idx := s.Offset + r
 			if idx >= len(visRows) {
-				lines = append(lines, padStyledRight(strings.Repeat(" ", max(0, leftW))+midSep, contentW, ColorSidebarBg)+sb[r])
+				lines = append(lines, emptyVisRow+sb[r])
 				continue
 			}
 			lines = append(lines, visRows[idx]+sb[r])
@@ -434,6 +439,165 @@ func (m *App) renderSideBySideDiffModal(innerW, innerH int) string {
 
 	m.appendSBSDiffFooter(&lines, innerW, s)
 	return strings.Join(lines, "\n")
+}
+
+func buildSideBySideVisRows(sbsLines []sbsLine, leftW, rightW int, wordWrap bool) []string {
+	midSep := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorBorder).Render("│")
+	blankLeft := lipgloss.NewStyle().Background(ColorSidebarBg).Render(strings.Repeat(" ", max(0, leftW)))
+	blankRight := blankLeft
+	if rightW != leftW {
+		blankRight = lipgloss.NewStyle().Background(ColorSidebarBg).Render(strings.Repeat(" ", max(0, rightW)))
+	}
+
+	maxW := max(leftW, rightW)
+	spaces := strings.Repeat(" ", max(0, maxW))
+
+	type kindPalette struct {
+		bg         lipgloss.Color
+		prefix     string
+		numSt      lipgloss.Style
+		txtSt      lipgloss.Style
+		hunkSt     lipgloss.Style
+		blankNumL  string
+		blankNumR  string
+	}
+	leftNumW := 5
+	if leftW < 18 {
+		leftNumW = 0
+	}
+	rightNumW := 5
+	if rightW < 18 {
+		rightNumW = 0
+	}
+	makePalette := func(bg, numFg, txtFg lipgloss.Color, prefix string) kindPalette {
+		numSt := lipgloss.NewStyle().Background(bg).Foreground(numFg)
+		txtSt := lipgloss.NewStyle().Background(bg).Foreground(txtFg)
+		hunkSt := lipgloss.NewStyle().Background(bg).Foreground(txtFg).Bold(true)
+		bNumL := ""
+		if leftNumW > 0 {
+			bNumL = numSt.Render(spaces[:leftNumW])
+		}
+		bNumR := ""
+		if rightNumW > 0 {
+			bNumR = numSt.Render(spaces[:rightNumW])
+		}
+		return kindPalette{
+			bg:        bg,
+			prefix:    prefix,
+			numSt:     numSt,
+			txtSt:     txtSt,
+			hunkSt:    hunkSt,
+			blankNumL: bNumL,
+			blankNumR: bNumR,
+		}
+	}
+	palettes := [4]kindPalette{
+		sbsContext: makePalette(ColorSidebarBg, ColorTextDim, ColorText, " "),
+		sbsAdd:     makePalette(ColorDiffAddBg, ColorGreen, ColorGreen, "+"),
+		sbsDel:     makePalette(ColorDiffDelBg, ColorRed, ColorRed, "-"),
+		sbsHunk:    makePalette(ColorDiffHunkBg, ColorCyan, ColorCyan, " "),
+	}
+
+	renderHalfLines := func(num, text string, kind sbsKind, w int, isLeft bool) []string {
+		if kind == sbsEmpty {
+			if isLeft {
+				return []string{blankLeft}
+			}
+			return []string{blankRight}
+		}
+		p := &palettes[sbsContext]
+		if kind >= 0 && int(kind) < len(palettes) {
+			p = &palettes[kind]
+		}
+		expanded := text
+		if strings.ContainsRune(expanded, '\t') {
+			expanded = strings.ReplaceAll(expanded, "\t", "    ")
+		}
+		if kind == sbsHunk {
+			hunkAvail := max(4, w-2)
+			var sub []string
+			if wordWrap {
+				if singleLineVisualWidth(expanded) <= hunkAvail {
+					sub = []string{expanded}
+				} else {
+					sub = wrapPlainLines(expanded, hunkAvail)
+				}
+			} else {
+				sub = []string{truncateText(expanded, hunkAvail)}
+			}
+			out := make([]string, len(sub))
+			for si, sl := range sub {
+				if !strings.ContainsRune(sl, '\x1b') {
+					if padW := w - 1 - singleLineVisualWidth(sl); padW >= 0 {
+						out[si] = p.hunkSt.Render(" " + sl + spaces[:padW])
+						continue
+					}
+				}
+				out[si] = padStyledRight(p.hunkSt.Render(" "+sl), w, p.bg)
+			}
+			return out
+		}
+		numW := leftNumW
+		blankNum := p.blankNumL
+		if !isLeft {
+			numW = rightNumW
+			blankNum = p.blankNumR
+		}
+		txtAvail := max(4, w-numW-1)
+		var sub []string
+		if wordWrap {
+			if singleLineVisualWidth(expanded) <= txtAvail {
+				sub = []string{expanded}
+			} else {
+				sub = wrapPlainLines(expanded, txtAvail)
+			}
+		} else {
+			sub = []string{truncateText(expanded, txtAvail)}
+		}
+		out := make([]string, len(sub))
+		for si, sl := range sub {
+			numPart := ""
+			if numW > 0 {
+				if si == 0 {
+					numPart = p.numSt.Render(padLeft(num, numW-1) + " ")
+				} else {
+					numPart = blankNum
+				}
+			}
+			pfx := " "
+			if si == 0 {
+				pfx = p.prefix
+			}
+			if !strings.ContainsRune(sl, '\x1b') {
+				if padW := w - numW - 1 - singleLineVisualWidth(sl); padW >= 0 {
+					out[si] = numPart + p.txtSt.Render(pfx+sl+spaces[:padW])
+					continue
+				}
+			}
+			out[si] = padStyledRight(numPart+p.txtSt.Render(pfx+sl), w, p.bg)
+		}
+		return out
+	}
+
+	visRows := make([]string, 0, len(sbsLines))
+	for i := range sbsLines {
+		ln := &sbsLines[i]
+		lRows := renderHalfLines(ln.LeftNum, ln.LeftText, ln.LeftKind, leftW, true)
+		rRows := renderHalfLines(ln.RightNum, ln.RightText, ln.RightKind, rightW, false)
+		rowN := max(len(lRows), len(rRows))
+		for k := 0; k < rowN; k++ {
+			lStr := blankLeft
+			if k < len(lRows) {
+				lStr = lRows[k]
+			}
+			rStr := blankRight
+			if k < len(rRows) {
+				rStr = rRows[k]
+			}
+			visRows = append(visRows, lStr+midSep+rStr)
+		}
+	}
+	return visRows
 }
 
 func (m *App) appendSBSDiffFooter(lines *[]string, innerW int, s *sideBySideDiffState) {
@@ -545,22 +709,23 @@ func (m *App) appendSBSDiffFooter(lines *[]string, innerW int, s *sideBySideDiff
 }
 
 type filePreviewState struct {
-	RelPath   string
-	Hash      string
-	ShortHash string
-	RawText   string
-	ImageOut  string
-	BinaryMsg string
-	Truncated bool
-	Offset    int
-	BodyH     int
-	SBRelX    int
-	BodyTopY  int
-	TotalRows int
-	LastWidth int
-	LastWrap  bool
-	LastTheme string
-	Rendered  []string
+	RelPath         string
+	Hash            string
+	ShortHash       string
+	RawText         string
+	ImageOut        string
+	BinaryMsg       string
+	Truncated       bool
+	Offset          int
+	BodyH           int
+	SBRelX          int
+	BodyTopY        int
+	TotalRows       int
+	LastWidth       int
+	LastWrap        bool
+	LastTheme       string
+	LastTransparent bool
+	Rendered        []string
 }
 
 func (m *App) openFilePreviewModal(relPath, hash, rawText, imageOut, binaryMsg string, truncated bool) {
@@ -584,23 +749,76 @@ func (m *App) openFilePreviewModal(relPath, hash, rawText, imageOut, binaryMsg s
 func formatFilePreviewModalLines(relPath, rawText, truncMsg string, truncated bool, width int, wordWrap bool) []string {
 	dimSt := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextDim)
 	mutedSt := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextMuted)
-	padLead := lipgloss.NewStyle().Background(ColorSidebarBg).Render("  ")
+	bgSt := lipgloss.NewStyle().Background(ColorSidebarBg)
+	bgANSI := bgANSIPrefix(ColorSidebarBg)
+
 	codeW := max(8, width-9) // "  %4d │ " is 9 cols
-	expanded := strings.ReplaceAll(strings.ReplaceAll(rawText, "\r\n", "\n"), "\t", "    ")
+	expanded := rawText
+	if strings.ContainsRune(expanded, '\r') {
+		expanded = strings.ReplaceAll(expanded, "\r\n", "\n")
+	}
+	if strings.ContainsRune(expanded, '\t') {
+		expanded = strings.ReplaceAll(expanded, "\t", "    ")
+	}
+
 	hlLines := highlightCodeLines(relPath, expanded, ColorSidebarBg)
 	out := make([]string, 0, len(hlLines))
+	contPrefix := dimSt.Render("       │ ")
+	spaces := strings.Repeat(" ", max(4, width))
+	padCache := make([]string, max(0, width)+1)
+	padFor := func(w int) string {
+		if w <= 0 {
+			return ""
+		}
+		if w < len(padCache) && padCache[w] != "" {
+			return padCache[w]
+		}
+		p := bgSt.Render(spaces[:w])
+		if w < len(padCache) {
+			padCache[w] = p
+		}
+		return p
+	}
+
 	for i, hl := range hlLines {
-		sub := wrapHighlightedLine(hl, codeW, wordWrap, ColorSidebarBg)
+		var sub []string
+		if ansi.StringWidth(hl) <= codeW {
+			sub = []string{hl}
+		} else if wordWrap {
+			sub = strings.Split(ansi.Hardwrap(hl, codeW, true), "\n")
+		} else {
+			sub = []string{ansi.Truncate(hl, codeW, "…")}
+		}
+		if len(sub) == 0 {
+			sub = []string{""}
+		}
+
+		numStr := strconv.Itoa(i + 1)
+		numPad := 0
+		if len(numStr) < 4 {
+			numPad = 4 - len(numStr)
+		}
+		firstPrefixW := 5 + max(4, len(numStr))
+		firstPrefix := dimSt.Render("  " + spaces[:numPad] + numStr + " │ ")
+
 		for si, sl := range sub {
-			numPrefix := dimSt.Render("     │ ")
+			prefix := contPrefix
+			prefixW := 9
 			if si == 0 {
-				numPrefix = dimSt.Render(fmt.Sprintf("%4d │ ", i+1))
+				prefix = firstPrefix
+				prefixW = firstPrefixW
 			}
-			out = append(out, padStyledRight(padLead+numPrefix+sl, width, ColorSidebarBg))
+			painted := paintSolidBgWithPrefix(sl, bgANSI)
+			slW := ansi.StringWidth(sl)
+			if prefixW+slW > width {
+				out = append(out, padStyledRight(prefix+painted, width, ColorSidebarBg))
+				continue
+			}
+			out = append(out, prefix+painted+padFor(width-prefixW-slW))
 		}
 	}
 	if truncated && truncMsg != "" {
-		out = append(out, padStyledRight(padLead+mutedSt.Render(truncMsg), width, ColorSidebarBg))
+		out = append(out, padStyledRight(mutedSt.Render("  "+truncMsg), width, ColorSidebarBg))
 	}
 	return out
 }
@@ -634,14 +852,14 @@ func (m *App) renderFilePreviewModal(innerW, innerH int) string {
 	contentW := max(8, innerW-2)
 	fp.SBRelX = innerW - 2
 
-	if fp.LastWidth != contentW || fp.LastWrap != m.wordWrap || fp.LastTheme != m.theme.Name || fp.Rendered == nil {
+	if fp.LastWidth != contentW || fp.LastWrap != m.wordWrap || fp.LastTheme != m.theme.Name || fp.LastTransparent != TransparentMode || fp.Rendered == nil {
 		switch {
 		case fp.ImageOut != "":
 			rawImg := strings.Split(strings.TrimSuffix(fp.ImageOut, "\n"), "\n")
 			fp.Rendered = make([]string, 0, len(rawImg)+2)
 			fp.Rendered = append(fp.Rendered, padStyledRight("", contentW, ColorSidebarBg))
 			for _, il := range rawImg {
-				fp.Rendered = append(fp.Rendered, padStyledRight(paintOpaqueBg("  "+il, ColorSidebarBg), contentW, ColorSidebarBg))
+				fp.Rendered = append(fp.Rendered, padStyledRight("  "+il, contentW, ColorSidebarBg))
 			}
 		case fp.BinaryMsg != "":
 			fp.Rendered = []string{
@@ -653,6 +871,7 @@ func (m *App) renderFilePreviewModal(innerW, innerH int) string {
 		fp.LastWidth = contentW
 		fp.LastWrap = m.wordWrap
 		fp.LastTheme = m.theme.Name
+		fp.LastTransparent = TransparentMode
 	}
 
 	fp.TotalRows = len(fp.Rendered)
@@ -660,14 +879,16 @@ func (m *App) renderFilePreviewModal(innerW, innerH int) string {
 	fp.Offset = clamp(fp.Offset, 0, maxOff)
 	sb := renderScrollbarOn(bodyH, fp.TotalRows, fp.Offset, bodyH, ColorSidebarBg)
 	sbGap := padStyledRight(" ", 1, ColorSidebarBg)
+	var emptyRow string
+	if fp.Offset+bodyH > len(fp.Rendered) {
+		emptyRow = padStyledRight("", contentW, ColorSidebarBg)
+	}
 
 	for r := 0; r < bodyH; r++ {
 		idx := fp.Offset + r
-		row := ""
+		row := emptyRow
 		if idx < len(fp.Rendered) {
 			row = fp.Rendered[idx]
-		} else {
-			row = padStyledRight("", contentW, ColorSidebarBg)
 		}
 		lines = append(lines, row+sb[r]+sbGap)
 	}
