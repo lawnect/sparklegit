@@ -20,6 +20,7 @@ func TestTrackSyncPayloadAndQueryParams(t *testing.T) {
 
 	var gotMethod string
 	var gotContentType string
+	var gotUserAgent string
 	var gotMeasurementID string
 	var gotAPISecret string
 	var gotBody []byte
@@ -27,6 +28,7 @@ func TestTrackSyncPayloadAndQueryParams(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotMethod = r.Method
 		gotContentType = r.Header.Get("Content-Type")
+		gotUserAgent = r.Header.Get("User-Agent")
 		gotMeasurementID = r.URL.Query().Get("measurement_id")
 		gotAPISecret = r.URL.Query().Get("api_secret")
 		var err error
@@ -57,6 +59,9 @@ func TestTrackSyncPayloadAndQueryParams(t *testing.T) {
 	}
 	if gotContentType != "application/json" {
 		t.Fatalf("Content-Type = %q, want %q", gotContentType, "application/json")
+	}
+	if gotUserAgent != "SparkleGit/1.2.3" {
+		t.Fatalf("User-Agent = %q, want %q", gotUserAgent, "SparkleGit/1.2.3")
 	}
 	if gotMeasurementID != "G-TEST12345" {
 		t.Fatalf("measurement_id query param = %q, want %q", gotMeasurementID, "G-TEST12345")
@@ -282,5 +287,106 @@ func TestTrackAsyncSendsRequest(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for async Track request")
+	}
+}
+
+func TestTrackSyncNormalizesBoolParams(t *testing.T) {
+	t.Setenv("DO_NOT_TRACK", "")
+	t.Setenv("SPARKLEGIT_NO_TELEMETRY", "")
+	t.Setenv("SPARKLEGIT_GA_MEASUREMENT_ID", "G-BOOL")
+	t.Setenv("SPARKLEGIT_GA_API_SECRET", "bool-sec")
+
+	var gotBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var err error
+		gotBody, err = io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("ReadAll(r.Body) error: %v", err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	client := NewClient("cid-bool", "1.2.3", true)
+	client.Endpoint = srv.URL
+
+	err := client.TrackSync(context.Background(), "feature_toggle", map[string]any{
+		"flag_on":  true,
+		"flag_off": false,
+		"count":    3,
+		"label":    "test",
+	})
+	if err != nil {
+		t.Fatalf("TrackSync() unexpected error: %v", err)
+	}
+
+	var parsed struct {
+		Events []struct {
+			Params map[string]any `json:"params"`
+		} `json:"events"`
+	}
+	if err := json.Unmarshal(gotBody, &parsed); err != nil {
+		t.Fatalf("Unmarshal payload error: %v (body=%s)", err, string(gotBody))
+	}
+	if len(parsed.Events) != 1 {
+		t.Fatalf("len(events) = %d, want 1", len(parsed.Events))
+	}
+	params := parsed.Events[0].Params
+	if got, ok := params["flag_on"].(string); !ok || got != "true" {
+		t.Fatalf("params.flag_on = %#v (%T), want %q", params["flag_on"], params["flag_on"], "true")
+	}
+	if got, ok := params["flag_off"].(string); !ok || got != "false" {
+		t.Fatalf("params.flag_off = %#v (%T), want %q", params["flag_off"], params["flag_off"], "false")
+	}
+	if params["count"] != float64(3) {
+		t.Fatalf("params.count = %#v, want 3", params["count"])
+	}
+	if params["label"] != "test" {
+		t.Fatalf("params.label = %#v, want %q", params["label"], "test")
+	}
+}
+
+func TestTrackSyncUserAgentHeader(t *testing.T) {
+	t.Setenv("DO_NOT_TRACK", "")
+	t.Setenv("SPARKLEGIT_NO_TELEMETRY", "")
+	t.Setenv("SPARKLEGIT_GA_MEASUREMENT_ID", "G-UA")
+	t.Setenv("SPARKLEGIT_GA_API_SECRET", "ua-sec")
+
+	cases := []struct {
+		name       string
+		appVersion string
+		wantUA     string
+	}{
+		{
+			name:       "with app version",
+			appVersion: "2.4.1",
+			wantUA:     "SparkleGit/2.4.1",
+		},
+		{
+			name:       "empty app version falls back to dev",
+			appVersion: "",
+			wantUA:     "SparkleGit/dev",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotUA string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotUA = r.Header.Get("User-Agent")
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer srv.Close()
+
+			client := NewClient("cid-ua", tc.appVersion, true)
+			client.Endpoint = srv.URL
+
+			if err := client.TrackSync(context.Background(), "app_launch", nil); err != nil {
+				t.Fatalf("TrackSync() unexpected error: %v", err)
+			}
+			if gotUA != tc.wantUA {
+				t.Fatalf("User-Agent = %q, want %q", gotUA, tc.wantUA)
+			}
+		})
 	}
 }

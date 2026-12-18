@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -105,7 +106,7 @@ func (c *Client) Track(eventName string, params map[string]any) {
 	if err != nil {
 		return
 	}
-	go c.send(body, targetURL, httpClient)
+	go c.send(body, targetURL, httpClient, c.userAgent())
 }
 
 // TrackSync synchronously sends an event to GA4 using ctx.
@@ -122,7 +123,7 @@ func (c *Client) TrackSync(ctx context.Context, eventName string, params map[str
 	if err != nil {
 		return err
 	}
-	return doPost(ctx, httpClient, targetURL, body)
+	return doPost(ctx, httpClient, targetURL, body, c.userAgent())
 }
 
 func (c *Client) canTrack(eventName string) bool {
@@ -137,6 +138,10 @@ func (c *Client) canTrack(eventName string) bool {
 func (c *Client) prepareRequest(eventName string, params map[string]any) ([]byte, string, *http.Client, error) {
 	merged := make(map[string]any, len(params)+5)
 	for k, v := range params {
+		if b, ok := v.(bool); ok {
+			merged[k] = strconv.FormatBool(b)
+			continue
+		}
 		merged[k] = v
 	}
 	if _, ok := merged["session_id"]; !ok {
@@ -189,18 +194,32 @@ func (c *Client) prepareRequest(eventName string, params map[string]any) ([]byte
 	return body, u.String(), httpClient, nil
 }
 
-func (c *Client) send(body []byte, targetURL string, httpClient *http.Client) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultHTTPTimeout)
-	defer cancel()
-	_ = doPost(ctx, httpClient, targetURL, body)
+func (c *Client) userAgent() string {
+	ver := ""
+	if c != nil {
+		ver = strings.TrimSpace(c.AppVersion)
+	}
+	if ver == "" {
+		ver = "dev"
+	}
+	return "SparkleGit/" + ver
 }
 
-func doPost(ctx context.Context, httpClient *http.Client, targetURL string, body []byte) error {
+func (c *Client) send(body []byte, targetURL string, httpClient *http.Client, ua string) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultHTTPTimeout)
+	defer cancel()
+	_ = doPost(ctx, httpClient, targetURL, body, ua)
+}
+
+func doPost(ctx context.Context, httpClient *http.Client, targetURL string, body []byte, userAgent string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if userAgent != "" {
+		req.Header.Set("User-Agent", userAgent)
+	}
 
 	resp, err := httpClient.Do(req)
 	if err != nil {

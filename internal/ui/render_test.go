@@ -4140,8 +4140,8 @@ func TestEventDrivenTelemetryPayloads(t *testing.T) {
 	secretRepo := filepath.Join(t.TempDir(), "secret-private-repo")
 	app.openRepository(secretRepo)
 	ev = waitForEvent("repo_open")
-	if ev.Params["single_repo"] != false {
-		t.Fatalf("repo_open single_repo = %v, want false", ev.Params["single_repo"])
+	if ev.Params["single_repo"] != "false" {
+		t.Fatalf("repo_open single_repo = %v, want \"false\"", ev.Params["single_repo"])
 	}
 
 	// 4. ai_chat (without leaking prompt or repo path)
