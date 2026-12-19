@@ -46,32 +46,55 @@ type Repo struct {
 
 // PullRequest represents a GitHub pull request.
 type PullRequest struct {
-	Number    int
-	Title     string
-	Body      string
-	State     string
-	HTMLURL   string
-	HeadRef   string
-	BaseRef   string
-	Author    string
-	Labels    []string
-	Draft     bool
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	Number              int
+	NodeID              string
+	Title               string
+	Body                string
+	State               string
+	StateReason         string
+	HTMLURL             string
+	HeadRef             string
+	BaseRef             string
+	Author              string
+	Labels              []string
+	Draft               bool
+	PlanningStatus      *PlanningStatus
+	CanSetPlanningState bool
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+}
+
+// PlanningStatusCategory describes how a planning status maps to issue state.
+type PlanningStatusCategory struct {
+	Key         string `json:"key"`
+	Name        string `json:"name"`
+	State       string `json:"state"`
+	StateReason string `json:"stateReason"`
+}
+
+// PlanningStatus represents a GitHub issue/PR planning status such as Backlog or Done.
+type PlanningStatus struct {
+	ID       string                 `json:"id"`
+	Name     string                 `json:"name"`
+	Category PlanningStatusCategory `json:"category"`
 }
 
 // Issue represents a GitHub issue.
 type Issue struct {
-	Number    int
-	Title     string
-	Body      string
-	State     string
-	HTMLURL   string
-	Author    string
-	Labels    []string
-	Comments  int
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	Number         int
+	NodeID         string
+	Title          string
+	Body           string
+	State          string
+	StateReason    string
+	HTMLURL        string
+	Author         string
+	Labels         []string
+	Comments       int
+	PlanningStatus *PlanningStatus
+	CanSetStatus   bool
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 // Comment represents a comment on a GitHub issue or pull request.
@@ -240,15 +263,17 @@ func (c *Client) ListRepos(ctx context.Context, query string) ([]Repo, error) {
 }
 
 type apiPullRequest struct {
-	Number    int       `json:"number"`
-	Title     string    `json:"title"`
-	Body      string    `json:"body"`
-	State     string    `json:"state"`
-	HTMLURL   string    `json:"html_url"`
-	Draft     bool      `json:"draft"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
-	Head      struct {
+	Number      int       `json:"number"`
+	NodeID      string    `json:"node_id"`
+	Title       string    `json:"title"`
+	Body        string    `json:"body"`
+	State       string    `json:"state"`
+	StateReason string    `json:"state_reason"`
+	HTMLURL     string    `json:"html_url"`
+	Draft       bool      `json:"draft"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+	Head        struct {
 		Ref string `json:"ref"`
 	} `json:"head"`
 	Base struct {
@@ -273,18 +298,20 @@ func (p apiPullRequest) toPullRequest() PullRequest {
 		}
 	}
 	return PullRequest{
-		Number:    p.Number,
-		Title:     p.Title,
-		Body:      p.Body,
-		State:     p.State,
-		HTMLURL:   p.HTMLURL,
-		HeadRef:   p.Head.Ref,
-		BaseRef:   p.Base.Ref,
-		Author:    p.User.Login,
-		Labels:    labels,
-		Draft:     p.Draft,
-		CreatedAt: p.CreatedAt,
-		UpdatedAt: p.UpdatedAt,
+		Number:      p.Number,
+		NodeID:      p.NodeID,
+		Title:       p.Title,
+		Body:        p.Body,
+		State:       p.State,
+		StateReason: p.StateReason,
+		HTMLURL:     p.HTMLURL,
+		HeadRef:     p.Head.Ref,
+		BaseRef:     p.Base.Ref,
+		Author:      p.User.Login,
+		Labels:      labels,
+		Draft:       p.Draft,
+		CreatedAt:   p.CreatedAt,
+		UpdatedAt:   p.UpdatedAt,
 	}
 }
 
@@ -346,15 +373,17 @@ func (c *Client) CreatePullRequest(ctx context.Context, owner, repo, title, body
 }
 
 type apiIssue struct {
-	Number    int       `json:"number"`
-	Title     string    `json:"title"`
-	Body      string    `json:"body"`
-	State     string    `json:"state"`
-	HTMLURL   string    `json:"html_url"`
-	Comments  int       `json:"comments"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
-	User      struct {
+	Number      int       `json:"number"`
+	NodeID      string    `json:"node_id"`
+	Title       string    `json:"title"`
+	Body        string    `json:"body"`
+	State       string    `json:"state"`
+	StateReason string    `json:"state_reason"`
+	HTMLURL     string    `json:"html_url"`
+	Comments    int       `json:"comments"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+	User        struct {
 		Login string `json:"login"`
 	} `json:"user"`
 	Labels []struct {
@@ -374,16 +403,18 @@ func (i apiIssue) toIssue() Issue {
 		}
 	}
 	return Issue{
-		Number:    i.Number,
-		Title:     i.Title,
-		Body:      i.Body,
-		State:     i.State,
-		HTMLURL:   i.HTMLURL,
-		Author:    i.User.Login,
-		Labels:    labels,
-		Comments:  i.Comments,
-		CreatedAt: i.CreatedAt,
-		UpdatedAt: i.UpdatedAt,
+		Number:      i.Number,
+		NodeID:      i.NodeID,
+		Title:       i.Title,
+		Body:        i.Body,
+		State:       i.State,
+		StateReason: i.StateReason,
+		HTMLURL:     i.HTMLURL,
+		Author:      i.User.Login,
+		Labels:      labels,
+		Comments:    i.Comments,
+		CreatedAt:   i.CreatedAt,
+		UpdatedAt:   i.UpdatedAt,
 	}
 }
 
