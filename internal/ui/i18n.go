@@ -352,16 +352,18 @@ type I18n struct {
 	StatusCopiedCode  string
 
 	// Settings Modal
-	ModalSettingsTitle    string
+	ModalSettingsTitle        string
 	SettingLayout             string
 	SettingRandomTheme        string
 	SettingShowWelcome        string
 	SettingAutoUpdate         string
 	SettingCheckNow           string
 	SettingChecking           string
-	SettingAutoFetch      string
-	SettingAutoFetchOff   string
-	SettingAutoFetchEvery string
+	SettingUpdateAction       string
+	SettingUpdating           string
+	SettingAutoFetch          string
+	SettingAutoFetchOff       string
+	SettingAutoFetchEvery     string
 	SettingUpdateAvail        string
 	SettingUpdateOpen         string
 	SettingUpdateBrew         string
@@ -375,22 +377,22 @@ type I18n struct {
 	StatusUpdateCheckFailed   string
 	BtnRestart                string
 	TooltipRestart            string
-	LayoutVertical     string
-	LayoutHorizontal   string
-	SettingGitHub      string
-	SettingAIAgent     string
-	ModalAgentTitle    string
-	SettingAIModel     string
-	ModalModelTitle    string
-	ModelDefault       string
-	ModelsLoading      string
-	BtnAIGenerate      string
-	AgentAuto          string
-	AgentOff           string
-	AgentInstalled     string
-	AgentNotFound      string
-	StatusAIGenerating string
-	StatusAIGenerated  string
+	LayoutVertical            string
+	LayoutHorizontal          string
+	SettingGitHub             string
+	SettingAIAgent            string
+	ModalAgentTitle           string
+	SettingAIModel            string
+	ModalModelTitle           string
+	ModelDefault              string
+	ModelsLoading             string
+	BtnAIGenerate             string
+	AgentAuto                 string
+	AgentOff                  string
+	AgentInstalled            string
+	AgentNotFound             string
+	StatusAIGenerating        string
+	StatusAIGenerated         string
 
 	// Status bar
 	StatusReady        string
@@ -779,16 +781,18 @@ func enMessages() I18n {
 		ModalGHOpenDevice: "↗ Open Browser",
 		StatusCopiedCode:  "Copied code: %s",
 
-		ModalSettingsTitle:    "Settings",
+		ModalSettingsTitle:        "Settings",
 		SettingLayout:             "Layout",
 		SettingRandomTheme:        "Random Theme (Day/Night)",
 		SettingShowWelcome:        "Show Welcome on Startup",
 		SettingAutoUpdate:         "Auto-check Updates",
 		SettingCheckNow:           "Check Now",
 		SettingChecking:           "Checking…",
-		SettingAutoFetch:      "Auto-Fetch",
-		SettingAutoFetchOff:   "Off",
-		SettingAutoFetchEvery: "Every %dm",
+		SettingUpdateAction:       "Update",
+		SettingUpdating:           "Updating…",
+		SettingAutoFetch:          "Auto-Fetch",
+		SettingAutoFetchOff:       "Off",
+		SettingAutoFetchEvery:     "Every %dm",
 		SettingUpdateAvail:        "Update available: %s",
 		SettingUpdateOpen:         "Open ↗",
 		SettingUpdateBrew:         "Update to %s (Homebrew)",
@@ -802,22 +806,22 @@ func enMessages() I18n {
 		StatusUpdateCheckFailed:   "Update check failed",
 		BtnRestart:                "Restart",
 		TooltipRestart:            "Restart SparkleGit to apply update",
-		LayoutVertical:     "Vertical Split",
-		LayoutHorizontal:   "Horizontal Split",
-		SettingGitHub:      "GitHub Account",
-		SettingAIAgent:     "AI Agent",
-		ModalAgentTitle:    "AI Agent",
-		SettingAIModel:     "AI Model",
-		ModalModelTitle:    "AI Model",
-		ModelDefault:       "Default",
-		ModelsLoading:      "Loading models...",
-		BtnAIGenerate:      "✦ Auto Write",
-		AgentAuto:          "Auto (First available)",
-		AgentOff:           "Off",
-		AgentInstalled:     "installed",
-		AgentNotFound:      "not installed",
-		StatusAIGenerating: "Generating commit message...",
-		StatusAIGenerated:  "Generated commit message (%s)",
+		LayoutVertical:            "Vertical Split",
+		LayoutHorizontal:          "Horizontal Split",
+		SettingGitHub:             "GitHub Account",
+		SettingAIAgent:            "AI Agent",
+		ModalAgentTitle:           "AI Agent",
+		SettingAIModel:            "AI Model",
+		ModalModelTitle:           "AI Model",
+		ModelDefault:              "Default",
+		ModelsLoading:             "Loading models...",
+		BtnAIGenerate:             "✦ Auto Write",
+		AgentAuto:                 "Auto (First available)",
+		AgentOff:                  "Off",
+		AgentInstalled:            "installed",
+		AgentNotFound:             "not installed",
+		StatusAIGenerating:        "Generating commit message...",
+		StatusAIGenerated:         "Generated commit message (%s)",
 
 		StatusReady:        "Ready",
 		StatusHints:        "Ctrl+K Open   W Home   T Theme   G Lang   ? Help   q Quit ",
@@ -1108,16 +1112,18 @@ func koMessages() I18n {
 		ModalGHOpenDevice: "↗ 브라우저에서 열기",
 		StatusCopiedCode:  "코드 복사됨: %s",
 
-		ModalSettingsTitle:    "설정",
+		ModalSettingsTitle:        "설정",
 		SettingLayout:             "레이아웃",
 		SettingRandomTheme:        "시작 시 랜덤 테마 (낮/밤)",
 		SettingShowWelcome:        "시작 시 웰컴 보기",
 		SettingAutoUpdate:         "자동 업데이트 확인",
 		SettingCheckNow:           "지금 확인",
 		SettingChecking:           "확인 중…",
-		SettingAutoFetch:      "자동 Fetch",
-		SettingAutoFetchOff:   "꺼짐",
-		SettingAutoFetchEvery: "%d분마다",
+		SettingUpdateAction:       "업데이트",
+		SettingUpdating:           "업데이트 중…",
+		SettingAutoFetch:          "자동 Fetch",
+		SettingAutoFetchOff:       "꺼짐",
+		SettingAutoFetchEvery:     "%d분마다",
 		SettingUpdateAvail:        "새 버전 %s 사용 가능",
 		SettingUpdateOpen:         "열기 ↗",
 		SettingUpdateBrew:         "새 버전 %s 업데이트 (Homebrew)",
@@ -1131,22 +1137,22 @@ func koMessages() I18n {
 		StatusUpdateCheckFailed:   "업데이트 확인 실패",
 		BtnRestart:                "다시 시작",
 		TooltipRestart:            "새 버전 적용을 위해 SparkleGit 다시 시작",
-		LayoutVertical:     "세로 분할",
-		LayoutHorizontal:   "가로 분할",
-		SettingGitHub:      "GitHub 계정",
-		SettingAIAgent:     "AI 에이전트",
-		ModalAgentTitle:    "AI 에이전트",
-		SettingAIModel:     "AI 모델",
-		ModalModelTitle:    "AI 모델",
-		ModelDefault:       "기본값",
-		ModelsLoading:      "모델 목록 불러오는 중...",
-		BtnAIGenerate:      "✦ 자동작성",
-		AgentAuto:          "자동 (설치된 CLI 우선)",
-		AgentOff:           "사용 안 함",
-		AgentInstalled:     "설치됨",
-		AgentNotFound:      "미설치",
-		StatusAIGenerating: "커밋 메시지 생성 중...",
-		StatusAIGenerated:  "커밋 메시지 생성 완료 (%s)",
+		LayoutVertical:            "세로 분할",
+		LayoutHorizontal:          "가로 분할",
+		SettingGitHub:             "GitHub 계정",
+		SettingAIAgent:            "AI 에이전트",
+		ModalAgentTitle:           "AI 에이전트",
+		SettingAIModel:            "AI 모델",
+		ModalModelTitle:           "AI 모델",
+		ModelDefault:              "기본값",
+		ModelsLoading:             "모델 목록 불러오는 중...",
+		BtnAIGenerate:             "✦ 자동작성",
+		AgentAuto:                 "자동 (설치된 CLI 우선)",
+		AgentOff:                  "사용 안 함",
+		AgentInstalled:            "설치됨",
+		AgentNotFound:             "미설치",
+		StatusAIGenerating:        "커밋 메시지 생성 중...",
+		StatusAIGenerated:         "커밋 메시지 생성 완료 (%s)",
 
 		StatusReady:        "준비됨",
 		StatusHints:        "Ctrl+K 열기   W 홈   T 테마   G 언어   ? 도움말   q 종료 ",
@@ -1368,6 +1374,8 @@ func jaMessages() I18n {
 	m.SettingAutoUpdate = "自動アップデート確認"
 	m.SettingCheckNow = "今すぐ確認"
 	m.SettingChecking = "確認中…"
+	m.SettingUpdateAction = "アップデート"
+	m.SettingUpdating = "アップデート中…"
 	m.SettingAutoFetch = "自動 Fetch"
 	m.SettingAutoFetchOff = "オフ"
 	m.SettingAutoFetchEvery = "%d分ごと"
@@ -1588,6 +1596,8 @@ func zhCNMessages() I18n {
 	m.SettingAutoUpdate = "自动检查更新"
 	m.SettingCheckNow = "立即检查"
 	m.SettingChecking = "检查中…"
+	m.SettingUpdateAction = "更新"
+	m.SettingUpdating = "更新中…"
 	m.SettingAutoFetch = "自动 Fetch"
 	m.SettingAutoFetchOff = "关闭"
 	m.SettingAutoFetchEvery = "每 %d 分钟"
@@ -1799,6 +1809,8 @@ func esMessages() I18n {
 	m.SettingAutoUpdate = "Buscar actualizaciones"
 	m.SettingCheckNow = "Comprobar"
 	m.SettingChecking = "Comprobando…"
+	m.SettingUpdateAction = "Actualizar"
+	m.SettingUpdating = "Actualizando…"
 	m.SettingAutoFetch = "Auto-Fetch"
 	m.SettingAutoFetchOff = "Desactivado"
 	m.SettingAutoFetchEvery = "Cada %dm"
@@ -2010,6 +2022,8 @@ func frMessages() I18n {
 	m.SettingAutoUpdate = "Mises à jour auto"
 	m.SettingCheckNow = "Vérifier"
 	m.SettingChecking = "Vérification…"
+	m.SettingUpdateAction = "Mettre à jour"
+	m.SettingUpdating = "Mise à jour…"
 	m.SettingAutoFetch = "Auto-Fetch"
 	m.SettingAutoFetchOff = "Désactivé"
 	m.SettingAutoFetchEvery = "Toutes les %dm"
@@ -2216,6 +2230,8 @@ func deMessages() I18n {
 	m.SettingAutoUpdate = "Automatische Updates"
 	m.SettingCheckNow = "Jetzt prüfen"
 	m.SettingChecking = "Prüfe…"
+	m.SettingUpdateAction = "Aktualisieren"
+	m.SettingUpdating = "Aktualisiere…"
 	m.SettingAutoFetch = "Auto-Fetch"
 	m.SettingAutoFetchOff = "Aus"
 	m.SettingAutoFetchEvery = "Alle %dm"

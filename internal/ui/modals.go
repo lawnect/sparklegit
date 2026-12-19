@@ -18,7 +18,6 @@ import (
 	"github.com/papership/sparklegit/internal/config"
 	"github.com/papership/sparklegit/internal/git"
 	"github.com/papership/sparklegit/internal/github"
-	"github.com/papership/sparklegit/internal/update"
 )
 
 type modalKind int
@@ -2295,48 +2294,6 @@ func (m *App) renderSettingsModal(innerW int) string {
 		action   string
 		indented bool
 	}
-	var updateRow settingRow
-	switch {
-	case m.updateInProgress:
-		updateRow = settingRow{
-			icon:    "⟳",
-			iconFg:  ColorYellow,
-			label:   m.tr.SettingUpdateBrewRunning,
-			labelFg: ColorYellow,
-		}
-	case m.updateCompleted:
-		ver := strings.TrimSpace(m.updatedVersion)
-		if ver == "" {
-			ver = strings.TrimSpace(m.latestVersion)
-		}
-		doneLbl := m.tr.SettingUpdateDoneNoVer
-		if ver != "" {
-			doneLbl = fmt.Sprintf(m.tr.SettingUpdateDone, ver)
-		}
-		updateRow = settingRow{
-			icon:    "↻",
-			iconFg:  ColorGreen,
-			label:   doneLbl,
-			labelFg: ColorGreen,
-		}
-	case m.brewInstall != update.BrewInstallNone:
-		updateRow = settingRow{
-			icon:    "↑",
-			iconFg:  ColorRed,
-			label:   fmt.Sprintf(m.tr.SettingUpdateBrew, m.latestVersion),
-			labelFg: ColorRed,
-		}
-	default:
-		updateRow = settingRow{
-			icon:    "↑",
-			iconFg:  ColorRed,
-			label:   fmt.Sprintf(m.tr.SettingUpdateAvail, m.latestVersion),
-			labelFg: ColorRed,
-			value:   m.tr.SettingUpdateOpen,
-			valFg:   ColorRed,
-		}
-	}
-
 	makeAutoFetchOptRow := func(mins int) settingRow {
 		lbl := m.tr.SettingAutoFetchOff
 		if mins > 0 {
@@ -2355,7 +2312,6 @@ func (m *App) renderSettingsModal(innerW int) string {
 	}
 
 	rowByID := map[settingsRowID]settingRow{
-		settingsRowUpdate:         updateRow,
 		settingsRowLayout:         {icon: "◫", label: m.tr.SettingLayout, value: layoutVal, valFg: ColorBlue},
 		settingsRowTheme:          {icon: "◐", label: m.tr.BtnTheme, value: m.theme.DisplayName + " ›", valFg: ColorTextMuted},
 		settingsRowTransparent:    {icon: "◌", label: m.tr.WelcomeTransparent, value: bgVal, valFg: bgColor},
@@ -2406,9 +2362,19 @@ func (m *App) renderSettingsModal(innerW int) string {
 		if r.id == settingsRowAutoUpdate {
 			btnTxt := "[" + m.tr.SettingCheckNow + "]"
 			btnFg := ColorBlue
-			if m.updateChecking {
+			switch {
+			case m.updateChecking:
 				btnTxt = "[" + m.tr.SettingChecking + "]"
 				btnFg = ColorYellow
+			case m.updateInProgress:
+				btnTxt = "[" + m.tr.SettingUpdating + "]"
+				btnFg = ColorYellow
+			case m.updateCompleted:
+				btnTxt = "[" + m.tr.BtnRestart + "]"
+				btnFg = ColorGreen
+			case m.hasPendingUpdate():
+				btnTxt = "[" + m.tr.SettingUpdateAction + "]"
+				btnFg = ColorRed
 			}
 			checkBtnSt = lipgloss.NewStyle().Background(ColorButtonBg).Foreground(btnFg).Bold(true).Render(btnTxt)
 			checkBtnW = lipgloss.Width(checkBtnSt)
@@ -2455,7 +2421,7 @@ func (m *App) renderSettingsModal(innerW int) string {
 					X1: btnX1,
 					X2: btnX2,
 					Y:  y,
-					ID: "settings:check_update_now",
+					ID: "settings:update_action",
 				})
 			}
 		}

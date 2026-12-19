@@ -1263,7 +1263,7 @@ func TestSettingsSubModalBackNavigation(t *testing.T) {
 		{4, ModalGitHubAuth},
 		{5, ModalAgentPicker},
 		{6, ModalQuickLaunch},
-		{11, ModalLicenses},
+		{10, ModalLicenses},
 	}
 
 	for _, sr := range subRows {
@@ -4010,15 +4010,30 @@ func TestWelcomeAndSettingsTelemetryOptOut(t *testing.T) {
 		t.Fatalf("expected Anonymous Usage Stats row in ModalSettings:\n%s", ansi.Strip(settingsView))
 	}
 
+	ids := app.settingsRowIDs()
+	telIdx := -1
+	for i, id := range ids {
+		if id == settingsRowTelemetry {
+			telIdx = i
+			break
+		}
+	}
+	if telIdx < 0 {
+		t.Fatalf("expected settingsRowTelemetry in settingsRowIDs(), got %v", ids)
+	}
+	if telIdx != len(ids)-1 {
+		t.Fatalf("expected telemetry row to be last in settingsRowIDs(), got idx=%d len=%d", telIdx, len(ids))
+	}
+	wantTelHitID := fmt.Sprintf("settings:item:%d", telIdx)
 	var telSettingHit *modalHit
 	for i := range app.modal.RelHits {
-		if app.modal.RelHits[i].ID == "settings:item:10" {
+		if app.modal.RelHits[i].ID == wantTelHitID {
 			telSettingHit = &app.modal.RelHits[i]
 			break
 		}
 	}
 	if telSettingHit == nil {
-		t.Fatalf("expected settings:item:10 hit in ModalSettings, got %+v", app.modal.RelHits)
+		t.Fatalf("expected %s hit in ModalSettings, got %+v", wantTelHitID, app.modal.RelHits)
 	}
 	app.Update(tea.MouseMsg{
 		X:      app.modal.ContentX + telSettingHit.X1 + 1,
@@ -4027,21 +4042,21 @@ func TestWelcomeAndSettingsTelemetryOptOut(t *testing.T) {
 		Button: tea.MouseButtonLeft,
 	})
 	if app.cfg.IsTelemetryEnabled() || app.analytics.Enabled() {
-		t.Fatalf("expected clicking settings:item:10 to disable telemetry")
+		t.Fatalf("expected clicking %s to disable telemetry", wantTelHitID)
 	}
 	assertNoMissingBg(t, "ModalSettingsTelemetryOFF", app.View())
 
 	// Keyboard Space toggles back ON
 	app.Update(tea.KeyMsg{Type: tea.KeySpace})
 	if !app.cfg.IsTelemetryEnabled() || !app.analytics.Enabled() {
-		t.Fatalf("expected Space key on settings row 10 to re-enable telemetry")
+		t.Fatalf("expected Space key on telemetry settings row to re-enable telemetry")
 	}
 
 	// Keyboard Enter toggles OFF, and Korean label renders cleanly
 	app.SetLanguage("ko")
 	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if app.cfg.IsTelemetryEnabled() || app.analytics.Enabled() {
-		t.Fatalf("expected Enter key on settings row 10 to disable telemetry")
+		t.Fatalf("expected Enter key on telemetry settings row to disable telemetry")
 	}
 	koSettings := app.View()
 	assertNoMissingBg(t, "ModalSettingsTelemetryKO", koSettings)
@@ -4239,7 +4254,7 @@ func TestLicensesModalFromSettings(t *testing.T) {
 	app.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
 	app.welcome.Active = false
 
-	// 1. Settings modal shows row 11 ("Open Source Licenses" / "View ▸") and opens ModalLicenses
+	// 1. Settings modal shows the Open Source Licenses row and opens ModalLicenses
 	app.openSettingsModal()
 	settingsView := app.View()
 	assertNoMissingBg(t, "ModalSettingsWithLicensesEN", settingsView)
@@ -4247,18 +4262,29 @@ func TestLicensesModalFromSettings(t *testing.T) {
 		t.Fatalf("expected Open Source Licenses row in ModalSettings:\n%s", ansi.Strip(settingsView))
 	}
 
+	licRowIdx := -1
+	for i, id := range app.settingsRowIDs() {
+		if id == settingsRowLicenses {
+			licRowIdx = i
+			break
+		}
+	}
+	if licRowIdx < 0 {
+		t.Fatalf("expected settingsRowLicenses in settingsRowIDs()")
+	}
+	licHitID := fmt.Sprintf("settings:item:%d", licRowIdx)
 	var licHit *modalHit
 	for i := range app.modal.RelHits {
-		if app.modal.RelHits[i].ID == "settings:item:11" {
+		if app.modal.RelHits[i].ID == licHitID {
 			licHit = &app.modal.RelHits[i]
 			break
 		}
 	}
 	if licHit == nil {
-		t.Fatalf("expected settings:item:11 hit in ModalSettings, got %+v", app.modal.RelHits)
+		t.Fatalf("expected %s hit in ModalSettings, got %+v", licHitID, app.modal.RelHits)
 	}
 
-	// Clicking row 11 opens ModalLicenses with ReturnToSettings
+	// Clicking the licenses row opens ModalLicenses with ReturnToSettings
 	app.Update(tea.MouseMsg{
 		X:      app.modal.ContentX + licHit.X1 + 1,
 		Y:      app.modal.ContentY + licHit.Y,
@@ -4266,7 +4292,7 @@ func TestLicensesModalFromSettings(t *testing.T) {
 		Button: tea.MouseButtonLeft,
 	})
 	if app.modal.Kind != ModalLicenses || !app.modal.ReturnToSettings {
-		t.Fatalf("expected clicking settings:item:11 to open ModalLicenses with ReturnToSettings=true, got kind=%v return=%v", app.modal.Kind, app.modal.ReturnToSettings)
+		t.Fatalf("expected clicking %s to open ModalLicenses with ReturnToSettings=true, got kind=%v return=%v", licHitID, app.modal.Kind, app.modal.ReturnToSettings)
 	}
 
 	licView := app.View()
@@ -4297,7 +4323,17 @@ func TestLicensesModalFromSettings(t *testing.T) {
 	if !strings.Contains(koSettings, "오픈소스 라이선스") || !strings.Contains(koSettings, "보기 ▸") {
 		t.Fatalf("expected Korean Open Source Licenses row in ModalSettings:\n%s", koSettings)
 	}
-	app.activateSettingsRow(11)
+	koLicIdx := -1
+	for i, id := range app.settingsRowIDs() {
+		if id == settingsRowLicenses {
+			koLicIdx = i
+			break
+		}
+	}
+	if koLicIdx < 0 {
+		t.Fatalf("expected settingsRowLicenses in settingsRowIDs()")
+	}
+	app.activateSettingsRow(koLicIdx)
 	koLicView := app.View()
 	assertNoMissingBg(t, "ModalLicensesKO", koLicView)
 	if !strings.Contains(ansi.Strip(koLicView), "오픈소스 라이선스") {
@@ -4342,13 +4378,13 @@ func TestLicensesModalFromSettings(t *testing.T) {
 
 	// 5. Enter and top-right close button also close cleanly
 	app.openSettingsModal()
-	app.activateSettingsRow(11)
+	app.activateSettingsRow(koLicIdx)
 	_ = app.View()
 	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if app.modal.Kind != ModalSettings {
 		t.Fatalf("expected Enter from ModalLicenses to return to ModalSettings, got %v", app.modal.Kind)
 	}
-	app.activateSettingsRow(11)
+	app.activateSettingsRow(koLicIdx)
 	_ = app.View()
 	var closeHit *modalHit
 	for i := range app.modal.RelHits {
@@ -4624,16 +4660,27 @@ func TestStandaloneAppFontSettingInSettingsModal(t *testing.T) {
 		t.Fatalf("expected Korean 글꼴 row in ModalSettings:\n%s", koPlain)
 	}
 
-	// Click settings:item:11 (Font row) -> opens ModalAppFont
+	// Click the Font row -> opens ModalAppFont
+	fontRowIdx := -1
+	for i, id := range app.settingsRowIDs() {
+		if id == settingsRowAppFont {
+			fontRowIdx = i
+			break
+		}
+	}
+	if fontRowIdx < 0 {
+		t.Fatalf("expected settingsRowAppFont in settingsRowIDs()")
+	}
+	fontHitID := fmt.Sprintf("settings:item:%d", fontRowIdx)
 	var fontHit *modalHit
 	for i := range app.modal.RelHits {
-		if app.modal.RelHits[i].ID == "settings:item:11" {
+		if app.modal.RelHits[i].ID == fontHitID {
 			fontHit = &app.modal.RelHits[i]
 			break
 		}
 	}
 	if fontHit == nil {
-		t.Fatalf("expected settings:item:11 hit for Font row, got %+v", app.modal.RelHits)
+		t.Fatalf("expected %s hit for Font row, got %+v", fontHitID, app.modal.RelHits)
 	}
 	app.Update(tea.MouseMsg{
 		X:      app.modal.ContentX + fontHit.X1 + 1,
@@ -4686,10 +4733,20 @@ func TestStandaloneAppFontSettingInSettingsModal(t *testing.T) {
 		t.Fatalf("expected Settings Font row to display %q:\n%s", "D2Coding ▸", updatedSettings)
 	}
 
-	// Open Source Licenses remains accessible at row 12 when standalone Font row is present
-	app.activateSettingsRow(12)
+	// Open Source Licenses remains accessible when standalone Font row is present
+	licIdx := -1
+	for i, id := range app.settingsRowIDs() {
+		if id == settingsRowLicenses {
+			licIdx = i
+			break
+		}
+	}
+	if licIdx < 0 {
+		t.Fatalf("expected settingsRowLicenses in standalone settingsRowIDs()")
+	}
+	app.activateSettingsRow(licIdx)
 	if app.modal.Kind != ModalLicenses || !app.modal.ReturnToSettings {
-		t.Fatalf("expected row 12 in standalone Settings to open ModalLicenses, got kind=%v return=%v", app.modal.Kind, app.modal.ReturnToSettings)
+		t.Fatalf("expected licenses row in standalone Settings to open ModalLicenses, got kind=%v return=%v", app.modal.Kind, app.modal.ReturnToSettings)
 	}
 
 	// 3. SPARKLEGIT_APP_FONT="D2Coding" initializes cleanly and displays "D2Coding ▸".
@@ -5373,14 +5430,14 @@ func TestUpdateBadgeAndSettingsAutoUpdateToggle(t *testing.T) {
 	settingsViewEN := app.View()
 	assertNoMissingBg(t, "ModalSettingsWithUpdateEN", settingsViewEN)
 	settingsPlainEN := ansi.Strip(settingsViewEN)
-	if !strings.Contains(settingsPlainEN, "Update available: v0.0.9") {
-		t.Fatalf("expected update item in ModalSettings:\n%s", settingsPlainEN)
+	if !strings.Contains(settingsPlainEN, "Auto-check Updates") || !strings.Contains(settingsPlainEN, "[Update] ■") {
+		t.Fatalf("expected Auto-check Updates row with [Update] ■ button in ModalSettings:\n%s", settingsPlainEN)
 	}
-	if !strings.Contains(settingsPlainEN, "Auto-check Updates") {
-		t.Fatalf("expected Auto-check Updates row in ModalSettings:\n%s", settingsPlainEN)
+	if got := app.settingsRowIDs()[0]; got != settingsRowLayout {
+		t.Fatalf("expected first settings row to remain layout without a top update row, got %v", got)
 	}
 
-	// 3. Click Auto-check Updates row -> disables config, hides N badge and update item immediately.
+	// 3. Click Auto-check Updates row -> disables config and hides N badge immediately, while Update stays available.
 	ids := app.settingsRowIDs()
 	autoIdx := -1
 	for i, id := range ids {
@@ -5421,8 +5478,8 @@ func TestUpdateBadgeAndSettingsAutoUpdateToggle(t *testing.T) {
 	if strings.Contains(afterDisableLines[1], "Settings N") {
 		t.Fatalf("expected N badge removed from toolbar immediately, got %q", afterDisableLines[1])
 	}
-	if strings.Contains(ansi.Strip(afterDisableView), "Update available: v0.0.9") {
-		t.Fatalf("expected update item hidden after disabling AutoUpdateCheck:\n%s", ansi.Strip(afterDisableView))
+	if !strings.Contains(ansi.Strip(afterDisableView), "[Update] □") {
+		t.Fatalf("expected [Update] □ action to remain available after disabling AutoUpdateCheck:\n%s", ansi.Strip(afterDisableView))
 	}
 
 	// 4. Re-enabling Auto-check Updates restores N badge immediately and dispatches checkUpdateCmd.
@@ -5488,6 +5545,8 @@ func TestSettingsCheckUpdateNowButton(t *testing.T) {
 		tr := GetI18n(lang)
 		if strings.TrimSpace(tr.SettingCheckNow) == "" ||
 			strings.TrimSpace(tr.SettingChecking) == "" ||
+			strings.TrimSpace(tr.SettingUpdateAction) == "" ||
+			strings.TrimSpace(tr.SettingUpdating) == "" ||
 			strings.TrimSpace(tr.StatusUpToDate) == "" ||
 			strings.TrimSpace(tr.StatusUpdateCheckFailed) == "" {
 			t.Fatalf("lang %q missing manual update check i18n strings", lang)
@@ -5553,7 +5612,7 @@ func TestSettingsCheckUpdateNowButton(t *testing.T) {
 		for i := range app.modal.RelHits {
 			h := &app.modal.RelHits[i]
 			switch h.ID {
-			case "settings:check_update_now":
+			case "settings:update_action":
 				checkHit = h
 			case wantRowID:
 				rowHit = h
@@ -5564,10 +5623,10 @@ func TestSettingsCheckUpdateNowButton(t *testing.T) {
 
 	checkHit, rowHit, _ := findHits()
 	if checkHit == nil || rowHit == nil {
-		t.Fatalf("expected both settings:check_update_now and row hit, got check=%v row=%v", checkHit, rowHit)
+		t.Fatalf("expected both settings:update_action and row hit, got check=%v row=%v", checkHit, rowHit)
 	}
 	if checkHit.Y != rowHit.Y {
-		t.Fatalf("expected settings:check_update_now Y=%d to equal settingsRowAutoUpdate Y=%d", checkHit.Y, rowHit.Y)
+		t.Fatalf("expected settings:update_action Y=%d to equal settingsRowAutoUpdate Y=%d", checkHit.Y, rowHit.Y)
 	}
 	// Verify Check Now hit-box is to the left of the checkbox on that modal line.
 	lines := strings.Split(koPlain, "\n")
@@ -5645,7 +5704,7 @@ func TestSettingsCheckUpdateNowButton(t *testing.T) {
 		t.Fatalf("expected no update badge when already up to date")
 	}
 
-	// 3. Switch to English: verify "[Check Now] ■" and up-to-date EN status, then newer release triggers N badge + update row.
+	// 3. Switch to English: verify "[Check Now] ■" and up-to-date EN status.
 	app.SetLanguage("en")
 	enView := app.View()
 	assertNoMissingBg(t, "ModalSettingsCheckNowEN", enView)
@@ -5664,7 +5723,26 @@ func TestSettingsCheckUpdateNowButton(t *testing.T) {
 		t.Fatalf("expected English up-to-date statusMsg, got %q", app.statusMsg)
 	}
 
-	// Newer version returned -> shows N badge + update row in ModalSettings.
+	// 4. Error during manual check clears updateChecking and sets StatusUpdateCheckFailed.
+	mockErr = fmt.Errorf("network down")
+	_ = app.View()
+	checkHit, _, _ = findHits()
+	_, errCmd := app.Update(tea.MouseMsg{
+		X:      app.modal.ContentX + checkHit.X1 + 1,
+		Y:      app.modal.ContentY + checkHit.Y,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	app.Update(errCmd())
+	if app.updateChecking {
+		t.Fatalf("expected updateChecking=false after error")
+	}
+	if app.statusErr != app.tr.StatusUpdateCheckFailed {
+		t.Fatalf("expected statusErr=%q, got %q", app.tr.StatusUpdateCheckFailed, app.statusErr)
+	}
+
+	// 5. Clear error and return a newer release -> N badge + button changes to [Update] ■.
+	mockErr = nil
 	mockTag = "v9.9.9"
 	_ = app.View()
 	checkHit, _, _ = findHits()
@@ -5688,26 +5766,13 @@ func TestSettingsCheckUpdateNowButton(t *testing.T) {
 	newerView := app.View()
 	assertNoMissingBg(t, "ModalSettingsCheckNowNewerEN", newerView)
 	newerPlain := ansi.Strip(newerView)
-	if !strings.Contains(newerPlain, "Update available: v9.9.9") || !strings.Contains(newerPlain, "⚙ Settings N") {
-		t.Fatalf("expected N badge and update row after manual check found v9.9.9:\n%s", newerPlain)
+	if !strings.Contains(newerPlain, "[Update] ■") || !strings.Contains(newerPlain, "⚙ Settings N") {
+		t.Fatalf("expected N badge and [Update] button after manual check found v9.9.9:\n%s", newerPlain)
 	}
-
-	// 4. Error during manual check clears updateChecking and sets StatusUpdateCheckFailed.
-	mockErr = fmt.Errorf("network down")
-	_ = app.View()
-	checkHit, _, _ = findHits()
-	_, errCmd := app.Update(tea.MouseMsg{
-		X:      app.modal.ContentX + checkHit.X1 + 1,
-		Y:      app.modal.ContentY + checkHit.Y,
-		Action: tea.MouseActionPress,
-		Button: tea.MouseButtonLeft,
-	})
-	app.Update(errCmd())
-	if app.updateChecking {
-		t.Fatalf("expected updateChecking=false after error")
-	}
-	if app.statusErr != app.tr.StatusUpdateCheckFailed {
-		t.Fatalf("expected statusErr=%q, got %q", app.tr.StatusUpdateCheckFailed, app.statusErr)
+	app.SetLanguage("ko")
+	koNewerPlain := ansi.Strip(app.View())
+	if !strings.Contains(koNewerPlain, "[업데이트] ■") {
+		t.Fatalf("expected Korean '[업데이트] ■' button after manual check found v9.9.9:\n%s", koNewerPlain)
 	}
 }
 

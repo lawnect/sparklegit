@@ -1238,7 +1238,6 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.manual || m.cfg.IsAutoUpdateCheckEnabled() {
-			wasUpdateShown := m.isSettingsUpdateRowVisible()
 			if msg.result.Available && msg.result.LatestVersion != "" {
 				m.updateAvailable = true
 				m.latestVersion = msg.result.LatestVersion
@@ -1260,14 +1259,6 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			m.toolbar.ShowUpdateBadge = m.shouldShowUpdateBadge()
-			nowUpdateShown := m.isSettingsUpdateRowVisible()
-			if m.modal.Kind == ModalSettings && wasUpdateShown != nowUpdateShown {
-				if !nowUpdateShown && m.modal.SettingsCursor > 0 {
-					m.modal.SettingsCursor--
-				} else if nowUpdateShown {
-					m.modal.SettingsCursor++
-				}
-			}
 		}
 		return m, nil
 
@@ -5927,8 +5918,8 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 			models = []string{ai.ModelDefault}
 		}
 		return m.applyModelPicker(models[clamp(m.modal.ModelCursor, 0, len(models)-1)])
-	case "settings:check_update_now":
-		return m.checkUpdateNowCmd()
+	case "settings:update_action":
+		return m.activateAutoUpdateAction()
 	case "font:reset":
 		m.modal.FontNameInput.SetValue("")
 		m.modal.FontSizeInput.SetValue("13.5")
@@ -8118,7 +8109,6 @@ func (m *App) runToolbarAction(id string) tea.Cmd {
 type settingsRowID string
 
 const (
-	settingsRowUpdate         settingsRowID = "update"
 	settingsRowLayout         settingsRowID = "layout"
 	settingsRowTheme          settingsRowID = "theme"
 	settingsRowTransparent    settingsRowID = "transparent"
@@ -8266,16 +8256,8 @@ func writeAppFontFileAtomic(targetPath, fontName string, fontSize float64) error
 	return nil
 }
 
-func (m *App) isSettingsUpdateRowVisible() bool {
-	return m.shouldShowUpdateBadge() || m.updateInProgress || m.updateCompleted
-}
-
 func (m *App) settingsRowIDs() []settingsRowID {
-	var ids []settingsRowID
-	if m.isSettingsUpdateRowVisible() {
-		ids = append(ids, settingsRowUpdate)
-	}
-	ids = append(ids,
+	ids := []settingsRowID{
 		settingsRowLayout,
 		settingsRowTheme,
 		settingsRowTransparent,
@@ -8286,8 +8268,7 @@ func (m *App) settingsRowIDs() []settingsRowID {
 		settingsRowRestoreSession,
 		settingsRowCompactTags,
 		settingsRowWordWrap,
-		settingsRowTelemetry,
-	)
+	}
 	if m.isStandaloneApp() {
 		ids = append(ids, settingsRowAppFont)
 	}
@@ -8301,6 +8282,7 @@ func (m *App) settingsRowIDs() []settingsRowID {
 			settingsRowAutoFetchOpt30,
 		)
 	}
+	ids = append(ids, settingsRowTelemetry)
 	return ids
 }
 
@@ -8329,25 +8311,6 @@ func (m *App) activateSettingsRow(idx int) tea.Cmd {
 		return nil
 	}
 	switch ids[idx] {
-	case settingsRowUpdate:
-		if m.updateInProgress {
-			return nil
-		}
-		if m.updateCompleted {
-			return m.requestRestartCmd()
-		}
-		if m.brewInstall != update.BrewInstallNone {
-			m.updateInProgress = true
-			m.statusErr = ""
-			m.statusMsg = m.tr.StatusUpdatingBrew
-			return m.runBrewUpgradeCmd()
-		}
-		releaseURL := strings.TrimSpace(m.latestReleaseURL)
-		if releaseURL == "" {
-			releaseURL = update.DefaultReleasesHTMLURL
-		}
-		m.openExternalURL(releaseURL)
-		return nil
 	case settingsRowLayout:
 		m.toggleLayoutMode(true)
 	case settingsRowTheme:
@@ -8490,6 +8453,34 @@ func (m *App) shouldShowUpdateBadge() bool {
 	return m.cfg.IsAutoUpdateCheckEnabled() && m.updateAvailable && m.latestVersion != ""
 }
 
+func (m *App) hasPendingUpdate() bool {
+	return m.updateAvailable && strings.TrimSpace(m.latestVersion) != ""
+}
+
+func (m *App) activateAutoUpdateAction() tea.Cmd {
+	if m.updateChecking || m.updateInProgress {
+		return nil
+	}
+	if m.updateCompleted {
+		return m.requestRestartCmd()
+	}
+	if !m.hasPendingUpdate() {
+		return m.checkUpdateNowCmd()
+	}
+	if m.brewInstall != update.BrewInstallNone {
+		m.updateInProgress = true
+		m.statusErr = ""
+		m.statusMsg = m.tr.StatusUpdatingBrew
+		return m.runBrewUpgradeCmd()
+	}
+	releaseURL := strings.TrimSpace(m.latestReleaseURL)
+	if releaseURL == "" {
+		releaseURL = update.DefaultReleasesHTMLURL
+	}
+	m.openExternalURL(releaseURL)
+	return nil
+}
+
 func (m *App) runUpdateCheckCmd(manual bool) tea.Cmd {
 	if testing.Testing() && update.LatestReleaseURL == update.DefaultLatestReleaseAPIURL {
 		return nil
@@ -8519,21 +8510,12 @@ func (m *App) checkUpdateNowCmd() tea.Cmd {
 }
 
 func (m *App) toggleAutoUpdateCheck() tea.Cmd {
-	wasUpdateShown := m.isSettingsUpdateRowVisible()
 	next := !m.cfg.IsAutoUpdateCheckEnabled()
 	if m.cfg != nil {
 		m.cfg.SetAutoUpdateCheck(next)
 		m.saveConfig()
 	}
-	nowUpdateShown := m.isSettingsUpdateRowVisible()
 	m.toolbar.ShowUpdateBadge = m.shouldShowUpdateBadge() && !m.updateCompleted
-	if m.modal.Kind == ModalSettings && wasUpdateShown != nowUpdateShown {
-		if !nowUpdateShown && m.modal.SettingsCursor > 0 {
-			m.modal.SettingsCursor--
-		} else if nowUpdateShown {
-			m.modal.SettingsCursor++
-		}
-	}
 	if m.lang == "ko" {
 		if next {
 			m.statusMsg = "자동 업데이트 확인이 켜졌습니다"

@@ -487,7 +487,6 @@ func TestAutoFetchOnRepoOpenAndStartupInit(t *testing.T) {
 	}
 }
 
-
 func TestBrewAutoUpdateAndStatusBarRestartChip(t *testing.T) {
 	prevProfile := lipgloss.ColorProfile()
 	lipgloss.SetColorProfile(termenv.TrueColor)
@@ -523,19 +522,28 @@ func TestBrewAutoUpdateAndStatusBarRestartChip(t *testing.T) {
 	koView := app.View()
 	assertNoMissingBg(t, "ModalSettingsBrewUpdateKO", koView)
 	koPlain := ansi.Strip(koView)
-	if !strings.Contains(koPlain, "새 버전 v0.9.0 업데이트 (Homebrew)") {
-		t.Fatalf("expected Korean Homebrew update row in ModalSettings:\n%s", koPlain)
+	if !strings.Contains(koPlain, "[업데이트] ■") {
+		t.Fatalf("expected Korean '[업데이트] ■' button in Auto-check Updates row:\n%s", koPlain)
+	}
+	if strings.Contains(koPlain, "새 버전 v0.9.0 업데이트 (Homebrew)") {
+		t.Fatalf("did not expect separate update row at top of ModalSettings:\n%s", koPlain)
+	}
+	if got := app.settingsRowIDs()[0]; got != settingsRowLayout {
+		t.Fatalf("expected first settings row to remain layout, got %v", got)
 	}
 
 	app.SetLanguage("en")
 	enView := app.View()
 	assertNoMissingBg(t, "ModalSettingsBrewUpdateEN", enView)
 	enPlain := ansi.Strip(enView)
-	if !strings.Contains(enPlain, "Update to v0.9.0 (Homebrew)") {
-		t.Fatalf("expected English Homebrew update row in ModalSettings:\n%s", enPlain)
+	if !strings.Contains(enPlain, "[Update] ■") {
+		t.Fatalf("expected English '[Update] ■' button in Auto-check Updates row:\n%s", enPlain)
+	}
+	if strings.Contains(enPlain, "Update to v0.9.0 (Homebrew)") {
+		t.Fatalf("did not expect separate update row at top of ModalSettings:\n%s", enPlain)
 	}
 
-	// 2. Activating settingsRowUpdate starts brew upgrade and prevents duplicate activation while in progress.
+	// 2. Clicking the Update action starts brew upgrade and prevents duplicate activation while in progress.
 	upgradeCalls := 0
 	var gotKind update.BrewInstallKind
 	app.brewUpgradeHook = func(_ context.Context, kind update.BrewInstallKind) (string, error) {
@@ -543,27 +551,46 @@ func TestBrewAutoUpdateAndStatusBarRestartChip(t *testing.T) {
 		gotKind = kind
 		return "brew upgrade output", nil
 	}
+	clickUpdateAction := func() tea.Cmd {
+		t.Helper()
+		_ = app.View()
+		for i := range app.modal.RelHits {
+			h := app.modal.RelHits[i]
+			if h.ID != "settings:update_action" {
+				continue
+			}
+			_, cmd := app.Update(tea.MouseMsg{
+				X:      app.modal.ContentX + h.X1 + 1,
+				Y:      app.modal.ContentY + h.Y,
+				Action: tea.MouseActionPress,
+				Button: tea.MouseButtonLeft,
+			})
+			return cmd
+		}
+		t.Fatalf("expected settings:update_action hit in ModalSettings, got %+v", app.modal.RelHits)
+		return nil
+	}
 
-	_, upgradeCmd := app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	upgradeCmd := clickUpdateAction()
 	if upgradeCmd == nil {
-		t.Fatalf("expected non-nil upgradeCmd when activating Homebrew update row")
+		t.Fatalf("expected non-nil upgradeCmd when activating Homebrew update action")
 	}
 	if !app.updateInProgress {
-		t.Fatalf("expected updateInProgress=true immediately after activating Homebrew update row")
+		t.Fatalf("expected updateInProgress=true immediately after activating Homebrew update action")
 	}
 	inProgPlainEN := ansi.Strip(app.View())
-	if !strings.Contains(inProgPlainEN, "⟳") || !strings.Contains(inProgPlainEN, "Updating via Homebrew...") {
-		t.Fatalf("expected in-progress Homebrew text in EN ModalSettings:\n%s", inProgPlainEN)
+	if !strings.Contains(inProgPlainEN, "[Updating…] ■") {
+		t.Fatalf("expected in-progress button '[Updating…] ■' in EN ModalSettings:\n%s", inProgPlainEN)
 	}
 	app.SetLanguage("ko")
 	inProgPlainKO := ansi.Strip(app.View())
-	if !strings.Contains(inProgPlainKO, "Homebrew 업데이트 중...") {
-		t.Fatalf("expected in-progress Homebrew text in KO ModalSettings:\n%s", inProgPlainKO)
+	if !strings.Contains(inProgPlainKO, "[업데이트 중…] ■") {
+		t.Fatalf("expected in-progress button '[업데이트 중…] ■' in KO ModalSettings:\n%s", inProgPlainKO)
 	}
 	app.SetLanguage("en")
 
 	// Duplicate activation while updateInProgress must be a no-op.
-	if dupCmd := app.activateSettingsRow(0); dupCmd != nil {
+	if dupCmd := app.activateAutoUpdateAction(); dupCmd != nil {
 		t.Fatalf("expected nil cmd on duplicate activation while updateInProgress")
 	}
 
@@ -583,9 +610,9 @@ func TestBrewAutoUpdateAndStatusBarRestartChip(t *testing.T) {
 		t.Fatalf("unexpected ErrorBody: %q", app.modal.ErrorBody)
 	}
 
-	// 4. Re-run upgrade and complete successfully -> hides N badge, updates Settings row, renders Restart chip.
+	// 4. Re-run upgrade and complete successfully -> hides N badge, button becomes Restart, renders Restart chip.
 	app.openSettingsModal()
-	_, upgradeCmd = app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	upgradeCmd = clickUpdateAction()
 	if upgradeCmd == nil {
 		t.Fatalf("expected non-nil upgradeCmd")
 	}
@@ -606,13 +633,13 @@ func TestBrewAutoUpdateAndStatusBarRestartChip(t *testing.T) {
 	}
 
 	doneModalEN := ansi.Strip(app.View())
-	if !strings.Contains(doneModalEN, "Updated to v0.9.0 · Restart") {
-		t.Fatalf("expected 'Updated to v0.9.0 · Restart' in ModalSettings:\n%s", doneModalEN)
+	if !strings.Contains(doneModalEN, "[Restart] ■") {
+		t.Fatalf("expected '[Restart] ■' button in ModalSettings after update:\n%s", doneModalEN)
 	}
 	app.SetLanguage("ko")
 	doneModalKO := ansi.Strip(app.View())
-	if !strings.Contains(doneModalKO, "v0.9.0 업데이트 완료 · 다시 시작") {
-		t.Fatalf("expected 'v0.9.0 업데이트 완료 · 다시 시작' in KO ModalSettings:\n%s", doneModalKO)
+	if !strings.Contains(doneModalKO, "[다시 시작] ■") {
+		t.Fatalf("expected '[다시 시작] ■' button in KO ModalSettings after update:\n%s", doneModalKO)
 	}
 	app.SetLanguage("en")
 
@@ -708,6 +735,8 @@ func TestBrewAndRestartI18nCatalogs(t *testing.T) {
 	for _, lang := range langs {
 		tr := GetI18n(lang)
 		fields := map[string]string{
+			"SettingUpdateAction":       tr.SettingUpdateAction,
+			"SettingUpdating":           tr.SettingUpdating,
 			"SettingUpdateBrew":         tr.SettingUpdateBrew,
 			"SettingUpdateBrewRunning":  tr.SettingUpdateBrewRunning,
 			"SettingUpdateDone":         tr.SettingUpdateDone,
