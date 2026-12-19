@@ -17,10 +17,19 @@
   <img src="https://img.shields.io/badge/Zero%20CGo-Pure%20Go-06b6d4?style=flat-square" alt="Zero CGo" />
 </p>
 
+</div>
+
+**Tired of bouncing between a Git GUI, browser tabs, and CLI tools just to review a change, commit it, and manage an issue?** SparkleGit puts your Git history, diffs, GitHub issues/PRs, and AI assistant in one fast terminal window — and the assistant already sees what you are looking at.
+
+- **See your history clearly:** an O(1)-cached commit graph, multi-branch history, and a side-by-side diff viewer that stays smooth even with 20,000+ commits.
+- **Finish the whole workflow in one place:** stage and commit changes, create branches, fetch/pull/push, browse files with 250+ language syntax highlighting, and manage GitHub issues and pull requests with planning statuses and inline image previews.
+- **Ask an AI agent in context:** stream answers from Claude Code, Codex, Antigravity, or OpenCode with live screen and file context plus safe batch approval.
+- **Make it yours:** 101 built-in themes, 39 languages, transparent background, and full mouse + keyboard control — as a CLI (`skg`) or a signed macOS app.
+
 <br />
 
-<img src="docs/screenshots/hero-dark.png" alt="SparkleGit Main Workspace" width="100%" />
-
+<div align="center">
+  <img src="docs/screenshots/hero-dark.png" alt="SparkleGit Main Workspace" width="100%" />
 </div>
 
 ---

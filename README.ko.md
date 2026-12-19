@@ -17,10 +17,19 @@
   <img src="https://img.shields.io/badge/Zero%20CGo-Pure%20Go-06b6d4?style=flat-square" alt="Zero CGo" />
 </p>
 
+</div>
+
+**변경 사항을 확인하고 커밋한 뒤 이슈까지 정리하려고 Git GUI, 브라우저 탭, CLI 도구를 번갈아 오가느라 지치셨나요?** SparkleGit은 Git 기록과 Diff, GitHub 이슈/PR, AI 어시스턴트를 하나의 빠른 터미널 창에 모아줍니다 — 어시스턴트는 지금 보고 있는 화면을 그대로 이해합니다.
+
+- **커밋 기록을 한눈에:** 20,000개 이상의 커밋에서도 끊김 없는 O(1) 캐시 커밋 그래프와 멀티 브랜치 히스토리, 나란히 보는 Side-by-Side Diff 뷰어.
+- **앱 전환 없이 작업을 끝까지:** 스테이지·커밋, 브랜치 생성, Fetch/Pull/Push, 250개 이상 언어 구문 강조와 함께 GitHub 이슈·PR을 상태(Planning Status) 전환·인라인 이미지 미리보기까지 한 곳에서 처리.
+- **맥락을 아는 AI에게 바로 질문:** Claude Code, Codex, Antigravity, OpenCode의 실시간 응답을 현재 화면·파일 컨텍스트와 안전한 일괄 승인 모드로 사용.
+- **내 방식대로:** 101종 테마, 39개 언어, 투명 배경, 완전한 마우스 + 키보드 조작 — CLI(`skg`) 또는 서명된 macOS 앱으로.
+
 <br />
 
-<img src="docs/screenshots/hero-dark.png" alt="SparkleGit 메인 작업 공간" width="100%" />
-
+<div align="center">
+  <img src="docs/screenshots/hero-dark.png" alt="SparkleGit 메인 작업 공간" width="100%" />
 </div>
 
 ---
