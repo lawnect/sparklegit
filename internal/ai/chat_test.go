@@ -1422,3 +1422,52 @@ func TestBuildChatPromptIncludesAppGuide(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenCodeErrorEventParsing(t *testing.T) {
+	st := &streamState{}
+	parseStreamLine("opencode", st, `{"type":"error","sessionID":"ses_1","error":{"type":"provider.chatgpt-limit","message":"ChatGPT usage limit reached.","status":200,"response":{"body":"{\"error\":{\"message\":\"nested limit\"}}"}}}`)
+	if st.lastError != "ChatGPT usage limit reached." {
+		t.Fatalf("lastError = %q, want ChatGPT usage limit reached.", st.lastError)
+	}
+}
+
+func TestOpenCodeErrorDetailSurfaced(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script mock requires POSIX sh")
+	}
+	binDir := t.TempDir()
+	script := `#!/bin/sh
+cat <<'JSON'
+{"type":"step_start","sessionID":"ses_err","part":{"type":"step-start"}}
+{"type":"error","sessionID":"ses_err","error":{"type":"provider.chatgpt-limit","message":"ChatGPT usage limit reached. Check ChatGPT Settings.","status":200}}
+JSON
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile(opencode) error: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	repoDir := t.TempDir()
+	history := []ChatMessage{{Role: "user", Content: "hi"}}
+
+	if _, err := SendChat(context.Background(), ChatContext{AgentSetting: "opencode", RepoPath: repoDir}, history); err == nil || !strings.Contains(err.Error(), "ChatGPT usage limit reached.") {
+		t.Fatalf("SendChat() error = %v, want OpenCode JSON error detail", err)
+	}
+
+	var events []ChatStreamEvent
+	_, err := SendChatStream(context.Background(), "opencode", "", ChatContext{RepoPath: repoDir}, history, func(ev ChatStreamEvent) {
+		events = append(events, ev)
+	})
+	if err == nil || !strings.Contains(err.Error(), "ChatGPT usage limit reached.") {
+		t.Fatalf("SendChatStream() error = %v, want OpenCode JSON error detail", err)
+	}
+	doneWithErr := false
+	for _, ev := range events {
+		if ev.Done && ev.Err != nil && strings.Contains(ev.Err.Error(), "ChatGPT usage limit reached.") {
+			doneWithErr = true
+		}
+	}
+	if !doneWithErr {
+		t.Fatalf("expected Done event with error detail, got %+v", events)
+	}
+}

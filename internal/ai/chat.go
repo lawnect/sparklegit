@@ -491,6 +491,7 @@ type streamState struct {
 	lastSnapshot         string
 	finalResultText      string
 	sessionID            string
+	lastError            string
 	hasDeltaStream       bool
 	emittedAnyText       bool
 	sawJSON              bool
@@ -576,13 +577,23 @@ func runChatStream(ctx context.Context, agentID, binary string, args []string, r
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			return state.finalText(), state.sessionID, state.emittedAnyText, fmt.Errorf("%s timed out after %s", agentID, defaultChatTimeout)
 		}
+		var details []string
+		if detail := strings.TrimSpace(state.lastError); detail != "" {
+			details = append(details, detail)
+		}
 		if detail := strings.TrimSpace(stderrBuf.String()); detail != "" {
-			return state.finalText(), state.sessionID, state.emittedAnyText, fmt.Errorf("%s failed: %w: %s", agentID, waitErr, detail)
+			details = append(details, detail)
+		}
+		if len(details) > 0 {
+			return state.finalText(), state.sessionID, state.emittedAnyText, fmt.Errorf("%s failed: %w: %s", agentID, waitErr, strings.Join(details, "\n"))
 		}
 		return state.finalText(), state.sessionID, state.emittedAnyText, fmt.Errorf("%s failed: %w", agentID, waitErr)
 	}
 	if scanErr != nil {
 		return state.finalText(), state.sessionID, state.emittedAnyText, fmt.Errorf("%s stream read failed: %w", agentID, scanErr)
+	}
+	if detail := strings.TrimSpace(state.lastError); detail != "" && state.accumulated.Len() == 0 {
+		return state.finalText(), state.sessionID, state.emittedAnyText, fmt.Errorf("%s failed: %s", agentID, detail)
 	}
 
 	return state.finalText(), state.sessionID, state.emittedAnyText, nil
@@ -1254,6 +1265,12 @@ func parseOpenCodeStreamObj(state *streamState, obj map[string]any) []ChatStream
 		events = append(events, ChatStreamEvent{SessionID: state.sessionID})
 	}
 
+	if eventType == "error" {
+		if detail := extractOpenCodeError(obj); detail != "" {
+			state.lastError = detail
+		}
+		return events
+	}
 	if eventType == "reasoning" || eventType == "thinking" {
 		return events
 	}
@@ -1329,6 +1346,69 @@ func parseOpenCodeStreamObj(state *streamState, obj map[string]any) []ChatStream
 	return events
 }
 
+func extractOpenCodeError(obj map[string]any) string {
+	raw, ok := obj["error"]
+	if !ok || raw == nil {
+		raw, ok = obj["message"]
+		if !ok {
+			return ""
+		}
+	}
+	if s, ok := raw.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	errObj, ok := raw.(map[string]any)
+	if !ok {
+		return ""
+	}
+	if msg := extractStringField(errObj, "message", "msg"); msg != "" {
+		return strings.TrimSpace(msg)
+	}
+	if data, ok := errObj["data"].(map[string]any); ok {
+		if msg := extractStringField(data, "message", "msg"); msg != "" {
+			return strings.TrimSpace(msg)
+		}
+	}
+	if resp, ok := errObj["response"].(map[string]any); ok {
+		if body := extractStringField(resp, "body"); body != "" {
+			var bodyObj map[string]any
+			if json.Unmarshal([]byte(body), &bodyObj) == nil {
+				if inner, ok := bodyObj["error"].(map[string]any); ok {
+					if msg := extractStringField(inner, "message", "code"); msg != "" {
+						return strings.TrimSpace(msg)
+					}
+				}
+			}
+		}
+	}
+	if name := extractStringField(errObj, "type", "name", "code", "detail"); name != "" {
+		return strings.TrimSpace(name)
+	}
+	return ""
+}
+
+func extractAgentErrorDetail(agentID, raw string) string {
+	if !strings.EqualFold(strings.TrimSpace(agentID), "opencode") {
+		return ""
+	}
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(stripANSI(line))
+		if !strings.HasPrefix(trimmed, "{") {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(trimmed), &obj) != nil || obj == nil {
+			continue
+		}
+		if strings.EqualFold(extractStringField(obj, "type"), "error") {
+			if detail := extractOpenCodeError(obj); detail != "" {
+				return detail
+			}
+		}
+	}
+	return ""
+}
+
 func extractOpenCodeToolID(obj, part map[string]any) string {
 	if part != nil {
 		if id := extractStringField(part, "callID", "call_id", "id"); id != "" {
@@ -1397,7 +1477,11 @@ func runCLICommand(ctx context.Context, agentID, binary string, args []string, r
 		}
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			if detail := strings.TrimSpace(string(exitErr.Stderr)); detail != "" {
+			detail := strings.TrimSpace(string(exitErr.Stderr))
+			if detail == "" {
+				detail = extractAgentErrorDetail(agentID, string(out))
+			}
+			if detail != "" {
 				return "", fmt.Errorf("%s failed: %w: %s", agentID, err, detail)
 			}
 		}
