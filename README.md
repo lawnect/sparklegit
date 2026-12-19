@@ -267,7 +267,7 @@ SparkleGit supports **full mouse interaction** — click tabs, drag pane divider
 
 </details>
 
-**macOS app shortcuts:** `⌘N` New Window · `⌘T` New Tab · `⌘W` Close Tab (closes the window when closing the last tab) · `⇧⌘W` Close Window · `⇧⌘[` / `⇧⌘]` Previous / Next Tab · `⌘B` Toggle Sidebar · `⌘F` Find · `⌘R` Refresh · `⌘,` Settings
+**macOS app shortcuts:** `⌘N` New Window · `⌘T` New Tab · `⌘O` Open Folder / Repository in a new tab · `⌘W` Close Tab (closes the window when closing the last tab) · `⇧⌘W` Close Window · `⇧⌘[` / `⇧⌘]` Previous / Next Tab · `⌘B` Toggle Sidebar · `⌘F` Find · `⌘R` Refresh · `⌘,` Settings
 
 ---
 

@@ -703,21 +703,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func openFolder(_ sender: Any?) {
-        let panel = NSOpenPanel()
-        panel.title = "Open Folder"
-        panel.prompt = "Open"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = true
-        panel.directoryURL = URL(fileURLWithPath: homeDirectory(), isDirectory: true)
-
-        NSApp.activate(ignoringOtherApps: true)
-        guard panel.runModal() == .OK else { return }
-
-        let directories = collectDirectories(from: panel.urls)
-        for dir in directories {
-            openWindow(in: dir)
-        }
+        // Route ⌘O to the in-app Quick Launch picker so folders open as internal tabs
+        // instead of spawning additional OS windows.
+        sendShortcut(TerminalShortcut.newTab)
     }
 
     @objc func increaseFontSize(_ sender: Any?) {
