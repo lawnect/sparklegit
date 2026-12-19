@@ -510,6 +510,10 @@ func (m *App) closeRepoTab(idx int) tea.Cmd {
 		_ = config.Save(m.cfg)
 		m.gitClient = nil
 		m.resetRepoState()
+		if m.isStandaloneApp() {
+			m.persistSessionBeforeQuit()
+			return tea.Quit
+		}
 		m.welcome.Active = true
 		return tea.Batch(m.windowTitleCmd(), m.loadNearbyReposCmd())
 	}

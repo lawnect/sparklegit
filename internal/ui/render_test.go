@@ -6426,3 +6426,68 @@ func TestCtrlTOpensQuickLaunchModal(t *testing.T) {
 		t.Fatalf("expected Ctrl+T with sidebar filter focused to open Quick Launch modal, got %v", app.modal.Kind)
 	}
 }
+
+func TestStandaloneAppShortcuts(t *testing.T) {
+	t.Setenv("SPARKLEGIT_APP", "1")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	app := makeTestApp()
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 32})
+
+	// Cmd+W opens the close-tab confirmation for the active repo tab.
+	app.Update(tea.KeyMsg{Type: tea.KeyCtrlW})
+	if app.modal.Kind != ModalConfirm || app.modal.Confirm.Action != "close_tab" || app.modal.Confirm.Index != 0 {
+		t.Fatalf("expected Ctrl+W to open close_tab confirm, kind=%v confirm=%+v", app.modal.Kind, app.modal.Confirm)
+	}
+
+	// Confirming the close of the last tab exits the TUI so the macOS app closes its window.
+	app.closeModal()
+	app.cfg.OpenRepos = []string{"/tmp/demo-repo"}
+	app.cfg.ActiveRepo = 0
+	app.Update(tea.KeyMsg{Type: tea.KeyCtrlW})
+	quitCmd := app.executeConfirmedAction()
+	if quitCmd == nil {
+		t.Fatalf("expected quit cmd after closing the last tab")
+	}
+	if _, isQuit := quitCmd().(tea.QuitMsg); !isQuit {
+		t.Fatalf("expected tea.QuitMsg after closing the last tab in standalone app")
+	}
+
+	// Cmd+Shift+] / Cmd+Shift+[ cycle repo tabs.
+	app2 := makeTestApp()
+	app2.cfg.OpenRepos = []string{"/tmp/demo-repo", "/tmp/other-repo"}
+	app2.cfg.ActiveRepo = 0
+	app2.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
+	if app2.cfg.ActiveRepo != 1 {
+		t.Fatalf("expected Ctrl+N to switch to next repo tab, got active=%d", app2.cfg.ActiveRepo)
+	}
+	app2.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	if app2.cfg.ActiveRepo != 0 {
+		t.Fatalf("expected Ctrl+P to switch to previous repo tab, got active=%d", app2.cfg.ActiveRepo)
+	}
+
+	// Cmd+F focuses sidebar search, Cmd+B toggles sidebar, Cmd+R refreshes.
+	app3 := makeTestApp()
+	app3.sidebarVisible = false
+	app3.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	if !app3.sidebarVisible || app3.focus != FocusSidebar || !app3.sidebar.Filter.Focused() {
+		t.Fatalf("expected Ctrl+F to reveal sidebar and focus search, visible=%v focus=%v filterFocused=%v",
+			app3.sidebarVisible, app3.focus, app3.sidebar.Filter.Focused())
+	}
+	app3.sidebar.Filter.Blur()
+	app3.Update(tea.KeyMsg{Type: tea.KeyCtrlB})
+	if app3.sidebarVisible {
+		t.Fatalf("expected Ctrl+B to hide sidebar")
+	}
+	app3.Update(tea.KeyMsg{Type: tea.KeyCtrlR})
+	if !app3.busy {
+		t.Fatalf("expected Ctrl+R to start repo refresh")
+	}
+
+	// Cmd+, opens Settings.
+	app4 := makeTestApp()
+	app4.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{','}, Alt: true})
+	if app4.modal.Kind != ModalSettings {
+		t.Fatalf("expected alt+, (Cmd+,) to open Settings, got %v", app4.modal.Kind)
+	}
+}

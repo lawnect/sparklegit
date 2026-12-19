@@ -2408,6 +2408,12 @@ func (m *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.openQuickLaunchModal()
 	}
 
+	if m.isStandaloneApp() {
+		if handled, cmd := m.handleAppShortcut(key); handled {
+			return m, cmd
+		}
+	}
+
 	if m.modal.Kind != ModalNone {
 		return m.handleModalKey(msg)
 	}
@@ -2660,10 +2666,7 @@ func (m *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.welcome.BrowseMode = false
 		return m, tea.Batch(m.windowTitleCmd(), m.loadNearbyReposCmd())
 	case "ctrl+b", "\\":
-		m.sidebarVisible = !m.sidebarVisible
-		if !m.sidebarVisible && m.focus == FocusSidebar {
-			m.focus = FocusMain
-		}
+		m.toggleSidebar()
 		return m, nil
 	case "e":
 		if m.sidebar.Mode == sidebarModeFiles {
@@ -2723,32 +2726,9 @@ func (m *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "/":
-		m.sidebarVisible = true
-		m.sidebar.Mode = sidebarModeGit
-		if m.activeView == ViewFiles {
-			m.activeView = ViewCommits
-			m.sidebar.NavCursor = 0
-		}
-		m.persistActiveViewState(true)
-		m.focus = FocusSidebar
-		return m, m.sidebar.Filter.Focus()
+		return m, m.focusSidebarSearchCmd()
 	case "r":
-		if m.activeView == ViewIssues && m.ghClient != nil {
-			m.busy = true
-			m.busyAction = "refresh_issues"
-			return m, m.loadIssuesCmd()
-		}
-		if m.activeView == ViewPullRequests && m.ghClient != nil {
-			m.busy = true
-			m.busyAction = "refresh_prs"
-			return m, m.loadPRsCmd()
-		}
-		if m.gitClient != nil {
-			m.invalidateFileExplorer()
-			m.busy = true
-			return m, m.loadRepoCmd()
-		}
-		return m, nil
+		return m, m.refreshActiveViewCmd()
 	case "f":
 		return m, m.runToolbarAction("fetch")
 	case "p":
@@ -7910,15 +7890,116 @@ func (m *App) handleRightClick(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// --- App-level shortcut helpers ---
+
+func (m *App) toggleSidebar() {
+	m.sidebarVisible = !m.sidebarVisible
+	if !m.sidebarVisible && m.focus == FocusSidebar {
+		m.focus = FocusMain
+	}
+}
+
+func (m *App) focusSidebarSearchCmd() tea.Cmd {
+	m.sidebarVisible = true
+	m.sidebar.Mode = sidebarModeGit
+	if m.activeView == ViewFiles {
+		m.activeView = ViewCommits
+		m.sidebar.NavCursor = 0
+	}
+	m.persistActiveViewState(true)
+	m.focus = FocusSidebar
+	return m.sidebar.Filter.Focus()
+}
+
+func (m *App) refreshActiveViewCmd() tea.Cmd {
+	if m.activeView == ViewIssues && m.ghClient != nil {
+		m.busy = true
+		m.busyAction = "refresh_issues"
+		return m.loadIssuesCmd()
+	}
+	if m.activeView == ViewPullRequests && m.ghClient != nil {
+		m.busy = true
+		m.busyAction = "refresh_prs"
+		return m.loadPRsCmd()
+	}
+	if m.gitClient != nil {
+		m.invalidateFileExplorer()
+		m.busy = true
+		return m.loadRepoCmd()
+	}
+	return nil
+}
+
+func (m *App) closeActiveTabCmd() tea.Cmd {
+	if m.singleRepoMode || m.isWelcomeVisible() || m.cfg == nil || len(m.cfg.OpenRepos) == 0 {
+		if m.isStandaloneApp() {
+			m.persistSessionBeforeQuit()
+			return tea.Quit
+		}
+		return nil
+	}
+	idx := clamp(m.cfg.ActiveRepo, 0, len(m.cfg.OpenRepos)-1)
+	m.openCloseTabConfirm(idx)
+	return nil
+}
+
+func (m *App) switchRelativeRepoTab(delta int) tea.Cmd {
+	if m.cfg == nil || len(m.cfg.OpenRepos) <= 1 {
+		return nil
+	}
+	n := len(m.cfg.OpenRepos)
+	cur := clamp(m.cfg.ActiveRepo, 0, n-1)
+	next := (cur + delta%n + n) % n
+	if next == cur {
+		return nil
+	}
+	return m.switchRepoTab(next)
+}
+
+// handleAppShortcut maps shortcut keys injected by the macOS app wrapper to
+// in-app actions (Cmd+W → close tab, Cmd+Shift+] → next tab, etc.).
+func (m *App) handleAppShortcut(key string) (bool, tea.Cmd) {
+	active := m.modal.Kind == ModalNone && !m.isWelcomeVisible()
+	switch key {
+	case "ctrl+w":
+		return true, m.closeActiveTabCmd()
+	case "ctrl+n":
+		if active {
+			return true, m.switchRelativeRepoTab(1)
+		}
+		return true, nil
+	case "ctrl+p":
+		if active {
+			return true, m.switchRelativeRepoTab(-1)
+		}
+		return true, nil
+	case "ctrl+f":
+		if active {
+			return true, m.focusSidebarSearchCmd()
+		}
+		return true, nil
+	case "ctrl+r":
+		if active {
+			return true, m.refreshActiveViewCmd()
+		}
+		return true, nil
+	case "ctrl+b":
+		if active {
+			m.toggleSidebar()
+		}
+		return true, nil
+	case "alt+,":
+		return true, m.openSettingsModal()
+	}
+	return false, nil
+}
+
 // --- Actions & modal launchers ---
 
 func (m *App) runToolbarAction(id string) tea.Cmd {
 	switch id {
 	case "toggle_sidebar":
-		m.sidebarVisible = !m.sidebarVisible
-		if !m.sidebarVisible && m.focus == FocusSidebar {
-			m.focus = FocusMain
-		}
+		m.toggleSidebar()
 		return nil
 	case "toolbar:show_detail":
 		m.setDetailHidden(false)

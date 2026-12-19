@@ -8,6 +8,17 @@ private enum DefaultsKey {
     static let fontSize = "fontSize"
 }
 
+private enum TerminalShortcut {
+    static let newTab: [UInt8] = [0x14]         // Ctrl+T
+    static let closeTab: [UInt8] = [0x17]       // Ctrl+W
+    static let nextTab: [UInt8] = [0x0E]        // Ctrl+N
+    static let previousTab: [UInt8] = [0x10]    // Ctrl+P
+    static let find: [UInt8] = [0x06]           // Ctrl+F
+    static let refresh: [UInt8] = [0x12]        // Ctrl+R
+    static let toggleSidebar: [UInt8] = [0x02]  // Ctrl+B
+    static let settings: [UInt8] = [0x1B, 0x2C] // Alt+,
+}
+
 private enum FontConfig {
     static let defaultSize: CGFloat = 13.5
     static let minSize: CGFloat = 9.0
@@ -376,10 +387,9 @@ final class SparkleGitWindowController: NSWindowController, LocalProcessTerminal
         fatalError("init(coder:) has not been implemented")
     }
 
-    func sendNewTabShortcut() {
+    func sendShortcut(_ bytes: [UInt8]) {
         guard !processExited else { return }
-        // Ctrl+T (0x14) → the TUI's new-tab action (Quick Launch modal), same as clicking "+".
-        terminalView.process.send(data: [0x14][...])
+        terminalView.process.send(data: bytes[...])
     }
 
     func launchAndShow() {
@@ -657,7 +667,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func newTab(_ sender: Any?) {
-        activeWindowController()?.sendNewTabShortcut()
+        sendShortcut(TerminalShortcut.newTab)
+    }
+
+    @objc func closeTab(_ sender: Any?) {
+        sendShortcut(TerminalShortcut.closeTab)
+    }
+
+    @objc func nextTab(_ sender: Any?) {
+        sendShortcut(TerminalShortcut.nextTab)
+    }
+
+    @objc func previousTab(_ sender: Any?) {
+        sendShortcut(TerminalShortcut.previousTab)
+    }
+
+    @objc func focusSearch(_ sender: Any?) {
+        sendShortcut(TerminalShortcut.find)
+    }
+
+    @objc func refreshRepository(_ sender: Any?) {
+        sendShortcut(TerminalShortcut.refresh)
+    }
+
+    @objc func toggleSidebar(_ sender: Any?) {
+        sendShortcut(TerminalShortcut.toggleSidebar)
+    }
+
+    @objc func openSettings(_ sender: Any?) {
+        sendShortcut(TerminalShortcut.settings)
+    }
+
+    private func sendShortcut(_ bytes: [UInt8]) {
+        activeWindowController()?.sendShortcut(bytes)
     }
 
     @objc func openFolder(_ sender: Any?) {
@@ -893,6 +935,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return result
     }
 
+    private func addShortcutItem(
+        to menu: NSMenu,
+        title: String,
+        action: Selector,
+        keyEquivalent: String,
+        modifiers: NSEvent.ModifierFlags = [.command],
+        target: AnyObject? = nil
+    ) {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: keyEquivalent)
+        item.keyEquivalentModifierMask = modifiers
+        if let target {
+            item.target = target
+        }
+        menu.addItem(item)
+    }
+
     private func setupMainMenu() {
         let mainMenu = NSMenu()
 
@@ -908,6 +966,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             keyEquivalent: ""
         )
         appMenu.addItem(.separator())
+        addShortcutItem(
+            to: appMenu,
+            title: "Settings…",
+            action: #selector(openSettings(_:)),
+            keyEquivalent: ",",
+            target: self
+        )
+        appMenu.addItem(.separator())
         appMenu.addItem(
             withTitle: "Quit SparkleGit",
             action: #selector(NSApplication.terminate(_:)),
@@ -920,26 +986,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let fileMenu = NSMenu(title: "File")
         fileMenuItem.submenu = fileMenu
 
-        fileMenu.addItem(
-            withTitle: "New Window",
+        addShortcutItem(
+            to: fileMenu,
+            title: "New Window",
             action: #selector(newWindow(_:)),
-            keyEquivalent: "n"
+            keyEquivalent: "n",
+            target: self
         )
-        fileMenu.addItem(
-            withTitle: "New Tab",
+        addShortcutItem(
+            to: fileMenu,
+            title: "New Tab",
             action: #selector(newTab(_:)),
-            keyEquivalent: "t"
+            keyEquivalent: "t",
+            target: self
         )
-        fileMenu.addItem(
-            withTitle: "Open Folder…",
+        addShortcutItem(
+            to: fileMenu,
+            title: "Open Folder…",
             action: #selector(openFolder(_:)),
-            keyEquivalent: "o"
+            keyEquivalent: "o",
+            target: self
         )
         fileMenu.addItem(.separator())
-        fileMenu.addItem(
-            withTitle: "Close Window",
+        addShortcutItem(
+            to: fileMenu,
+            title: "Close Tab",
+            action: #selector(closeTab(_:)),
+            keyEquivalent: "w",
+            target: self
+        )
+        addShortcutItem(
+            to: fileMenu,
+            title: "Close Window",
             action: #selector(NSWindow.performClose(_:)),
-            keyEquivalent: "w"
+            keyEquivalent: "w",
+            modifiers: [.command, .shift]
         )
 
         // Edit menu
@@ -963,6 +1044,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             action: #selector(NSText.selectAll(_:)),
             keyEquivalent: "a"
         )
+        editMenu.addItem(.separator())
+        addShortcutItem(
+            to: editMenu,
+            title: "Find…",
+            action: #selector(focusSearch(_:)),
+            keyEquivalent: "f",
+            target: self
+        )
 
         // View menu
         let viewMenuItem = NSMenuItem()
@@ -970,6 +1059,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let viewMenu = NSMenu(title: "View")
         viewMenuItem.submenu = viewMenu
 
+        addShortcutItem(
+            to: viewMenu,
+            title: "Toggle Sidebar",
+            action: #selector(toggleSidebar(_:)),
+            keyEquivalent: "b",
+            target: self
+        )
+        addShortcutItem(
+            to: viewMenu,
+            title: "Refresh",
+            action: #selector(refreshRepository(_:)),
+            keyEquivalent: "r",
+            target: self
+        )
+        viewMenu.addItem(.separator())
         viewMenu.addItem(
             withTitle: "Increase Font Size",
             action: #selector(increaseFontSize(_:)),
@@ -1020,6 +1124,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             withTitle: "Zoom",
             action: #selector(NSWindow.performZoom(_:)),
             keyEquivalent: ""
+        )
+        windowMenu.addItem(.separator())
+        addShortcutItem(
+            to: windowMenu,
+            title: "Next Tab",
+            action: #selector(nextTab(_:)),
+            keyEquivalent: "]",
+            modifiers: [.command, .shift],
+            target: self
+        )
+        addShortcutItem(
+            to: windowMenu,
+            title: "Previous Tab",
+            action: #selector(previousTab(_:)),
+            keyEquivalent: "[",
+            modifiers: [.command, .shift],
+            target: self
         )
 
         NSApp.mainMenu = mainMenu
