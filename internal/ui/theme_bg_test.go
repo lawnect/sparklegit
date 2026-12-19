@@ -1231,7 +1231,7 @@ func TestIssueDetailCommitJumpURLButtonsImageDblClickAndViewRestore(t *testing.T
 		t.Fatalf("expected image mdLineHit on line %d", imgLine)
 	}
 	imgTip := app.tooltipForPos(detailBaseX+imgHit.X1, 6+2+(imgLine-app.detail.CommitVP.YOffset))
-	if !imgTip.Active || imgTip.Text != "더블클릭하여 이미지 열기 ↗" {
+	if !imgTip.Active || imgTip.Text != "더블클릭하여 이미지 보기" {
 		t.Fatalf("expected double-click image tooltip, got %+v", imgTip)
 	}
 
@@ -1274,6 +1274,20 @@ func TestIssueDetailCommitJumpURLButtonsImageDblClickAndViewRestore(t *testing.T
 	if app.detail.LastImgClickURL != imgURL || app.statusMsg != "" {
 		t.Fatalf("expected single click on image to only focus/record click, got url=%q msg=%q err=%q", app.detail.LastImgClickURL, app.statusMsg, app.statusErr)
 	}
+	// Double click opens the in-app image preview modal instead of the browser
+	_, imgModalCmd := app.Update(tea.MouseMsg{X: detailBaseX + imgHit.X1, Y: 6 + 2 + (imgLine - app.detail.CommitVP.YOffset), Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if app.modal.Kind != ModalImagePreview || app.modal.ImagePreview.URL != imgURL || imgModalCmd == nil {
+		t.Fatalf("expected double click to open ModalImagePreview with fetch cmd, got kind=%v preview=%+v cmd=%v", app.modal.Kind, app.modal.ImagePreview, imgModalCmd)
+	}
+	app.Update(modalImageRenderedMsg{gen: app.modal.ImagePreview.RequestID, url: imgURL, rendered: "\x1b[38;2;255;0;0m▀▀\x1b[0m"})
+	if app.modal.ImagePreview.Loading || app.modal.ImagePreview.Rendered == "" {
+		t.Fatalf("expected modal image render result applied, got %+v", app.modal.ImagePreview)
+	}
+	imgModalView := ansi.Strip(app.View())
+	if !strings.Contains(imgModalView, "▀▀") {
+		t.Fatalf("expected rendered image in modal view:\n%s", imgModalView)
+	}
+	app.closeModal()
 
 	// 3. Clicking commit SHA jumps directly to ViewCommits and selects matching commit
 	app.Update(tea.MouseMsg{X: detailBaseX + ch.X1, Y: chScreenY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})

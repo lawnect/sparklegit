@@ -122,6 +122,7 @@ type App struct {
 	commitCheckRunsLoading    map[string]bool
 	prs                       []github.PullRequest
 	issues                    []github.Issue
+	planningStatuses          []github.PlanningStatus
 	ghComments                map[int][]github.Comment
 	ghCommentsLoading         map[int]bool
 	ghInlineCommentOpen       bool
@@ -130,6 +131,7 @@ type App struct {
 	ghInlineCommentSubmitting bool
 	detailImageCache          map[imageCacheKey]string
 	detailImageLoading        map[imageCacheKey]bool
+	imageModalGen             int
 
 	// Theme, surface mode & i18n
 	themes      []Theme
@@ -466,11 +468,12 @@ type bulkCommitChecksLoadedMsg struct {
 }
 
 type prsLoadedMsg struct {
-	repoPath string
-	gen      int
-	state    string
-	prs      []github.PullRequest
-	err      error
+	repoPath         string
+	gen              int
+	state            string
+	prs              []github.PullRequest
+	planningStatuses []github.PlanningStatus
+	err              error
 }
 
 type prCreatedMsg struct {
@@ -481,11 +484,12 @@ type prCreatedMsg struct {
 }
 
 type issuesLoadedMsg struct {
-	repoPath string
-	gen      int
-	state    string
-	issues   []github.Issue
-	err      error
+	repoPath         string
+	gen              int
+	state            string
+	issues           []github.Issue
+	planningStatuses []github.PlanningStatus
+	err              error
 }
 
 type issueCreatedMsg struct {
@@ -520,7 +524,27 @@ type ghItemUpdatedMsg struct {
 	err      error
 }
 
+type ghPlanningStatusUpdatedMsg struct {
+	repoPath string
+	gen      int
+	number   int
+	isPR     bool
+	issue    *github.Issue
+	pr       *github.PullRequest
+	err      error
+	status   string
+}
+
 type imageRenderedMsg struct {
+	url      string
+	maxCols  int
+	maxRows  int
+	rendered string
+	err      error
+}
+
+type modalImageRenderedMsg struct {
+	gen      int
 	url      string
 	maxCols  int
 	maxRows  int
@@ -1815,6 +1839,9 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.prs = msg.prs
+		if len(msg.planningStatuses) > 0 {
+			m.planningStatuses = msg.planningStatuses
+		}
 		m.invalidateSidebarItems()
 		m.detail.lastGHVPValid = false
 		m.prsView.Cursor = clamp(m.prsView.Cursor, 0, max(0, len(m.filteredPRs())-1))
@@ -1872,6 +1899,9 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.issues = msg.issues
+		if len(msg.planningStatuses) > 0 {
+			m.planningStatuses = msg.planningStatuses
+		}
 		m.invalidateSidebarItems()
 		m.detail.lastGHVPValid = false
 		m.issuesView.Cursor = clamp(m.issuesView.Cursor, 0, max(0, len(m.filteredIssues())-1))
@@ -1995,6 +2025,69 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.loadPRsCmd()
 		}
 		return m, m.loadIssuesCmd()
+
+	case ghPlanningStatusUpdatedMsg:
+		if msg.repoPath != m.activeRepoPath() || msg.gen != m.ghGen {
+			return m, nil
+		}
+		m.busy = false
+		if msg.err != nil {
+			m.statusErr = "Update failed: " + msg.err.Error()
+			return m, nil
+		}
+		m.statusErr = ""
+		if msg.isPR {
+			if msg.pr != nil {
+				for i := range m.prs {
+					if m.prs[i].Number == msg.number {
+						if msg.pr.State != "" {
+							m.prs[i].State = msg.pr.State
+						}
+						m.prs[i].PlanningStatus = msg.pr.PlanningStatus
+						break
+					}
+				}
+			}
+		} else if msg.issue != nil {
+			for i := range m.issues {
+				if m.issues[i].Number == msg.number {
+					if msg.issue.State != "" {
+						m.issues[i].State = msg.issue.State
+					}
+					m.issues[i].StateReason = msg.issue.StateReason
+					m.issues[i].PlanningStatus = msg.issue.PlanningStatus
+					break
+				}
+			}
+		}
+		if strings.TrimSpace(msg.status) != "" {
+			m.statusMsg = fmt.Sprintf("Updated #%d: %s", msg.number, msg.status)
+		} else {
+			m.statusMsg = fmt.Sprintf("Updated #%d", msg.number)
+		}
+		m.detail.lastGHVPValid = false
+		m.closeModal()
+		if msg.isPR {
+			return m, m.loadPRsCmd()
+		}
+		return m, m.loadIssuesCmd()
+
+	case modalImageRenderedMsg:
+		if m.modal.Kind != ModalImagePreview || m.modal.ImagePreview.RequestID != msg.gen {
+			return m, nil
+		}
+		ip := &m.modal.ImagePreview
+		ip.Loading = false
+		ip.Rendered = msg.rendered
+		ip.RenderedLines = nil
+		ip.LastWidth = 0
+		ip.Offset = 0
+		if msg.err != nil {
+			ip.Err = msg.err.Error()
+		} else {
+			ip.Err = ""
+		}
+		return m, nil
 
 	case imageRenderedMsg:
 		imgKey := imageCacheKey{url: msg.url, maxCols: msg.maxCols, maxRows: msg.maxRows}
@@ -4179,6 +4272,36 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case ModalImagePreview:
+		ip := &m.modal.ImagePreview
+		bodyH := max(1, ip.BodyH)
+		maxOff := max(0, ip.TotalRows-bodyH)
+		switch key {
+		case "up", "k":
+			ip.Offset = clamp(ip.Offset-1, 0, maxOff)
+		case "down", "j":
+			ip.Offset = clamp(ip.Offset+1, 0, maxOff)
+		case "pgup", "ctrl+u":
+			ip.Offset = clamp(ip.Offset-max(1, bodyH/2), 0, maxOff)
+		case "pgdown", "ctrl+d":
+			ip.Offset = clamp(ip.Offset+max(1, bodyH/2), 0, maxOff)
+		case "g":
+			ip.Offset = 0
+		case "G":
+			ip.Offset = maxOff
+		case "q", "enter":
+			m.closeModal()
+		}
+		return m, nil
+
+	case ModalDuplicateIssue:
+		if key == "enter" {
+			return m, m.submitDuplicateIssue()
+		}
+		var cmd tea.Cmd
+		m.modal.DuplicateIssueInput, cmd = m.modal.DuplicateIssueInput.Update(msg)
+		return m, cmd
+
 	case ModalConfirm:
 		switch key {
 		case "left", "h":
@@ -5210,6 +5333,14 @@ func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			fp.Offset = (y * maxOff) / max(1, bodyH-1)
 			return m, nil
 		}
+		if m.draggingScrollbar == "img_modal" && m.modal.Kind == ModalImagePreview {
+			ip := &m.modal.ImagePreview
+			bodyH := max(1, ip.BodyH)
+			y := clamp(relY-ip.BodyTopY, 0, bodyH-1)
+			maxOff := max(0, ip.TotalRows-bodyH)
+			ip.Offset = (y * maxOff) / max(1, bodyH-1)
+			return m, nil
+		}
 		if m.draggingScrollbar == "qp_modal" && m.modal.Kind == ModalQuickPreview {
 			qp := &m.modal.QuickPreview
 			bodyH := max(1, qp.BodyH)
@@ -5236,6 +5367,17 @@ func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 					if txt := m.tooltipTextForAction(h.ID); txt != "" {
 						nextTip = tooltipState{Active: true, X: msg.X, Y: msg.Y + 1, Text: txt}
 					}
+					break
+				}
+			}
+			if nextTip != m.hoverTooltip {
+				m.hoverTooltip = nextTip
+			}
+		} else if m.modal.Kind == ModalModelPicker || m.modal.Kind == ModalAgentPicker {
+			var nextTip tooltipState
+			for _, h := range m.modal.ModelHoverHits {
+				if relY == h.Y && relX >= h.X1 && relX < h.X2 {
+					nextTip = tooltipState{Active: true, X: msg.X, Y: msg.Y + 1, Text: h.Text}
 					break
 				}
 			}
@@ -5282,6 +5424,12 @@ func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			fp := &m.modal.FilePreview
 			maxOff := max(0, fp.TotalRows-max(1, fp.BodyH))
 			fp.Offset = clamp(fp.Offset+delta, 0, maxOff)
+			return m, nil
+		}
+		if m.modal.Kind == ModalImagePreview {
+			ip := &m.modal.ImagePreview
+			maxOff := max(0, ip.TotalRows-max(1, ip.BodyH))
+			ip.Offset = clamp(ip.Offset+delta, 0, maxOff)
 			return m, nil
 		}
 		if m.modal.Kind == ModalQuickPreview {
@@ -5385,6 +5533,15 @@ func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			y := clamp(relY-fp.BodyTopY, 0, bodyH-1)
 			maxOff := max(0, fp.TotalRows-bodyH)
 			fp.Offset = (y * maxOff) / max(1, bodyH-1)
+			return m, nil
+		}
+		if m.modal.Kind == ModalImagePreview && relX >= m.modal.ImagePreview.SBRelX && relY >= m.modal.ImagePreview.BodyTopY && relY < m.modal.ImagePreview.BodyTopY+m.modal.ImagePreview.BodyH {
+			m.draggingScrollbar = "img_modal"
+			ip := &m.modal.ImagePreview
+			bodyH := max(1, ip.BodyH)
+			y := clamp(relY-ip.BodyTopY, 0, bodyH-1)
+			maxOff := max(0, ip.TotalRows-bodyH)
+			ip.Offset = (y * maxOff) / max(1, bodyH-1)
 			return m, nil
 		}
 		if m.modal.Kind == ModalQuickPreview && relX >= m.modal.QuickPreview.SBRelX && relY >= m.modal.QuickPreview.BodyTopY && relY < m.modal.QuickPreview.BodyTopY+m.modal.QuickPreview.BodyH {
@@ -5920,6 +6077,8 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 		return m.applyModelPicker(models[clamp(m.modal.ModelCursor, 0, len(models)-1)])
 	case "settings:update_action":
 		return m.activateAutoUpdateAction()
+	case "dup:submit":
+		return m.submitDuplicateIssue()
 	case "font:reset":
 		m.modal.FontNameInput.SetValue("")
 		m.modal.FontSizeInput.SetValue("13.5")
@@ -6026,6 +6185,8 @@ func (m *App) executeConfirmedAction() tea.Cmd {
 		}
 		m.busy = true
 		return m.updateGHItemStateCmd(m.repoInfo.GitHubOwner, m.repoInfo.GitHubRepo, c.Index, c.Flag, c.Payload)
+	case "gh_change_planning_status":
+		return m.updateGHItemPlanningStatusCmd(c.Payload, c.Payload2, c.Flag, c.Index, 0)
 	case "run_ai_git_cmd":
 		return m.executeAICommandLine(c.Payload)
 	}
@@ -7091,6 +7252,10 @@ func (m *App) handleGHDetailClick(detailInnerX, detailInnerY, paneW, screenX, mo
 		return nil
 	}
 	lineIdx := m.detail.CommitVP.YOffset + (detailInnerY - 2)
+	if h := m.detail.GHStateBadgeHit; h != nil && lineIdx == h.Line && detailInnerX >= h.X1 && detailInnerX < h.X2 {
+		m.openGHItemStateDropdown(screenX, mouseY)
+		return nil
+	}
 	for _, lh := range m.detail.GHLabelHits {
 		if lineIdx == lh.Line && detailInnerX >= lh.X1 && detailInnerX < lh.X2 {
 			return m.toggleGHLabelFilter(m.activeView == ViewPullRequests, lh.Label)
@@ -7156,18 +7321,50 @@ func (m *App) handleGHDetailClick(detailInnerX, detailInnerY, paneW, screenX, mo
 	return nil
 }
 
+func (m *App) openImagePreviewModal(imgURL, title string) tea.Cmd {
+	imgURL = strings.TrimSpace(imgURL)
+	if imgURL == "" {
+		return nil
+	}
+	m.closeModal()
+	m.imageModalGen++
+	gen := m.imageModalGen
+	if strings.TrimSpace(title) == "" {
+		title = "Image Preview"
+		if m.lang == "ko" {
+			title = "이미지 미리보기"
+		}
+	}
+	m.modal.Kind = ModalImagePreview
+	m.modal.ImagePreview = imagePreviewState{
+		URL:       imgURL,
+		Title:     title,
+		Loading:   true,
+		RequestID: gen,
+	}
+	innerW := m.modalInnerWidthForKind()
+	innerH := clamp((m.height*86)/100-4, 12, max(12, m.height-6))
+	maxCols := max(8, max(8, innerW-2)-4)
+	maxRows := max(4, max(4, innerH-4)-2)
+	ghToken := ""
+	if m.cfg != nil {
+		ghToken = m.cfg.GitHub.AccessToken
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), imageFetchTimeout+time.Second)
+		defer cancel()
+		rendered, err := RenderImageFromURL(ctx, imgURL, ghToken, maxCols, maxRows)
+		return modalImageRenderedMsg{gen: gen, url: imgURL, maxCols: maxCols, maxRows: maxRows, rendered: rendered, err: err}
+	}
+}
+
 func (m *App) handleGHImageClick(imgURL string) tea.Cmd {
 	now := time.Now()
 	isDouble := m.detail.LastImgClickURL == imgURL && !m.detail.LastImgClickTime.IsZero() && now.Sub(m.detail.LastImgClickTime) < 450*time.Millisecond
 	if isDouble {
 		m.detail.LastImgClickURL = ""
 		m.detail.LastImgClickTime = time.Time{}
-		if err := github.OpenBrowser(imgURL); err != nil {
-			m.statusErr = err.Error()
-		} else {
-			m.statusMsg = fmt.Sprintf(m.tr.StatusOpenedURL, imgURL)
-		}
-		return nil
+		return m.openImagePreviewModal(imgURL, "")
 	}
 	m.detail.LastImgClickURL = imgURL
 	m.detail.LastImgClickTime = now
@@ -7220,7 +7417,7 @@ func (m *App) openGHStateDropdown(isPR bool, screenX, screenY int) {
 func (m *App) openGHItemStateDropdown(screenX, screenY int) {
 	isPR := m.activeView == ViewPullRequests
 	var number int
-	var curState string
+	var curState, curStatusID string
 	if isPR {
 		pr := m.selectedPR()
 		if pr == nil || strings.EqualFold(pr.State, "merged") {
@@ -7228,6 +7425,9 @@ func (m *App) openGHItemStateDropdown(screenX, screenY int) {
 		}
 		number = pr.Number
 		curState = strings.ToLower(pr.State)
+		if pr.PlanningStatus != nil {
+			curStatusID = pr.PlanningStatus.ID
+		}
 	} else {
 		iss := m.selectedIssue()
 		if iss == nil {
@@ -7235,6 +7435,37 @@ func (m *App) openGHItemStateDropdown(screenX, screenY int) {
 		}
 		number = iss.Number
 		curState = strings.ToLower(iss.State)
+		if iss.PlanningStatus != nil {
+			curStatusID = iss.PlanningStatus.ID
+		}
+	}
+	if len(m.planningStatuses) > 0 {
+		items := make([]contextMenuItem, 0, len(m.planningStatuses))
+		for _, st := range m.planningStatuses {
+			prefix := "  "
+			if curStatusID != "" && curStatusID == st.ID {
+				prefix = "✓ "
+			}
+			icon, col := planningStatusMenuVisual(st)
+			statusName := m.planningStatusLabel(&st)
+			if strings.TrimSpace(statusName) == "" {
+				statusName = localizePlanningStatusName(m.tr.Lang, st.Category.Name)
+			}
+			label := prefix + statusName
+			items = append(items, contextMenuItem{
+				Label:    label,
+				Icon:     icon,
+				Color:    col,
+				Shortcut: "",
+				Action:   "gh_change_item_status",
+				Payload:  st.ID,
+				Payload2: statusName,
+				Flag:     isPR,
+				Index:    number,
+			})
+		}
+		m.openContextMenu(screenX, screenY+1, items)
+		return
 	}
 	if curState != "closed" {
 		curState = "open"
@@ -7262,6 +7493,93 @@ func (m *App) openGHItemStateDropdown(screenX, screenY int) {
 		})
 	}
 	m.openContextMenu(screenX, screenY+1, items)
+}
+
+func (m *App) openDuplicateIssuePrompt(number int, statusID, statusName string) tea.Cmd {
+	m.closeModal()
+	m.modal.Kind = ModalDuplicateIssue
+	m.modal.DuplicateTargetNumber = number
+	m.modal.DuplicateStatusID = statusID
+	m.modal.DuplicateStatusName = statusName
+	m.modal.DuplicateIssueInput.SetValue("")
+	return m.modal.DuplicateIssueInput.Focus()
+}
+
+func (m *App) submitDuplicateIssue() tea.Cmd {
+	raw := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(m.modal.DuplicateIssueInput.Value()), "#"))
+	dupNum, err := strconv.Atoi(raw)
+	target := m.modal.DuplicateTargetNumber
+	statusID := m.modal.DuplicateStatusID
+	statusName := m.modal.DuplicateStatusName
+	if err != nil || dupNum <= 0 || dupNum == target {
+		if m.lang == "ko" {
+			m.statusErr = "올바른 중복 이슈 번호를 입력하세요"
+		} else {
+			m.statusErr = "Enter a valid duplicate issue number"
+		}
+		return nil
+	}
+	m.closeModal()
+	m.statusErr = ""
+	return m.updateGHItemPlanningStatusCmd(statusID, statusName, false, target, dupNum)
+}
+
+func (m *App) confirmGHPlanningStatusChange(isPR bool, number int, statusID, statusName string) tea.Cmd {
+	statusID = strings.TrimSpace(statusID)
+	if statusID == "" {
+		return nil
+	}
+	var target *github.PlanningStatus
+	for i := range m.planningStatuses {
+		if m.planningStatuses[i].ID == statusID {
+			st := m.planningStatuses[i]
+			target = &st
+			break
+		}
+	}
+	if target == nil {
+		return nil
+	}
+	if isPR {
+		for i := range m.prs {
+			if m.prs[i].Number == number && m.prs[i].PlanningStatus != nil && m.prs[i].PlanningStatus.ID == statusID {
+				return nil
+			}
+		}
+	} else {
+		for i := range m.issues {
+			if m.issues[i].Number == number && m.issues[i].PlanningStatus != nil && m.issues[i].PlanningStatus.ID == statusID {
+				return nil
+			}
+		}
+	}
+	displayName := m.planningStatusLabel(target)
+	if !isPR && strings.EqualFold(strings.TrimSpace(target.Category.Key), "duplicate") {
+		name := strings.TrimSpace(statusName)
+		if name == "" {
+			name = displayName
+		}
+		return m.openDuplicateIssuePrompt(number, statusID, name)
+	}
+	stateLbl := strings.TrimSpace(statusName)
+	if stateLbl == "" {
+		stateLbl = displayName
+	}
+	title := "Confirm Status Change"
+	msg := fmt.Sprintf("Change #%d status to '%s'?", number, stateLbl)
+	switch m.tr.Lang {
+	case "ko":
+		title = "상태 변경 확인"
+		msg = fmt.Sprintf("#%d 상태를 '%s'(으)로 변경할까요?", number, stateLbl)
+	case "ja":
+		title = "状態変更の確認"
+		msg = fmt.Sprintf("#%d の状態を「%s」に変更しますか？", number, stateLbl)
+	case "zh-CN", "zh-TW":
+		title = "确认更改状态"
+		msg = fmt.Sprintf("确定将 #%d 的状态更改为“%s”吗？", number, stateLbl)
+	}
+	m.openConfirm(title, msg, strings.EqualFold(target.Category.State, "CLOSED"), "gh_change_planning_status", statusID, stateLbl, isPR, number)
+	return nil
 }
 
 func (m *App) confirmGHStateChange(isPR bool, number int, targetState string) tea.Cmd {
@@ -9409,10 +9727,13 @@ func (m *App) resetRepoState() {
 	m.repoDataLoaded = false
 	m.showRepoSpinner = false
 
+	m.planningStatuses = nil
+	m.detail.GHStateBadgeHit = nil
+
 	m.repoLoadGen++
 	m.commitDetailGen++
-	m.diffGen++
 	m.ghGen++
+	m.diffGen++
 	m.aiGen++
 }
 
@@ -10404,6 +10725,55 @@ func (m *App) fetchRepoVisibilityCmd(repoPath, owner, repo string) tea.Cmd {
 	}
 }
 
+func (m *App) updateGHItemPlanningStatusCmd(statusID, statusName string, isPR bool, number int, duplicateNumber int) tea.Cmd {
+	if m.ghClient == nil || m.repoInfo == nil || m.repoInfo.GitHubOwner == "" || m.repoInfo.GitHubRepo == "" || strings.TrimSpace(statusID) == "" {
+		return nil
+	}
+	nodeID := ""
+	if isPR {
+		for i := range m.prs {
+			if m.prs[i].Number == number {
+				nodeID = m.prs[i].NodeID
+				break
+			}
+		}
+	} else {
+		for i := range m.issues {
+			if m.issues[i].Number == number {
+				nodeID = m.issues[i].NodeID
+				break
+			}
+		}
+	}
+	if strings.TrimSpace(nodeID) == "" {
+		m.statusErr = "Update failed: missing issue node ID (reload issues and retry)"
+		return nil
+	}
+	gh := m.ghClient
+	owner, repo := m.repoInfo.GitHubOwner, m.repoInfo.GitHubRepo
+	gen := m.ghGen
+	repoPath := m.activeRepoPath()
+	m.busy = true
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if isPR {
+			pr, err := gh.SetPullRequestPlanningStatus(ctx, nodeID, statusID)
+			return ghPlanningStatusUpdatedMsg{repoPath: repoPath, gen: gen, number: number, isPR: true, pr: pr, err: err, status: statusName}
+		}
+		dupID := ""
+		if duplicateNumber > 0 {
+			id, err := gh.ResolveIssueNodeID(ctx, owner, repo, duplicateNumber)
+			if err != nil {
+				return ghPlanningStatusUpdatedMsg{repoPath: repoPath, gen: gen, number: number, err: err, status: statusName}
+			}
+			dupID = id
+		}
+		issue, err := gh.SetIssuePlanningStatus(ctx, nodeID, statusID, dupID)
+		return ghPlanningStatusUpdatedMsg{repoPath: repoPath, gen: gen, number: number, issue: issue, err: err, status: statusName}
+	}
+}
+
 func (m *App) updateGHItemStateCmd(owner, repo string, number int, isPR bool, state string) tea.Cmd {
 	gh := m.ghClient
 	if gh == nil {
@@ -10469,7 +10839,12 @@ func (m *App) loadPRsCmd() tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		prs, err := gh.ListPullRequests(ctx, owner, repo, state)
-		return prsLoadedMsg{repoPath: repoPath, gen: gen, state: state, prs: prs, err: err}
+		var statuses []github.PlanningStatus
+		if err == nil {
+			statuses, _ = gh.ListPlanningStatuses(ctx, owner, repo)
+			_ = gh.EnrichPullRequestPlanningStatuses(ctx, prs)
+		}
+		return prsLoadedMsg{repoPath: repoPath, gen: gen, state: state, prs: prs, planningStatuses: statuses, err: err}
 	}
 	tickCmd := tea.Tick(500*time.Millisecond, func(time.Time) tea.Msg { return ghLoadSpinnerMsg{gen: spinGen} })
 	return tea.Batch(fetchCmd, tickCmd)
@@ -10506,7 +10881,12 @@ func (m *App) loadIssuesCmd() tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		issues, err := gh.ListIssues(ctx, owner, repo, state)
-		return issuesLoadedMsg{repoPath: repoPath, gen: gen, state: state, issues: issues, err: err}
+		var statuses []github.PlanningStatus
+		if err == nil {
+			statuses, _ = gh.ListPlanningStatuses(ctx, owner, repo)
+			_ = gh.EnrichIssuePlanningStatuses(ctx, issues)
+		}
+		return issuesLoadedMsg{repoPath: repoPath, gen: gen, state: state, issues: issues, planningStatuses: statuses, err: err}
 	}
 	tickCmd := tea.Tick(500*time.Millisecond, func(time.Time) tea.Msg { return ghLoadSpinnerMsg{gen: spinGen} })
 	return tea.Batch(fetchCmd, tickCmd)
@@ -12859,6 +13239,9 @@ func (m *App) computeImmediateHoverTooltip(mouseX, mouseY, sidebarW, mainW, righ
 		}
 		if detailInnerY >= 2 && detailInnerX >= 0 && detailInnerX < detailPaneW-2 {
 			lineIdx := m.detail.CommitVP.YOffset + (detailInnerY - 2)
+			if h := m.detail.GHStateBadgeHit; h != nil && lineIdx == h.Line && detailInnerX >= h.X1 && detailInnerX < h.X2 {
+				return makeTip(m.tooltipTextForAction("gh:change_state"))
+			}
 			if h := m.detail.GHOpenURLHit; h != nil && lineIdx == h.Line && detailInnerX >= h.X1 && detailInnerX < h.X2 {
 				if m.lang == "ko" {
 					return makeTip("브라우저에서 열기")
@@ -12882,16 +13265,16 @@ func (m *App) computeImmediateHoverTooltip(mouseX, mouseY, sidebarW, mainW, righ
 			for _, h := range m.detail.DetailLineHits[lineIdx] {
 				if detailInnerX >= h.X1 && detailInnerX < h.X2 && h.IsImage {
 					if m.lang == "ko" {
-						return makeTip("더블클릭하여 이미지 열기 ↗")
+						return makeTip("더블클릭하여 이미지 보기")
 					}
-					return makeTip("Double-click to open image ↗")
+					return makeTip("Double-click to view image")
 				}
 			}
 			if m.detail.DetailImageLines[lineIdx] != "" {
 				if m.lang == "ko" {
-					return makeTip("더블클릭하여 이미지 열기 ↗")
+					return makeTip("더블클릭하여 이미지 보기")
 				}
-				return makeTip("Double-click to open image ↗")
+				return makeTip("Double-click to view image")
 			}
 		}
 	case ViewLocalChanges:

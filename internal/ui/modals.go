@@ -46,8 +46,10 @@ const (
 	ModalSideBySideDiff
 	ModalFilePreview
 	ModalQuickPreview
+	ModalImagePreview
 	ModalGitError
 	ModalMergeConflict
+	ModalDuplicateIssue
 )
 
 type modalHit struct {
@@ -56,12 +58,36 @@ type modalHit struct {
 	ID     string
 }
 
+type modalHoverHit struct {
+	X1, X2 int
+	Y      int
+	Text   string
+}
+
 type modalBtnSpec struct {
 	ID       string
 	Label    string
 	Primary  bool
 	Danger   bool
 	Selected bool
+}
+
+type imagePreviewState struct {
+	URL             string
+	Title           string
+	Rendered        string
+	Loading         bool
+	Err             string
+	Offset          int
+	BodyH           int
+	BodyTopY        int
+	SBRelX          int
+	TotalRows       int
+	RenderedLines   []string
+	LastWidth       int
+	LastTheme       string
+	LastTransparent bool
+	RequestID       int
 }
 
 type pushModalState struct {
@@ -271,6 +297,15 @@ type modalState struct {
 	FontSizeInput  textinput.Model
 	FontFieldFocus int // 0=name, 1=size
 
+	// Duplicate issue prompt modal
+	DuplicateIssueInput   textinput.Model
+	DuplicateTargetNumber int
+	DuplicateStatusID     string
+	DuplicateStatusName   string
+
+	// Image preview modal
+	ImagePreview imagePreviewState
+
 	// Push modal
 	Push pushModalState
 
@@ -296,13 +331,14 @@ type modalState struct {
 	RestoreDetailOnClose bool
 
 	// Shared modal mouse hit regions (screen bounds & content-relative button hits)
-	RelHits  []modalHit
-	BoxX1    int
-	BoxY1    int
-	BoxX2    int
-	BoxY2    int
-	ContentX int
-	ContentY int
+	RelHits        []modalHit
+	ModelHoverHits []modalHoverHit
+	BoxX1          int
+	BoxY1          int
+	BoxX2          int
+	BoxY2          int
+	ContentX       int
+	ContentY       int
 }
 
 func newModalState() modalState {
@@ -406,28 +442,35 @@ func newModalState() modalState {
 	fontSize.CharLimit = 10
 	fontSize.Width = 16
 
+	dupIssue := newUnifiedTextInput()
+	dupIssue.Prompt = "#"
+	dupIssue.Placeholder = "123"
+	dupIssue.CharLimit = 12
+	dupIssue.Width = 24
+
 	return modalState{
-		Kind:             ModalNone,
-		TokenInput:       tok,
-		ClientIDInput:    cid,
-		QLPathInput:      qlPath,
-		QLSearchInput:    qlSearch,
-		QLNewFolderInput: qlNewFolder,
-		QLLastBrowseIdx:  -1,
-		BranchInput:      br,
-		TagInput:         tagName,
-		TagMsgInput:      tagMsg,
-		PRTitleInput:     prTitle,
-		PRBaseInput:      prBase,
-		PRBodyInput:      prBody,
-		IssueTitleInput:  issueTitle,
-		IssueBodyInput:   issueBody,
-		CommentInput:     commentInput,
-		EditTitleInput:   editTitle,
-		EditBodyInput:    editBody,
-		StashInput:       stash,
-		FontNameInput:    fontName,
-		FontSizeInput:    fontSize,
+		Kind:                ModalNone,
+		TokenInput:          tok,
+		ClientIDInput:       cid,
+		QLPathInput:         qlPath,
+		QLSearchInput:       qlSearch,
+		QLNewFolderInput:    qlNewFolder,
+		QLLastBrowseIdx:     -1,
+		BranchInput:         br,
+		TagInput:            tagName,
+		TagMsgInput:         tagMsg,
+		PRTitleInput:        prTitle,
+		PRBaseInput:         prBase,
+		PRBodyInput:         prBody,
+		IssueTitleInput:     issueTitle,
+		IssueBodyInput:      issueBody,
+		CommentInput:        commentInput,
+		EditTitleInput:      editTitle,
+		EditBodyInput:       editBody,
+		StashInput:          stash,
+		FontNameInput:       fontName,
+		FontSizeInput:       fontSize,
+		DuplicateIssueInput: dupIssue,
 	}
 }
 
@@ -455,6 +498,12 @@ func (m *App) closeModal() {
 	m.modal.LicensesViewH = 0
 	m.modal.LicensesTotal = 0
 	m.modal.FontFieldFocus = 0
+	m.modal.DuplicateIssueInput.Blur()
+	m.modal.DuplicateIssueInput.SetValue("")
+	m.modal.DuplicateTargetNumber = 0
+	m.modal.DuplicateStatusID = ""
+	m.modal.DuplicateStatusName = ""
+	m.modal.ImagePreview = imagePreviewState{}
 	m.modal.ErrorTitle = ""
 	m.modal.ErrorBody = ""
 	m.modal.ErrorOffset = 0
@@ -600,7 +649,7 @@ func (m *App) modalInnerWidthForKind() int {
 			}
 		}
 		boxW = clamp(want, 42, 54)
-	case ModalCreateBranch, ModalCreateTag, ModalStash, ModalPush, ModalLangPicker, ModalModelPicker, ModalSettings, ModalAppFont:
+	case ModalCreateBranch, ModalCreateTag, ModalStash, ModalPush, ModalLangPicker, ModalModelPicker, ModalSettings, ModalAppFont, ModalDuplicateIssue:
 		boxW = clamp(m.width-6, 44, 52)
 	case ModalThemePicker:
 		// Reserve both button paddings, the inter-group gap and the modal frame.
@@ -616,7 +665,7 @@ func (m *App) modalInnerWidthForKind() int {
 		boxW = clamp(m.width-6, 56, 72)
 	case ModalLicenses, ModalGitError:
 		boxW = clamp(m.width-6, 56, 74)
-	case ModalSideBySideDiff, ModalFilePreview, ModalQuickPreview:
+	case ModalSideBySideDiff, ModalFilePreview, ModalQuickPreview, ModalImagePreview:
 		boxW = clamp((m.width*92)/100, 48, max(48, m.width-4))
 	case ModalMergeConflict:
 		boxW = clamp((m.width*92)/100, 72, max(72, m.width-4))
@@ -780,6 +829,11 @@ func (m *App) renderSingleModalOverlay(bgView string) string {
 	case ModalQuickPreview:
 		innerH := clamp((m.height*86)/100-4, 12, max(12, m.height-6))
 		content = m.renderQuickPreviewModal(innerW, innerH)
+	case ModalImagePreview:
+		innerH := clamp((m.height*86)/100-4, 12, max(12, m.height-6))
+		content = m.renderImagePreviewModal(innerW, innerH)
+	case ModalDuplicateIssue:
+		content = m.renderDuplicateIssueModal(innerW)
 	case ModalGitError:
 		content = m.renderGitErrorModal(innerW)
 	case ModalMergeConflict:
@@ -2100,6 +2154,106 @@ func (m *App) renderEditGHItemModal(innerW int) string {
 	return strings.Join(lines, "\n")
 }
 
+func (m *App) renderDuplicateIssueModal(innerW int) string {
+	title := "Duplicate Issue"
+	label := "Duplicate of issue:"
+	if m.lang == "ko" {
+		title = "중복 이슈 지정"
+		label = "중복 대상 이슈 번호:"
+	}
+	lines := make([]string, 0, 10)
+	lines = append(lines, m.renderModalHeader("⧉ "+title, StyleModalTitle, innerW), m.modalDashDiv(innerW))
+	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
+	lbl := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextBright).Bold(true).Render("  " + label)
+	lines = append(lines, padStyledRight(lbl, innerW, ColorSidebarBg))
+	lines = append(lines, renderModalInputBoxFocus(&m.modal.DuplicateIssueInput, "# ", "issue number", innerW, true)...)
+	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
+	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
+	m.appendModalFooterRight(&lines, innerW, nil, []modalBtnSpec{
+		{ID: "modal:close", Label: m.tr.ConfirmCancelBtn},
+		{ID: "dup:submit", Label: m.tr.BtnSave, Primary: true},
+	})
+	return strings.Join(lines, "\n")
+}
+
+func (m *App) renderImagePreviewModal(innerW, innerH int) string {
+	ip := &m.modal.ImagePreview
+	title := strings.TrimSpace(ip.Title)
+	if title == "" {
+		title = "Image Preview"
+		if m.lang == "ko" {
+			title = "이미지 미리보기"
+		}
+	}
+	lines := make([]string, 0, innerH)
+	lines = append(lines, m.renderModalHeader("▣ "+truncateText(title, max(8, innerW-10)), StyleModalTitle, innerW), m.modalDashDiv(innerW))
+
+	bodyH := max(4, innerH-4)
+	ip.BodyH = bodyH
+	ip.BodyTopY = len(lines)
+	contentW := max(8, innerW-2)
+	ip.SBRelX = innerW - 2
+
+	switch {
+	case ip.Loading:
+		ip.RenderedLines = []string{
+			padStyledRight("", contentW, ColorSidebarBg),
+			padStyledRight(lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorBlue).Render("  ")+paintSolidBg(m.spinner.View(), ColorSidebarBg), contentW, ColorSidebarBg),
+		}
+	case strings.TrimSpace(ip.Err) != "":
+		errText := ip.Err
+		if m.lang == "ko" {
+			errText = "이미지를 불러올 수 없습니다: " + errText
+		} else {
+			errText = "Could not load image: " + errText
+		}
+		ip.RenderedLines = []string{
+			padStyledRight(lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorRed).Render("  "+truncateText(errText, max(8, contentW-4))), contentW, ColorSidebarBg),
+		}
+	default:
+		if ip.LastWidth != contentW || ip.LastTheme != m.theme.Name || ip.LastTransparent != TransparentMode || ip.RenderedLines == nil {
+			rawLines := strings.Split(strings.TrimSuffix(ip.Rendered, "\n"), "\n")
+			rendered := make([]string, 0, len(rawLines)+2)
+			rendered = append(rendered, padStyledRight("", contentW, ColorSidebarBg))
+			for _, il := range rawLines {
+				if il == "" {
+					continue
+				}
+				rendered = append(rendered, padStyledRight("  "+il, contentW, ColorSidebarBg))
+			}
+			if len(rendered) <= 1 && strings.TrimSpace(ip.Rendered) == "" {
+				rendered = append(rendered, padStyledRight("", contentW, ColorSidebarBg))
+			}
+			ip.RenderedLines = rendered
+			ip.LastWidth = contentW
+			ip.LastTheme = m.theme.Name
+			ip.LastTransparent = TransparentMode
+		}
+	}
+
+	ip.TotalRows = len(ip.RenderedLines)
+	maxOff := max(0, ip.TotalRows-bodyH)
+	ip.Offset = clamp(ip.Offset, 0, maxOff)
+	sb := renderScrollbarOn(bodyH, ip.TotalRows, ip.Offset, bodyH, ColorSidebarBg)
+	sbGap := padStyledRight(" ", 1, ColorSidebarBg)
+	var emptyRow string
+	if ip.Offset+bodyH > len(ip.RenderedLines) {
+		emptyRow = padStyledRight("", contentW, ColorSidebarBg)
+	}
+	for r := 0; r < bodyH; r++ {
+		idx := ip.Offset + r
+		row := emptyRow
+		if idx < len(ip.RenderedLines) {
+			row = ip.RenderedLines[idx]
+		}
+		lines = append(lines, row+sb[r]+sbGap)
+	}
+	m.appendModalFooterRight(&lines, innerW, nil, []modalBtnSpec{
+		{ID: "modal:close", Label: m.tr.BtnClose, Primary: true},
+	})
+	return strings.Join(lines, "\n")
+}
+
 func (m *App) renderStashModal(innerW int) string {
 	lines := make([]string, 0, 10)
 	lines = append(lines, m.renderModalHeader("◫ "+m.tr.ModalStashTitle, StyleModalTitle, innerW), m.modalDashDiv(innerW))
@@ -2861,6 +3015,7 @@ func (m *App) renderLangPickerModal(innerW int) string {
 
 func (m *App) renderAgentPickerModal(innerW int) string {
 	lines := make([]string, 0, 18)
+	m.modal.ModelHoverHits = m.modal.ModelHoverHits[:0]
 	lines = append(lines, m.renderModalHeader("✦ "+m.tr.ModalAgentTitle, StyleModalTitle, innerW), m.modalDashDiv(innerW))
 
 	agents := m.modal.Agents
@@ -3054,6 +3209,14 @@ func (m *App) renderAgentPickerModal(innerW int) string {
 					Y:  y,
 					ID: fmt.Sprintf("model:pick:%d", idx),
 				})
+				if lipgloss.Width(displayName) > nameAvail {
+					m.modal.ModelHoverHits = append(m.modal.ModelHoverHits, modalHoverHit{
+						X1:   leftW + 1,
+						X2:   leftW + 1 + rightContentW,
+						Y:    y,
+						Text: displayName,
+					})
+				}
 				rightCell = padStyledRight(markStr+nameStr, rightContentW, bg) + sb[r]
 			}
 		}
@@ -3071,6 +3234,7 @@ func (m *App) renderAgentPickerModal(innerW int) string {
 
 func (m *App) renderModelPickerModal(innerW int) string {
 	lines := make([]string, 0, 16)
+	m.modal.ModelHoverHits = m.modal.ModelHoverHits[:0]
 	lines = append(lines, m.renderModalHeader("◈ "+m.tr.ModalModelTitle, StyleModalTitle, innerW), m.modalDashDiv(innerW))
 	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
 
@@ -3153,6 +3317,14 @@ func (m *App) renderModelPickerModal(innerW int) string {
 			Y:  y,
 			ID: fmt.Sprintf("model:pick:%d", i),
 		})
+		if lipgloss.Width(displayName) > nameAvail {
+			m.modal.ModelHoverHits = append(m.modal.ModelHoverHits, modalHoverHit{
+				X1:   0,
+				X2:   contentW,
+				Y:    y,
+				Text: displayName,
+			})
+		}
 		lines = append(lines, padStyledRight(markStr+nameStr, contentW, bg)+sb[r])
 	}
 

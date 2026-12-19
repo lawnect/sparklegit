@@ -351,6 +351,8 @@ func (m *App) executeContextMenuItem(it contextMenuItem) tea.Cmd {
 		return m.triggerFileSearchCmd()
 	case "gh_change_item_state":
 		return m.confirmGHStateChange(it.Flag, it.Index, it.Payload)
+	case "gh_change_item_status":
+		return m.confirmGHPlanningStatusChange(it.Flag, it.Index, it.Payload, it.Payload2)
 	case "checkout":
 		if m.gitClient != nil && it.Payload != "" {
 			m.openCheckoutConfirm(it.Payload)

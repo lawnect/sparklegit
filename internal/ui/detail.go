@@ -73,6 +73,12 @@ type ghCommitHit struct {
 	ShortHash string
 }
 
+type ghStateBadgeHit struct {
+	Line int
+	X1   int
+	X2   int
+}
+
 type detailState struct {
 	ActiveTab          detailTab
 	DiffVP             viewport.Model
@@ -98,6 +104,7 @@ type detailState struct {
 	GHHeaderState      string
 	GHHeaderHits       []hitRegion
 	GHLabelHits        []ghLabelHit
+	GHStateBadgeHit    *ghStateBadgeHit
 	GHOpenURLHit       *ghURLBtnHit
 	GHCopyURLHit       *ghURLBtnHit
 	GHCommitHits       []ghCommitHit
@@ -570,7 +577,7 @@ const (
 	maxColorizeDiffLines = 10000
 	maxColorizeLineBytes = 8192
 	colorizeDiffCacheMax = 8
-	diffSpaces128         = "                                                                                                                                "
+	diffSpaces128        = "                                                                                                                                "
 )
 
 type colorizeDiffCacheKey struct {
@@ -1658,11 +1665,12 @@ func (d *detailState) hitTab(x int) string {
 }
 
 type ghMetaPair struct {
-	Label   string
-	Value   string
-	Color   lipgloss.Color
-	BadgeBg lipgloss.Color
-	Bold    bool
+	Label       string
+	Value       string
+	Color       lipgloss.Color
+	BadgeBg     lipgloss.Color
+	Bold        bool
+	StateAction bool
 }
 
 func (m *App) renderIssueDetailPane(width, height, contentW int, focused bool) string {
@@ -1680,9 +1688,13 @@ func (m *App) renderIssueDetailPane(width, height, contentW int, focused bool) s
 		stateColor = ColorPurple
 		stateBg = ColorBadgeRemoteBg
 	}
+	if iss.PlanningStatus != nil && strings.TrimSpace(iss.PlanningStatus.Name) != "" {
+		stateKey, stateColor, stateBg = planningStatusDisplay(iss.PlanningStatus)
+		stateText = m.planningStatusLabel(iss.PlanningStatus)
+	}
 	meta := []ghMetaPair{
 		{Label: m.tr.MetaAuthor, Value: "@" + iss.Author, Color: ColorTextBright},
-		{Label: m.tr.MetaState, Value: stateText, Color: stateColor, BadgeBg: stateBg, Bold: true},
+		{Label: m.tr.MetaState, Value: stateText, Color: stateColor, BadgeBg: stateBg, Bold: true, StateAction: true},
 		{Label: m.tr.MetaComments, Value: fmt.Sprintf("%d", iss.Comments), Color: ColorText},
 		{Label: m.tr.MetaDate, Value: formatRelativeTime(iss.UpdatedAt), Color: ColorTextMuted},
 	}
@@ -1718,9 +1730,15 @@ func (m *App) renderPRDetailPane(width, height, contentW int, focused bool) stri
 		stateColor = ColorTextMuted
 		stateBg = ColorButtonBg
 	}
+	stateAction := !strings.EqualFold(stateKey, "merged") && !strings.EqualFold(stateKey, "draft")
+	if !strings.EqualFold(pr.State, "merged") && pr.PlanningStatus != nil && strings.TrimSpace(pr.PlanningStatus.Name) != "" {
+		stateKey, stateColor, stateBg = planningStatusDisplay(pr.PlanningStatus)
+		stateText = m.planningStatusLabel(pr.PlanningStatus)
+		stateAction = true
+	}
 	meta := []ghMetaPair{
 		{Label: m.tr.MetaAuthor, Value: "@" + pr.Author, Color: ColorTextBright},
-		{Label: m.tr.MetaState, Value: stateText, Color: stateColor, BadgeBg: stateBg, Bold: true},
+		{Label: m.tr.MetaState, Value: stateText, Color: stateColor, BadgeBg: stateBg, Bold: true, StateAction: stateAction},
 		{Label: m.tr.MetaBranches, Value: fmt.Sprintf("%s → %s", pr.HeadRef, pr.BaseRef), Color: ColorPurple},
 		{Label: m.tr.MetaDate, Value: formatRelativeTime(pr.UpdatedAt), Color: ColorTextMuted},
 	}
@@ -1994,6 +2012,7 @@ func (m *App) renderGitHubDetailPane(kind string, number int, icon, itemState, f
 	m.detail.DetailImageLines = make(map[int]string)
 	m.detail.GHLabelHits = m.detail.GHLabelHits[:0]
 	m.detail.GHCommitHits = m.detail.GHCommitHits[:0]
+	m.detail.GHStateBadgeHit = nil
 	m.detail.GHOpenURLHit = nil
 	m.detail.GHCopyURLHit = nil
 	m.detail.GHCommentBtnLine = -1
@@ -2024,9 +2043,16 @@ func (m *App) renderGitHubDetailPane(kind string, number int, icon, itemState, f
 		} else {
 			valRendered = surfaceStyle(fg, ColorBg).Render(mp.Value)
 		}
-		row := "  " +
-			surfaceStyle(ColorTextMuted, ColorBg).Bold(true).Render(padRight(mp.Label, 11)) +
-			valRendered
+		prefix := "  " + surfaceStyle(ColorTextMuted, ColorBg).Bold(true).Render(padRight(mp.Label, 11))
+		row := prefix + valRendered
+		if mp.StateAction {
+			prefixW := lipgloss.Width(prefix)
+			m.detail.GHStateBadgeHit = &ghStateBadgeHit{
+				Line: curLineIdx,
+				X1:   prefixW,
+				X2:   prefixW + lipgloss.Width(valRendered),
+			}
+		}
 		writeContentLine(row, "")
 	}
 	if len(labels) > 0 {

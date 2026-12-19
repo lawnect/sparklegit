@@ -128,6 +128,151 @@ func (m *App) newActionLabel() string {
 	}
 }
 
+func localizePlanningStatusName(lang, name string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return ""
+	}
+	key := strings.ToLower(trimmed)
+	var table map[string]string
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "ko":
+		table = map[string]string{
+			"draft":       "초안",
+			"backlog":     "백로그",
+			"todo":        "할 일",
+			"in progress": "진행 중",
+			"in review":   "검토 중",
+			"done":        "완료",
+			"not planned": "계획 안 함",
+			"duplicate":   "중복",
+		}
+	case "ja":
+		table = map[string]string{
+			"draft":       "下書き",
+			"backlog":     "バックログ",
+			"todo":        "やること",
+			"in progress": "進行中",
+			"in review":   "レビュー中",
+			"done":        "完了",
+			"not planned": "対応予定なし",
+			"duplicate":   "重複",
+		}
+	case "zh-cn":
+		table = map[string]string{
+			"draft":       "草稿",
+			"backlog":     "待办列表",
+			"todo":        "待办事项",
+			"in progress": "进行中",
+			"in review":   "审核中",
+			"done":        "完成",
+			"not planned": "不打算处理",
+			"duplicate":   "重复",
+		}
+	case "zh-tw":
+		table = map[string]string{
+			"draft":       "草稿",
+			"backlog":     "待辦",
+			"todo":        "待辦事項",
+			"in progress": "進行中",
+			"in review":   "審核中",
+			"done":        "完成",
+			"not planned": "不打算處理",
+			"duplicate":   "重複",
+		}
+	case "es":
+		table = map[string]string{
+			"draft":       "Borrador",
+			"backlog":     "Backlog",
+			"todo":        "Por hacer",
+			"in progress": "En curso",
+			"in review":   "En revisión",
+			"done":        "Hecho",
+			"not planned": "No planificado",
+			"duplicate":   "Duplicado",
+		}
+	case "fr":
+		table = map[string]string{
+			"draft":       "Brouillon",
+			"backlog":     "Backlog",
+			"todo":        "À faire",
+			"in progress": "En cours",
+			"in review":   "En revue",
+			"done":        "Terminé",
+			"not planned": "Non prévu",
+			"duplicate":   "Doublon",
+		}
+	case "de":
+		table = map[string]string{
+			"draft":       "Entwurf",
+			"backlog":     "Backlog",
+			"todo":        "Zu erledigen",
+			"in progress": "In Arbeit",
+			"in review":   "In Prüfung",
+			"done":        "Erledigt",
+			"not planned": "Nicht geplant",
+			"duplicate":   "Duplikat",
+		}
+	}
+	if table != nil {
+		if localized, ok := table[key]; ok {
+			return localized
+		}
+	}
+	return trimmed
+}
+
+func (m *App) planningStatusLabel(st *github.PlanningStatus) string {
+	if st == nil {
+		return ""
+	}
+	lang := m.lang
+	if m.tr.Lang != "" {
+		lang = m.tr.Lang
+	}
+	return localizePlanningStatusName(lang, st.Name)
+}
+
+func planningStatusDisplay(st *github.PlanningStatus) (string, lipgloss.Color, lipgloss.Color) {
+	if st == nil {
+		return "open", ColorGreen, ColorDiffAddBg
+	}
+	key := strings.ToLower(strings.TrimSpace(st.Category.Key))
+	if strings.EqualFold(strings.TrimSpace(st.Category.State), "CLOSED") || key == "completed" || key == "not_planned" || key == "duplicate" {
+		return "closed", ColorPurple, ColorBadgeRemoteBg
+	}
+	switch key {
+	case "started":
+		return "open", ColorBlue, ColorDiffAddBg
+	case "planned":
+		return "open", ColorYellow, ColorDiffAddBg
+	default:
+		return "open", ColorGreen, ColorDiffAddBg
+	}
+}
+
+func planningStatusMenuVisual(st github.PlanningStatus) (string, lipgloss.Color) {
+	switch strings.ToLower(strings.TrimSpace(st.Category.Key)) {
+	case "backlog":
+		return "○", ColorTextMuted
+	case "planned":
+		return "◔", ColorYellow
+	case "started":
+		return "◐", ColorBlue
+	case "completed":
+		return "✓", ColorGreen
+	case "not_planned":
+		return "⊘", ColorTextMuted
+	case "duplicate":
+		return "⧉", ColorPurple
+	default:
+		if strings.EqualFold(st.Category.State, "CLOSED") {
+			return "✓", ColorPurple
+		}
+		return "●", ColorGreen
+	}
+}
+
 func (m *App) stateFilterLabel(state string) string {
 	switch m.tr.Lang {
 	case "ko":
@@ -382,6 +527,18 @@ func (m *App) renderIssuesPane(width, height int) string {
 	if contentW < 40 {
 		dateW = 0
 	}
+	maxCommentDigits := 0
+	for _, iss := range items {
+		if iss.Comments > 0 {
+			if d := len(strconv.Itoa(iss.Comments)); d > maxCommentDigits {
+				maxCommentDigits = d
+			}
+		}
+	}
+	commentW := 0
+	if maxCommentDigits > 0 {
+		commentW = maxCommentDigits + 3
+	}
 
 	m.issuesView.AuthorX1, m.issuesView.AuthorX2 = 0, 0
 	m.issuesView.DateX1, m.issuesView.DateX2 = 0, 0
@@ -464,7 +621,6 @@ func (m *App) renderIssuesPane(width, height int) string {
 				rightMetaW += dateW + 2
 			}
 		}
-
 		titleAvail := contentW - prefixW - rightMetaW
 		if titleAvail < 8 {
 			titleAvail = 8
@@ -477,24 +633,73 @@ func (m *App) renderIssuesPane(width, height int) string {
 		sep1 := rowStyle(fg, bg, isSel).Render(" ")
 
 		mKey := fmt.Sprintf("issue:%d", iss.Number)
-		titlePart := ""
-		if len(iss.Labels) > 0 && titleAvail >= 8 {
-			badge := lipgloss.NewStyle().
+		commentBadge := ""
+		rowCommentW := 0
+		if commentW > 0 && iss.Comments > 0 {
+			commentBadge = lipgloss.NewStyle().
+				Background(ColorButtonBg).
+				Foreground(ColorYellow).
+				Bold(true).
+				Render(fmt.Sprintf(" \uf075%d ", iss.Comments))
+			rowCommentW = lipgloss.Width(commentBadge)
+		}
+		labelBadge := ""
+		labelBadgeW := 0
+		if len(iss.Labels) > 0 {
+			labelBadge = lipgloss.NewStyle().
 				Background(ColorButtonBg).
 				Foreground(ColorBlue).
 				Render(m.compactLabelBadgeLabel(len(iss.Labels)))
-			badgeW := lipgloss.Width(badge)
-			textW := max(4, titleAvail-badgeW-1)
-			titlePart = m.renderMarqueeTitle(mKey, iss.Title, textW, isSel, titleStyle) + sep1 + badge
-			badgeX1 := prefixW + textW + 1
+			labelBadgeW = lipgloss.Width(labelBadge)
+		}
+		showComment := rowCommentW > 0 && titleAvail-rowCommentW-1 >= 4
+		showLabel := labelBadgeW > 0
+		if showLabel {
+			reserved := labelBadgeW + 1
+			if showComment {
+				reserved += rowCommentW + 1
+			}
+			if titleAvail-reserved < 4 {
+				showLabel = false
+			}
+		}
+		if !showComment && showLabel && titleAvail-labelBadgeW-1 < 4 {
+			showLabel = false
+		}
+		textW := titleAvail
+		if showComment {
+			textW -= rowCommentW + 1
+		}
+		if showLabel {
+			textW -= labelBadgeW + 1
+		}
+		textW = max(4, textW)
+		dispW := lipgloss.Width(iss.Title)
+		if dispW > textW {
+			dispW = textW
+		}
+		if dispW < 1 {
+			dispW = 1
+		}
+		titlePart := m.renderMarqueeTitle(mKey, iss.Title, dispW, isSel, titleStyle)
+		if showComment {
+			titlePart += sep1 + commentBadge
+		}
+		if showLabel {
+			titlePart += sep1 + labelBadge
+			badgeX1 := prefixW + dispW + 1
+			if showComment {
+				badgeX1 += rowCommentW + 1
+			}
 			m.issuesView.LabelBadgeHits = append(m.issuesView.LabelBadgeHits, labelBadgeHit{
 				X1:     badgeX1,
-				X2:     badgeX1 + badgeW,
+				X2:     badgeX1 + labelBadgeW,
 				Y:      2 + r,
 				Labels: iss.Labels,
 			})
-		} else {
-			titlePart = m.renderMarqueeTitle(mKey, iss.Title, titleAvail, isSel, titleStyle)
+		}
+		if padW := titleAvail - lipgloss.Width(titlePart); padW > 0 {
+			titlePart += titleStyle.Render(strings.Repeat(" ", padW))
 		}
 
 		row := numStr + titlePart
