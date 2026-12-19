@@ -240,6 +240,9 @@ private enum ShellEnvironmentBuilder {
             "/opt/homebrew/sbin",
             "/usr/local/bin",
             "\(homeDir)/.local/bin",
+            "\(homeDir)/.opencode/bin",
+            "\(homeDir)/.bun/bin",
+            "\(homeDir)/.antigravity/antigravity/bin",
             "\(homeDir)/go/bin"
         ]
 
