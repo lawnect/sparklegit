@@ -6404,3 +6404,25 @@ func TestSidebarBranchFolderCollapseExpandAndFilter(t *testing.T) {
 		t.Fatalf("expected filter to auto-expand ancestor folders for 'feat/sub/c', got %+v", filtered)
 	}
 }
+
+func TestCtrlTOpensQuickLaunchModal(t *testing.T) {
+	app := makeTestApp()
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 32})
+
+	if _, _ = app.Update(tea.KeyMsg{Type: tea.KeyCtrlT}); app.modal.Kind != ModalQuickLaunch {
+		t.Fatalf("expected Ctrl+T to open Quick Launch modal, got %v", app.modal.Kind)
+	}
+
+	app.modal.QLPathInput.SetValue("keep-me")
+	app.Update(tea.KeyMsg{Type: tea.KeyCtrlT})
+	if app.modal.Kind != ModalQuickLaunch || app.modal.QLPathInput.Value() != "keep-me" {
+		t.Fatalf("expected Ctrl+T in Quick Launch to keep existing state, kind=%v value=%q", app.modal.Kind, app.modal.QLPathInput.Value())
+	}
+
+	app.closeModal()
+	app.sidebar.Filter.Focus()
+	app.Update(tea.KeyMsg{Type: tea.KeyCtrlT})
+	if app.modal.Kind != ModalQuickLaunch {
+		t.Fatalf("expected Ctrl+T with sidebar filter focused to open Quick Launch modal, got %v", app.modal.Kind)
+	}
+}

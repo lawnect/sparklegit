@@ -2401,6 +2401,13 @@ func (m *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	if key == "ctrl+t" {
+		if m.modal.Kind == ModalQuickLaunch {
+			return m, nil
+		}
+		return m, m.openQuickLaunchModal()
+	}
+
 	if m.modal.Kind != ModalNone {
 		return m.handleModalKey(msg)
 	}

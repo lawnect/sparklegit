@@ -248,7 +248,7 @@ SparkleGit supports **full mouse interaction** — click tabs, drag pane divider
 | Key | Action |
 | :--- | :--- |
 | `W` | Open / return to the Welcome Launcher |
-| `Ctrl+K` / `[+]` | Quick Launch / Folder Explorer / Clone from GitHub |
+| `Ctrl+K` / `Ctrl+T` / `[+]` | Quick Launch / Folder Explorer / Clone from GitHub (`⌘T` in the macOS app) |
 | `Ctrl+B` / `\` | Toggle Sidebar visibility |
 | `[` / `]` | Resize Sidebar width (or drag the border with mouse) |
 | `e` | Toggle Sidebar between `Git` and `Files` Explorer |

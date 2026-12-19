@@ -376,6 +376,12 @@ final class SparkleGitWindowController: NSWindowController, LocalProcessTerminal
         fatalError("init(coder:) has not been implemented")
     }
 
+    func sendNewTabShortcut() {
+        guard !processExited else { return }
+        // Ctrl+T (0x14) → the TUI's new-tab action (Quick Launch modal), same as clicking "+".
+        terminalView.process.send(data: [0x14][...])
+    }
+
     func launchAndShow() {
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
@@ -650,6 +656,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openWindow(in: homeDirectory())
     }
 
+    @objc func newTab(_ sender: Any?) {
+        activeWindowController()?.sendNewTabShortcut()
+    }
+
     @objc func openFolder(_ sender: Any?) {
         let panel = NSOpenPanel()
         panel.title = "Open Folder"
@@ -828,8 +838,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func openWindow(in directory: String) {
-        let controller = SparkleGitWindowController(
+    private func makeWindowController(in directory: String) -> SparkleGitWindowController {
+        SparkleGitWindowController(
             directory: directory,
             onClose: { [weak self] closed in
                 self?.windowControllers.removeAll { $0 === closed }
@@ -841,9 +851,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         )
+    }
+
+    private func openWindow(in directory: String) {
+        let controller = makeWindowController(in: directory)
         windowControllers.append(controller)
         NSApp.activate(ignoringOtherApps: true)
         controller.launchAndShow()
+    }
+
+    private func activeWindowController() -> SparkleGitWindowController? {
+        if let keyWindow = NSApp.keyWindow,
+           let match = windowControllers.first(where: { $0.window === keyWindow }) {
+            return match
+        }
+        if let mainWindow = NSApp.mainWindow,
+           let match = windowControllers.first(where: { $0.window === mainWindow }) {
+            return match
+        }
+        return windowControllers.first(where: { $0.window?.isKeyWindow == true })
     }
 
     private func homeDirectory() -> String {
@@ -898,6 +924,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             withTitle: "New Window",
             action: #selector(newWindow(_:)),
             keyEquivalent: "n"
+        )
+        fileMenu.addItem(
+            withTitle: "New Tab",
+            action: #selector(newTab(_:)),
+            keyEquivalent: "t"
         )
         fileMenu.addItem(
             withTitle: "Open Folder…",
