@@ -4373,6 +4373,9 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, cmd
 			}
 		}
+		if m.modal.QLTab == 1 && key == "shift+tab" {
+			return m, m.openCloneDestPickerModal()
+		}
 		if key == "tab" {
 			return m, m.switchQuickLaunchTab((m.modal.QLTab + 1) % 2)
 		}
@@ -4452,6 +4455,44 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.modal.QLCursor = 0
 			return m, cmd
 		}
+
+	case ModalCloneDestPicker:
+		entries := m.modal.CloneDestEntries
+		switch key {
+		case "up", "k":
+			if len(entries) > 0 {
+				m.modal.CloneDestCursor = clamp(m.modal.CloneDestCursor-1, 0, len(entries)-1)
+			}
+		case "down", "j":
+			if len(entries) > 0 {
+				m.modal.CloneDestCursor = clamp(m.modal.CloneDestCursor+1, 0, len(entries)-1)
+			}
+		case "backspace", "left", "h":
+			parent := filepath.Dir(m.modal.CloneDestDir)
+			if parent != m.modal.CloneDestDir {
+				m.loadCloneDestDir(parent)
+			}
+		case "right", "l":
+			if len(entries) > 0 {
+				e := entries[clamp(m.modal.CloneDestCursor, 0, len(entries)-1)]
+				m.loadCloneDestDir(e.Path)
+			}
+		case "enter":
+			if len(entries) > 0 {
+				e := entries[clamp(m.modal.CloneDestCursor, 0, len(entries)-1)]
+				if e.IsParent {
+					parent := filepath.Dir(m.modal.CloneDestDir)
+					if parent != m.modal.CloneDestDir {
+						m.loadCloneDestDir(parent)
+					}
+				} else {
+					m.loadCloneDestDir(e.Path)
+				}
+			}
+		case "s", "ctrl+s":
+			return m, m.selectCloneDestDir()
+		}
+		return m, nil
 
 	case ModalCreateBranch:
 		if key == "enter" {
@@ -4984,7 +5025,12 @@ func (m *App) submitQuickLaunch(fromOpenButton bool) tea.Cmd {
 		kind, typed := m.qlPathInputKind()
 		switch kind {
 		case qlInputGitURL:
-			destDir := filepath.Join(m.defaultCloneBaseDir(), repoNameFromCloneURL(typed))
+			baseDir, err := m.ensureQLCloneDestDir()
+			if err != nil {
+				m.modal.QLError = err.Error()
+				return nil
+			}
+			destDir := filepath.Join(baseDir, repoNameFromCloneURL(typed))
 			m.busy = true
 			m.modal.QLError = ""
 			m.statusMsg = fmt.Sprintf(m.tr.StatusCloning, typed)
@@ -5055,9 +5101,10 @@ func (m *App) submitQuickLaunch(fromOpenButton bool) tea.Cmd {
 		return nil
 	}
 	repo := filtered[clamp(m.modal.QLCursor, 0, len(filtered)-1)]
-	baseDir := m.workspaceDir()
-	if baseDir == "" {
-		baseDir, _ = os.UserHomeDir()
+	baseDir, err := m.ensureQLCloneDestDir()
+	if err != nil {
+		m.modal.QLError = err.Error()
+		return nil
 	}
 	destDir := filepath.Join(baseDir, repo.Name)
 	m.busy = true
@@ -5225,6 +5272,9 @@ func (m *App) dismissActiveModal() tea.Cmd {
 		m.restoreConflictModal(m.modal.Confirm.ConflictReturn)
 		return nil
 	}
+	if m.modal.Kind == ModalCloneDestPicker {
+		return m.returnToQuickLaunchFromCloneDest()
+	}
 	cmd := m.revertThemePreviewIfNeeded()
 	m.closeModal()
 	return cmd
@@ -5234,6 +5284,9 @@ func (m *App) dismissModalBackOrClose() tea.Cmd {
 	if m.modal.Kind == ModalConfirm && m.modal.Confirm.ConflictReturn != nil {
 		m.restoreConflictModal(m.modal.Confirm.ConflictReturn)
 		return nil
+	}
+	if m.modal.Kind == ModalCloneDestPicker {
+		return m.returnToQuickLaunchFromCloneDest()
 	}
 	cmd := m.revertThemePreviewIfNeeded()
 	if m.modal.ReturnToSettings {
@@ -5452,6 +5505,15 @@ func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				maxOff := max(0, len(filtered)-9)
 				m.modal.QLOffset = clamp(m.modal.QLOffset+delta, 0, maxOff)
 			}
+		}
+		if m.modal.Kind == ModalCloneDestPicker {
+			if delta < 0 {
+				delta = -2
+			} else {
+				delta = 2
+			}
+			maxOff := max(0, len(m.modal.CloneDestEntries)-max(1, m.modal.CloneDestViewH))
+			m.modal.CloneDestOffset = clamp(m.modal.CloneDestOffset+delta, 0, maxOff)
 		}
 		if m.modal.Kind == ModalLangPicker {
 			if delta < 0 {
@@ -5834,6 +5896,12 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 			m.openInitRepoConfirm(dir)
 		}
 		return nil
+	case "ql:pick_dest":
+		return m.openCloneDestPickerModal()
+	case "clone_dest:select":
+		return m.selectCloneDestDir()
+	case "clone_dest:default":
+		return m.resetCloneDestDefault()
 	case "ql:submit":
 		return m.submitQuickLaunch(true)
 	case "ai_helper:clear":
@@ -5979,6 +6047,27 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 					m.modal.QLLastBrowseIdx = -1
 					m.modal.QLPathInput.SetValue("")
 					m.loadQLBrowseDir(e.Path)
+				}
+			}
+		} else if strings.HasPrefix(id, "cd:dir:") {
+			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "cd:dir:")); err == nil {
+				entries := m.modal.CloneDestEntries
+				if idx >= 0 && idx < len(entries) {
+					e := entries[idx]
+					if e.IsParent {
+						parent := filepath.Dir(m.modal.CloneDestDir)
+						if parent != m.modal.CloneDestDir {
+							m.loadCloneDestDir(parent)
+						}
+						return nil
+					}
+					if m.modal.CloneDestCursor == idx && e.IsGitRepo {
+						// double clicking/selecting path still enters; plain click selects
+					}
+					m.modal.CloneDestCursor = idx
+					if e.IsGitRepo {
+						m.loadCloneDestDir(e.Path)
+					}
 				}
 			}
 		} else if strings.HasPrefix(id, "theme:pick:") {
@@ -9312,6 +9401,7 @@ func (m *App) openQuickLaunchModal() tea.Cmd {
 	m.modal.QLLastBrowseIdx = -1
 	m.modal.QLError = ""
 	m.modal.QLPathInput.SetValue("")
+	m.modal.QLCloneDest = ""
 	m.loadQLBrowseDir(m.workspaceDir())
 	return m.modal.QLPathInput.Focus()
 }

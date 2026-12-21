@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -154,4 +156,122 @@ func TestModelPickerLongNameHoverTooltip(t *testing.T) {
 	if !app.hoverTooltip.Active || app.hoverTooltip.Text != longModel {
 		t.Fatalf("expected hover tooltip with full model name %q, got %+v", longModel, app.hoverTooltip)
 	}
+}
+
+func TestQuickLaunchCloneDestinationEditable(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	app := makeTestApp()
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	app.cfg.GitHub.AccessToken = "tok"
+	app.cfg.GitHub.Username = "papership"
+	workspace := t.TempDir()
+	app.cfg.WorkspaceDir = workspace
+	app.cfg.DefaultCloneDir = "/tmp" // legacy default_clone_dir must not override main workspace
+	app.ghClient = github.NewClient("tok")
+	app.welcome.Active = false
+
+	app.openQuickLaunchModal()
+	app.switchQuickLaunchTab(1)
+	view := ansi.Strip(app.View())
+	if !strings.Contains(view, "클론 위치") || !strings.Contains(view, "→ ") {
+		t.Fatalf("expected clone destination line in clone tab:\n%s", view)
+	}
+	if !strings.Contains(view, "폴더 선택") {
+		t.Fatalf("expected '폴더 선택' button in clone tab footer:\n%s", view)
+	}
+	foundPickHit := false
+	for _, h := range app.modal.RelHits {
+		if h.ID == "ql:pick_dest" {
+			foundPickHit = true
+			break
+		}
+	}
+	if !foundPickHit {
+		t.Fatalf("expected ql:pick_dest hit region, got %+v", app.modal.RelHits)
+	}
+
+	// With no custom folder selected, both GitHub clone and URL clone default to main workspace.
+	if app.qlCloneDestBaseDir() != workspace {
+		t.Fatalf("default clone base = %q, want main workspace %q", app.qlCloneDestBaseDir(), workspace)
+	}
+
+	// Clicking the pick button opens a separate folder picker modal.
+	app.handleModalAction("ql:pick_dest")
+	if app.modal.Kind != ModalCloneDestPicker {
+		t.Fatalf("expected ModalCloneDestPicker, got %v", app.modal.Kind)
+	}
+	pickerView := ansi.Strip(app.View())
+	if !strings.Contains(pickerView, "클론 저장 폴더 선택") || !strings.Contains(pickerView, "이 폴더 선택") {
+		t.Fatalf("expected folder picker dialog contents:\n%s", pickerView)
+	}
+
+	// Navigate and select a different folder.
+	altParent := t.TempDir()
+	alt := filepath.Join(altParent, "custom-clones")
+	if err := os.MkdirAll(filepath.Join(alt, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	app.loadCloneDestDir(altParent)
+	if len(app.modal.CloneDestEntries) == 0 {
+		t.Fatalf("expected entries in clone dest picker")
+	}
+	foundAlt := false
+	for i, e := range app.modal.CloneDestEntries {
+		if e.Name == "custom-clones" {
+			app.modal.CloneDestCursor = i
+			foundAlt = true
+			break
+		}
+	}
+	if !foundAlt {
+		t.Fatalf("expected custom-clones entry in %+v", app.modal.CloneDestEntries)
+	}
+	// Enter descends into the selected folder.
+	app.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if filepath.Clean(app.modal.CloneDestDir) != filepath.Clean(alt) {
+		t.Fatalf("expected Enter to descend into %s, got %s", alt, app.modal.CloneDestDir)
+	}
+	app.handleModalAction("clone_dest:select")
+	if app.modal.Kind != ModalQuickLaunch || app.modal.QLTab != 1 {
+		t.Fatalf("expected select to return to GitHub clone tab, got kind=%v tab=%d", app.modal.Kind, app.modal.QLTab)
+	}
+	if filepath.Clean(app.qlCloneDestBaseDir()) != filepath.Clean(alt) {
+		t.Fatalf("expected selected clone base %s, got %s", alt, app.qlCloneDestBaseDir())
+	}
+	if got := filepath.Join(app.qlCloneDestBaseDir(), repoNameFromCloneURL("https://github.com/lawnect/sample.git")); !strings.HasPrefix(got, alt) {
+		t.Fatalf("expected URL clone into %s, got %s", alt, got)
+	}
+
+	// Esc in the picker cancels and keeps the previous destination.
+	app.openQuickLaunchModal()
+	app.switchQuickLaunchTab(1)
+	if filepath.Clean(app.qlCloneDestBaseDir()) != filepath.Clean(workspace) {
+		t.Fatalf("expected reopened modal to default to main workspace, got %s", app.qlCloneDestBaseDir())
+	}
+	app.handleModalAction("ql:pick_dest")
+	app.loadCloneDestDir(altParent)
+	app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if app.modal.Kind != ModalQuickLaunch || app.modal.QLTab != 1 {
+		t.Fatalf("expected Esc to return to Quick Launch clone tab, got kind=%v tab=%d", app.modal.Kind, app.modal.QLTab)
+	}
+	if filepath.Clean(app.qlCloneDestBaseDir()) != filepath.Clean(workspace) {
+		t.Fatalf("expected cancelled picker to keep main workspace, got %s", app.qlCloneDestBaseDir())
+	}
+}
+
+func mustAbsExpandHome(t *testing.T, raw string) string {
+	t.Helper()
+	p := raw
+	if strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		p = filepath.Join(home, p[2:])
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return abs
 }

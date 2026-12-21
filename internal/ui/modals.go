@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"sort"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/papership/sparklegit/internal/ai"
@@ -50,6 +52,7 @@ const (
 	ModalGitError
 	ModalMergeConflict
 	ModalDuplicateIssue
+	ModalCloneDestPicker
 )
 
 type modalHit struct {
@@ -197,6 +200,7 @@ type modalState struct {
 	QLTab            int // 0 = Folder Explorer, 1 = Clone from GitHub
 	QLPathInput      textinput.Model
 	QLSearchInput    textinput.Model
+	QLCloneDest      string
 	QLNewFolderMode  bool
 	QLNewFolderInput textinput.Model
 	QLBrowseDir      string
@@ -305,6 +309,16 @@ type modalState struct {
 
 	// Image preview modal
 	ImagePreview imagePreviewState
+
+	// Clone destination folder picker modal
+	CloneDestDir     string
+	CloneDestEntries []browseEntry
+	CloneDestCursor  int
+	CloneDestOffset  int
+	CloneDestViewH   int
+	CloneDestTopY    int
+	CloneDestSBRelX  int
+	CloneDestError   string
 
 	// Push modal
 	Push pushModalState
@@ -488,6 +502,7 @@ func (m *App) closeModal() {
 	m.modal.QLError = ""
 	m.modal.QLNewFolderMode = false
 	m.modal.QLNewFolderInput.Blur()
+	m.modal.QLCloneDest = ""
 	m.modal.QLLastBrowseIdx = -1
 	m.modal.BranchStartPoint = ""
 	m.modal.TagTarget = ""
@@ -504,6 +519,14 @@ func (m *App) closeModal() {
 	m.modal.DuplicateStatusID = ""
 	m.modal.DuplicateStatusName = ""
 	m.modal.ImagePreview = imagePreviewState{}
+	m.modal.CloneDestDir = ""
+	m.modal.CloneDestEntries = nil
+	m.modal.CloneDestCursor = 0
+	m.modal.CloneDestOffset = 0
+	m.modal.CloneDestViewH = 0
+	m.modal.CloneDestTopY = 0
+	m.modal.CloneDestSBRelX = 0
+	m.modal.CloneDestError = ""
 	m.modal.ErrorTitle = ""
 	m.modal.ErrorBody = ""
 	m.modal.ErrorOffset = 0
@@ -651,6 +674,8 @@ func (m *App) modalInnerWidthForKind() int {
 		boxW = clamp(want, 42, 54)
 	case ModalCreateBranch, ModalCreateTag, ModalStash, ModalPush, ModalLangPicker, ModalModelPicker, ModalSettings, ModalAppFont, ModalDuplicateIssue:
 		boxW = clamp(m.width-6, 44, 52)
+	case ModalCloneDestPicker:
+		boxW = clamp(m.width-6, 52, 66)
 	case ModalThemePicker:
 		// Reserve both button paddings, the inter-group gap and the modal frame.
 		toggleW := lipgloss.Width("◌ "+m.tr.WelcomeTransparent+": OFF") + 2
@@ -834,6 +859,8 @@ func (m *App) renderSingleModalOverlay(bgView string) string {
 		content = m.renderImagePreviewModal(innerW, innerH)
 	case ModalDuplicateIssue:
 		content = m.renderDuplicateIssueModal(innerW)
+	case ModalCloneDestPicker:
+		content = m.renderCloneDestPickerModal(innerW)
 	case ModalGitError:
 		content = m.renderGitErrorModal(innerW)
 	case ModalMergeConflict:
@@ -1490,7 +1517,7 @@ func (m *App) renderQuickLaunchModal(innerW int) string {
 		submitLbl := m.tr.BtnQuick
 		if inputKind == qlInputGitURL {
 			submitLbl = m.tr.BtnClone
-			dest := filepath.Join(m.defaultCloneBaseDir(), repoNameFromCloneURL(typed))
+			dest := filepath.Join(m.qlCloneDestBaseDir(), repoNameFromCloneURL(typed))
 			hint := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorBlue).Render(
 				"  ☁ " + truncateText("→ "+shortenHome(dest), max(12, innerW-6)),
 			)
@@ -1704,8 +1731,33 @@ func (m *App) renderQuickLaunchModal(innerW int) string {
 		}
 	}
 
-	destHint := "→ " + shortenHome(m.workspaceDir())
-	renderFooterBar("", destHint, m.tr.BtnClone, true, false)
+	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
+	destText := "  " + strings.TrimSpace(m.tr.ModalQLDestPrefix) + " → " + shortenHome(m.qlCloneDestBaseDir())
+	pickText := "Choose Folder"
+	if m.lang == "ko" || m.tr.Lang == "ko" {
+		pickText = "폴더 선택"
+	}
+	pickLbl := " " + pickText + " "
+	pickBtn := lipgloss.NewStyle().
+		Background(ColorButtonBg).
+		Foreground(ColorBlue).
+		Bold(true).
+		Padding(0, 1).
+		Render(pickLbl)
+	pickW := lipgloss.Width(pickBtn)
+	destStyled := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextBright).Bold(true).
+		Render(truncateText(destText, max(10, innerW-pickW-2)))
+	destGap := max(1, innerW-lipgloss.Width(destStyled)-pickW)
+	destY := len(lines)
+	m.modal.RelHits = append(m.modal.RelHits, modalHit{
+		X1: innerW - pickW,
+		X2: innerW,
+		Y:  destY,
+		ID: "ql:pick_dest",
+	})
+	lines = append(lines, padStyledRight(destStyled+lipgloss.NewStyle().Background(ColorSidebarBg).Render(strings.Repeat(" ", destGap))+pickBtn, innerW, ColorSidebarBg))
+
+	renderFooterBar("", "", m.tr.BtnClone, true, false)
 	return strings.Join(lines, "\n")
 }
 
@@ -1773,17 +1825,121 @@ func (m *App) filteredQLEntries() []browseEntry {
 	return out
 }
 
-func (m *App) defaultCloneBaseDir() string {
-	if m.cfg != nil && strings.TrimSpace(m.cfg.DefaultCloneDir) != "" {
-		return m.cfg.DefaultCloneDir
+func (m *App) openCloneDestPickerModal() tea.Cmd {
+	startDir := m.qlCloneDestBaseDir()
+	if startDir == "." || strings.TrimSpace(startDir) == "" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			startDir = home
+		}
 	}
+	m.modal.CloneDestDir = ""
+	m.modal.CloneDestError = ""
+	m.modal.CloneDestCursor = 0
+	m.modal.CloneDestOffset = 0
+	m.loadCloneDestDir(startDir)
+	m.modal.Kind = ModalCloneDestPicker
+	return nil
+}
+
+func (m *App) loadCloneDestDir(dir string) {
+	if strings.TrimSpace(dir) == "" {
+		dir = m.defaultCloneBaseDir()
+	}
+	resolved, entries := readBrowseDirEntries(dir)
+	if abs, err := filepath.Abs(resolved); err == nil {
+		resolved = abs
+	}
+	m.modal.CloneDestDir = resolved
+	m.modal.CloneDestEntries = entries
+	m.modal.CloneDestCursor = 0
+	m.modal.CloneDestOffset = 0
+	m.modal.CloneDestError = ""
+}
+
+func (m *App) returnToQuickLaunchFromCloneDest() tea.Cmd {
+	if m.modal.Kind != ModalCloneDestPicker {
+		return nil
+	}
+	m.modal.Kind = ModalQuickLaunch
+	m.modal.QLTab = 1
+	m.modal.QLCursor = 0
+	m.modal.CloneDestEntries = nil
+	return m.modal.QLSearchInput.Focus()
+}
+
+func (m *App) selectCloneDestDir() tea.Cmd {
+	if m.modal.Kind != ModalCloneDestPicker {
+		return nil
+	}
+	dir := strings.TrimSpace(m.modal.CloneDestDir)
+	if dir == "" {
+		m.modal.CloneDestError = "select a folder"
+		return nil
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		m.modal.CloneDestError = "directory not found"
+		return nil
+	}
+	m.modal.QLCloneDest = dir
+	m.modal.CloneDestEntries = nil
+	m.modal.Kind = ModalQuickLaunch
+	m.modal.QLTab = 1
+	m.modal.QLCursor = 0
+	m.modal.QLError = ""
+	return m.modal.QLSearchInput.Focus()
+}
+
+func (m *App) resetCloneDestDefault() tea.Cmd {
+	m.modal.QLCloneDest = ""
+	m.modal.CloneDestEntries = nil
+	m.modal.Kind = ModalQuickLaunch
+	m.modal.QLTab = 1
+	m.modal.QLCursor = 0
+	m.modal.QLError = ""
+	return m.modal.QLSearchInput.Focus()
+}
+
+func (m *App) defaultCloneBaseDir() string {
 	if ws := m.workspaceDir(); ws != "" {
 		return ws
 	}
-	if m.modal.QLBrowseDir != "" {
-		return m.modal.QLBrowseDir
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return home
 	}
 	return "."
+}
+
+func (m *App) qlCloneDestBaseDir() string {
+	raw := strings.TrimSpace(m.modal.QLCloneDest)
+	if raw == "" {
+		raw = m.defaultCloneBaseDir()
+	}
+	if abs, err := filepath.Abs(raw); err == nil {
+		raw = abs
+	}
+	return raw
+}
+
+func (m *App) ensureQLCloneDestDir() (string, error) {
+	raw := m.qlCloneDestBaseDir()
+	if raw == "" {
+		return "", fmt.Errorf("clone destination is empty")
+	}
+	if err := os.MkdirAll(raw, 0o755); err != nil {
+		return "", err
+	}
+	info, err := os.Stat(raw)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("not a directory: %s", raw)
+	}
+	return raw, nil
 }
 
 func repoNameFromCloneURL(raw string) string {
@@ -2250,6 +2406,134 @@ func (m *App) renderImagePreviewModal(innerW, innerH int) string {
 	}
 	m.appendModalFooterRight(&lines, innerW, nil, []modalBtnSpec{
 		{ID: "modal:close", Label: m.tr.BtnClose, Primary: true},
+	})
+	return strings.Join(lines, "\n")
+}
+
+func (m *App) cloneDestPickerText(key string) string {
+	ko := m.lang == "ko" || m.tr.Lang == "ko"
+	switch key {
+	case "title":
+		if ko {
+			return "클론 저장 폴더 선택"
+		}
+		return "Choose Clone Destination"
+	case "select":
+		if ko {
+			return "이 폴더 선택"
+		}
+		return "Select This Folder"
+	case "default":
+		if ko {
+			return "기본 위치로"
+		}
+		return "Use Default"
+	case "current":
+		if ko {
+			return "현재 폴더:"
+		}
+		return "Current folder:"
+	case "empty":
+		if ko {
+			return "(하위 폴더가 없습니다)"
+		}
+		return "(no subfolders)"
+	case "hints":
+		if ko {
+			return "[↑/↓] 이동  [Enter/→] 폴더 열기  [Bksp/←] 상위  [s] 선택  [Esc] 취소"
+		}
+		return "[↑/↓] Move  [Enter/→] Open folder  [Bksp/←] Up  [s] Select  [Esc] Cancel"
+	default:
+		return key
+	}
+}
+
+func (m *App) renderCloneDestPickerModal(innerW int) string {
+	lines := make([]string, 0, 20)
+	lines = append(lines, m.renderModalHeader("▣ "+m.cloneDestPickerText("title"), StyleModalTitle, innerW), m.modalDashDiv(innerW))
+	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
+
+	cur := shortenHome(m.modal.CloneDestDir)
+	curLine := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextBright).Bold(true).
+		Render("  " + m.cloneDestPickerText("current") + " " + truncateText(cur, max(10, innerW-6)))
+	lines = append(lines, padStyledRight(curLine, innerW, ColorSidebarBg))
+	if m.modal.CloneDestError != "" {
+		errLine := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorRed).
+			Render("  " + truncateText(m.modal.CloneDestError, max(10, innerW-4)))
+		lines = append(lines, padStyledRight(errLine, innerW, ColorSidebarBg))
+	}
+	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
+
+	maxShow := 10
+	contentW := max(10, innerW-2)
+	entries := m.modal.CloneDestEntries
+	viewH := maxShow
+	if len(entries) > 0 && len(entries) < viewH {
+		viewH = len(entries)
+	}
+	m.modal.CloneDestViewH = viewH
+	m.modal.CloneDestTopY = len(lines)
+	m.modal.CloneDestSBRelX = innerW - 2
+	m.modal.CloneDestCursor = clamp(m.modal.CloneDestCursor, 0, max(0, len(entries)-1))
+	if m.modal.CloneDestCursor < m.modal.CloneDestOffset {
+		m.modal.CloneDestOffset = m.modal.CloneDestCursor
+	}
+	if m.modal.CloneDestCursor >= m.modal.CloneDestOffset+max(1, viewH) {
+		m.modal.CloneDestOffset = m.modal.CloneDestCursor - max(1, viewH) + 1
+	}
+	maxOff := max(0, len(entries)-max(1, viewH))
+	m.modal.CloneDestOffset = clamp(m.modal.CloneDestOffset, 0, maxOff)
+
+	if len(entries) == 0 {
+		lines = append(lines, renderEmptyState(innerW, 4, "▣", m.cloneDestPickerText("empty"), ColorSidebarBg)...)
+	} else {
+		sb := renderModalScrollbar(viewH, len(entries), m.modal.CloneDestOffset)
+		for r := 0; r < viewH; r++ {
+			idx := m.modal.CloneDestOffset + r
+			if idx >= len(entries) {
+				break
+			}
+			e := entries[idx]
+			isSel := idx == m.modal.CloneDestCursor
+			bg := ColorSidebarBg
+			fg := ColorText
+			icon := "\ue5ff "
+			iconFg := ColorBlue
+			if e.IsParent {
+				icon = "↩ "
+				iconFg = ColorTextMuted
+			}
+			if isSel {
+				bg = ColorSelectionDim
+				fg = ColorTextBright
+			}
+			lead := lipgloss.NewStyle().Background(bg).Render("  ")
+			icStr := lipgloss.NewStyle().Background(bg).Foreground(iconFg).Render(icon)
+			nameAvail := max(8, contentW-2-lipgloss.Width(icStr)-2)
+			nameStr := lipgloss.NewStyle().Background(bg).Foreground(fg).Bold(isSel).
+				Render(truncateText(e.Name, nameAvail))
+			rowY := len(lines)
+			m.modal.RelHits = append(m.modal.RelHits, modalHit{
+				X1: 0,
+				X2: contentW,
+				Y:  rowY,
+				ID: fmt.Sprintf("cd:dir:%d", idx),
+			})
+			lines = append(lines, padStyledRight(lead+icStr+nameStr, contentW, bg)+sb[r]+padStyledRight("", innerW-contentW-1, ColorSidebarBg))
+		}
+	}
+
+	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
+	hints := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextMuted).
+		Render("  " + truncateText(m.cloneDestPickerText("hints"), max(10, innerW-4)))
+	lines = append(lines, padStyledRight(hints, innerW, ColorSidebarBg))
+
+	m.appendModalFooterRight(&lines, innerW, &modalBtnSpec{
+		ID:    "clone_dest:default",
+		Label: m.cloneDestPickerText("default"),
+	}, []modalBtnSpec{
+		{ID: "modal:close", Label: m.tr.ConfirmCancelBtn},
+		{ID: "clone_dest:select", Label: m.cloneDestPickerText("select"), Primary: true},
 	})
 	return strings.Join(lines, "\n")
 }
