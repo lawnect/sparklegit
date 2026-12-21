@@ -2,6 +2,7 @@ import AppKit
 import CoreText
 import Foundation
 import SwiftTerm
+import WebKit
 
 private enum DefaultsKey {
     static let fontName = "fontName"
@@ -226,6 +227,7 @@ private enum ShellEnvironmentBuilder {
         env["SPARKLEGIT_APP_FONT"] = savedFontName() ?? defaultTerminalFontName()
         env["SPARKLEGIT_APP_FONT_SIZE"] = formatFontSize(savedFontSize())
         env["SPARKLEGIT_APP_FONT_FILE"] = fontFileURL.path
+        env["SPARKLEGIT_APP_REQUEST_FILE"] = NativeModalRequestSync.fileURL().path
 
         return env
             .sorted { $0.key < $1.key }
@@ -308,6 +310,399 @@ private enum ShellEnvironmentBuilder {
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         let output = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (output?.isEmpty == false) ? output : nil
+    }
+}
+
+private struct NativeModalRequest: Codable {
+    var kind: String?
+    var url: String?
+    var title: String?
+}
+
+private enum NativeModalRequestSync {
+    static func fileURL() -> URL {
+        let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        let appDir = baseDir.appendingPathComponent("sparklegit", isDirectory: true)
+        try? FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        return appDir.appendingPathComponent("native_modal_request.json", isDirectory: false)
+    }
+}
+
+final class NativeSheetWindow: NSWindow {
+    var onCancel: (() -> Void)?
+    override func cancelOperation(_ sender: Any?) {
+        if let onCancel { onCancel() } else { super.cancelOperation(sender) }
+    }
+}
+
+private func readGitHubAccessTokenForNativeModal() -> String {
+    let cfgURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".config/sparklegit/config.json", isDirectory: false)
+    guard let data = try? Data(contentsOf: cfgURL),
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let gh = json["github"] as? [String: Any],
+          let token = gh["access_token"] as? String else {
+        return ""
+    }
+    return token.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+@MainActor
+final class NativeImageSheetController: NSWindowController, NSWindowDelegate, WKNavigationDelegate {
+    private let urlString: String
+    private let titleText: String
+    private let onClose: () -> Void
+    private var imageView: NSImageView!
+    private var spinner: NSProgressIndicator!
+    private var errorLabel: NSTextField!
+    private var task: URLSessionDataTask?
+    private var imageLoader: WKWebView?
+    private var loadTimeoutTimer: Timer?
+    private lazy var imageSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 25
+        cfg.httpAdditionalHeaders = ["User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"]
+        return URLSession(configuration: cfg)
+    }()
+
+    init(urlString: String, title: String, onClose: @escaping () -> Void) {
+        self.urlString = urlString
+        self.titleText = title
+        self.onClose = onClose
+        let window = NativeSheetWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 680),
+                              styleMask: [.titled, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        window.title = title.isEmpty ? "Image Preview" : "Image Preview · \(title)"
+        window.minSize = NSSize(width: 360, height: 280)
+        window.isReleasedWhenClosed = false
+        window.backgroundColor = NSColor(srgbRed: 17/255, green: 19/255, blue: 24/255, alpha: 1)
+        super.init(window: window)
+        window.delegate = self
+        buildUI(in: window)
+        (window as? NativeSheetWindow)?.onCancel = { [weak self] in self?.closePreview(nil) }
+        fetchImage()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func buildUI(in window: NSWindow) {
+        let root = NSView()
+        root.translatesAutoresizingMaskIntoConstraints = false
+        window.contentView = root
+
+        let header = NSView()
+        header.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(header)
+
+        let titleLabel = NSTextField(labelWithString: titleText.isEmpty ? "Image Preview" : titleText)
+        titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = .white
+        titleLabel.lineBreakMode = .byTruncatingMiddle
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        header.addSubview(titleLabel)
+
+        let urlLabel = NSTextField(labelWithString: urlString)
+        urlLabel.font = NSFont.systemFont(ofSize: 11)
+        urlLabel.textColor = NSColor(white: 0.6, alpha: 1)
+        urlLabel.lineBreakMode = .byTruncatingMiddle
+        urlLabel.translatesAutoresizingMaskIntoConstraints = false
+        header.addSubview(urlLabel)
+
+        let openBtn = NSButton(image: NSImage(systemSymbolName: "safari", accessibilityDescription: "Open in Browser") ?? NSImage(), target: self, action: #selector(openInBrowser(_:)))
+        openBtn.bezelStyle = .texturedRounded
+        openBtn.isBordered = false
+        openBtn.toolTip = "Open in Browser"
+
+        let copyBtn = NSButton(image: NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "Copy URL") ?? NSImage(), target: self, action: #selector(copyURL(_:)))
+        copyBtn.bezelStyle = .texturedRounded
+        copyBtn.isBordered = false
+        copyBtn.toolTip = "Copy URL"
+
+        let closeBtn = NSButton(image: NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Close") ?? NSImage(), target: self, action: #selector(closePreview(_:)))
+        closeBtn.bezelStyle = .texturedRounded
+        closeBtn.isBordered = false
+        closeBtn.toolTip = "Close (Esc)"
+
+        let buttons = NSStackView(views: [openBtn, copyBtn, closeBtn])
+        buttons.orientation = .horizontal
+        buttons.spacing = 6
+        buttons.translatesAutoresizingMaskIntoConstraints = false
+        header.addSubview(buttons)
+
+        let sep = NSBox()
+        sep.boxType = .separator
+        sep.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(sep)
+
+        imageView = NSImageView()
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        imageView.imageAlignment = .alignCenter
+        imageView.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(imageView)
+
+        spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.isIndeterminate = true
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        spinner.startAnimation(nil)
+        root.addSubview(spinner)
+
+        errorLabel = NSTextField(labelWithString: "")
+        errorLabel.textColor = NSColor(white: 0.75, alpha: 1)
+        errorLabel.alignment = .center
+        errorLabel.maximumNumberOfLines = 4
+        errorLabel.lineBreakMode = .byWordWrapping
+        errorLabel.isHidden = true
+        errorLabel.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(errorLabel)
+
+        NSLayoutConstraint.activate([
+            header.topAnchor.constraint(equalTo: root.topAnchor),
+            header.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            header.heightAnchor.constraint(equalToConstant: 50),
+
+            titleLabel.topAnchor.constraint(equalTo: header.topAnchor, constant: 7),
+            titleLabel.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 14),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: buttons.leadingAnchor, constant: -10),
+
+            urlLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 1),
+            urlLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            urlLabel.trailingAnchor.constraint(lessThanOrEqualTo: buttons.leadingAnchor, constant: -10),
+
+            buttons.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -12),
+            buttons.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+
+            sep.topAnchor.constraint(equalTo: header.bottomAnchor),
+            sep.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            sep.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+
+            imageView.topAnchor.constraint(equalTo: sep.bottomAnchor, constant: 8),
+            imageView.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 8),
+            imageView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -8),
+            imageView.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -8),
+
+            spinner.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: root.centerYAnchor),
+
+            errorLabel.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            errorLabel.centerYAnchor.constraint(equalTo: root.centerYAnchor),
+            errorLabel.leadingAnchor.constraint(greaterThanOrEqualTo: root.leadingAnchor, constant: 32),
+            errorLabel.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -32),
+        ])
+    }
+
+    private func fetchImage() {
+        guard let url = URL(string: urlString), let sch = url.scheme?.lowercased(), sch == "http" || sch == "https" else {
+            showError("Unsupported image URL")
+            return
+        }
+        startSpinner()
+        let token = readGitHubAccessTokenForNativeModal()
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        // For github.com/user-attachments/assets/<id> the API bearer token works (HTTP 200).
+        // For private-user-images.githubusercontent.com signed URLs, send the token
+        // too in case the host accepts it; otherwise fall back to WebKit.
+        if !token.isEmpty, let host = url.host?.lowercased(),
+           host == "github.com" || host.hasSuffix(".github.com") || host.hasSuffix("githubusercontent.com") {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        task = imageSession.dataTask(with: req) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    self.loadWithWebViewFallback(url: url, status: http.statusCode)
+                    return
+                }
+                if let error {
+                    self.loadWithWebViewFallback(url: url, status: 0, error: error)
+                    return
+                }
+                guard let data, let image = NSImage(data: data), image.isValid else {
+                    self.loadWithWebViewFallback(url: url, status: 0, error: nil)
+                    return
+                }
+                self.stopSpinner()
+                self.errorLabel.isHidden = true
+                self.imageView.image = image
+            }
+        }
+        loadTimeoutTimer?.invalidate()
+        loadTimeoutTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.spinner.isHidden else { return }
+                self.stopSpinner()
+                self.showError("Image request timed out")
+            }
+        }
+        if let t = loadTimeoutTimer { RunLoop.main.add(t, forMode: .common) }
+        task?.resume()
+    }
+
+    private func startSpinner() {
+        spinner.isHidden = false
+        spinner.startAnimation(nil)
+        errorLabel.isHidden = true
+    }
+
+    private func stopSpinner() {
+        loadTimeoutTimer?.invalidate()
+        loadTimeoutTimer = nil
+        spinner.stopAnimation(nil)
+        spinner.isHidden = true
+    }
+
+    private func loadWithWebViewFallback(url: URL, status: Int, error: Error? = nil) {
+        // Load the image inside a tiny HTML document using the shared WebKit
+        // data store (so cookies from an in-app GitHub sign-in are applied).
+        // Top-level navigation to an image URL can be interrupted by WebKit
+        // (WebKitErrorDomain 102), whereas the <img> subresource path is reliable.
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        let loader = WKWebView(frame: NSRect(x: 0, y: 0, width: 1200, height: 880), configuration: config)
+        loader.navigationDelegate = self
+        self.imageLoader = loader
+        loadTimeoutTimer?.invalidate()
+        loadTimeoutTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.spinner.isHidden else { return }
+                self.stopSpinner()
+                self.showError("Image request timed out")
+            }
+        }
+        if let t = loadTimeoutTimer { RunLoop.main.add(t, forMode: .common) }
+        let escaped = url.absoluteString
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+        let html = """
+        <!doctype html><html><head><meta charset="utf-8"><style>
+        html,body{margin:0;width:100%;height:100%;background:#111318;overflow:hidden}
+        img{width:100%;height:100%;object-fit:contain;display:block}
+        </style></head><body><img id="img" src="\(escaped)"></body></html>
+        """
+        loader.loadHTMLString(html, baseURL: url.deletingLastPathComponent())
+    }
+
+    private func showError(_ msg: String) {
+        stopSpinner()
+        errorLabel.stringValue = msg
+        errorLabel.isHidden = false
+    }
+
+    @objc private func openInBrowser(_ sender: Any?) { if let u = URL(string: urlString) { NSWorkspace.shared.open(u) } }
+    @objc private func copyURL(_ sender: Any?) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(urlString, forType: .string)
+    }
+    @objc private func closePreview(_ sender: Any?) {
+        guard let w = window else { return }
+        if let p = w.sheetParent {
+            p.endSheet(w)
+        } else {
+            w.close()
+        }
+    }
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if let parent = sender.sheetParent {
+            parent.endSheet(sender)
+        } else {
+            sender.close()
+        }
+        return false
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        loadTimeoutTimer?.invalidate()
+        loadTimeoutTimer = nil
+        task?.cancel()
+        imageLoader?.stopLoading()
+        onClose()
+    }
+
+    // MARK: WKNavigationDelegate (image fallback loader)
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        webView.evaluateJavaScript("(function(){var i=document.getElementById('img');return i ? (i.complete && i.naturalWidth > 0) : (document.images.length > 0 && document.images[0].naturalWidth > 0);})()") { [weak self, weak webView] result, _ in
+            DispatchQueue.main.async {
+                guard let self, let webView else { return }
+                if let ok = result as? Bool, !ok {
+                    self.showError("Failed to load image (HTTP 404 or blocked). If this is a private GitHub attachment, open the in-app browser, click 'GitHub Sign In', then reopen the image.")
+                    return
+                }
+                let cfg = WKSnapshotConfiguration()
+                cfg.rect = CGRect(x: 0, y: 0, width: 1200, height: 880)
+                webView.takeSnapshot(with: cfg) { [weak self] image, error in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.stopSpinner()
+                        if let image {
+                            self.imageView.image = image
+                        } else {
+                            self.showError("Failed to load image: \(error?.localizedDescription ?? "unknown error")")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
+        showError("Failed to load image: \(error.localizedDescription). If this is a private GitHub attachment, open the in-app browser, click 'GitHub Sign In', then reopen the image.")
+    }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
+        showError("Failed to load image: \(error.localizedDescription). If this is a private GitHub attachment, open the in-app browser, click 'GitHub Sign In', then reopen the image.")
+    }
+}
+
+private var activeNativeSheets: [NSWindowController] = []
+
+private func normalizedNativeModalURL(_ raw: String) -> String {
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    // Markdown/HTML bodies sometimes contain &amp; in attachment URLs.
+    s = s.replacingOccurrences(of: "&amp;", with: "&")
+    if s.hasPrefix("<") && s.hasSuffix(">") && s.count > 2 {
+        s = String(s.dropFirst().dropLast())
+    }
+    return s
+}
+
+@MainActor
+private func presentNativeModal(request: NativeModalRequest, parentWindow: NSWindow?) {
+    let url = normalizedNativeModalURL(request.url ?? "")
+    guard !url.isEmpty else { return }
+    let title = request.title ?? ""
+    // Never start a second sheet transition while one is already attached: AppKit
+    // can deadlock if endSheet + beginSheet happen in the same run-loop turn.
+    if let parentWindow, parentWindow.attachedSheet != nil {
+        return
+    }
+    if let prev = activeNativeSheets.last, let w = prev.window, w.isVisible, w.sheetParent == nil {
+        w.close()
+    }
+    guard request.kind == "image" else {
+        if let u = URL(string: url) { NSWorkspace.shared.open(u) }
+        return
+    }
+    let c = NativeImageSheetController(urlString: url, title: title) {}
+    activeNativeSheets.append(c)
+    if let parentWindow, let sheetWindow = c.window {
+        parentWindow.beginSheet(sheetWindow) { [weak parentWindow] _ in
+            activeNativeSheets.removeAll { $0 === c }
+            parentWindow?.makeFirstResponder(parentWindow?.contentView)
+        }
+    } else {
+        c.showWindow(nil)
     }
 }
 
@@ -577,6 +972,25 @@ final class SparkleGitWindowController: NSWindowController, LocalProcessTerminal
 
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
         // Keep window title under terminal/SparkleGit control unless needed later.
+    }
+
+    func notificationPosted(source: LocalProcessTerminalView, title: String, body: String) {
+        // TUI asks the macOS wrapper to present native modals via OSC 777 notify:
+        //   ESC ] 777 ; notify ; sparklegit:modal ; <request.json path> BEL
+        if title == "sparklegit:modal" {
+            DispatchQueue.main.async { [weak self] in
+                self?.openNativeModal(requestPath: body.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+        }
+    }
+
+    private func openNativeModal(requestPath: String) {
+        let path = requestPath.isEmpty ? NativeModalRequestSync.fileURL().path : requestPath
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let req = try? JSONDecoder().decode(NativeModalRequest.self, from: data) else {
+            return
+        }
+        presentNativeModal(request: req, parentWindow: window)
     }
 
     func processTerminated(source: TerminalView, exitCode: Int32?) {

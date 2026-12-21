@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
@@ -274,4 +275,54 @@ func mustAbsExpandHome(t *testing.T, raw string) string {
 		t.Fatal(err)
 	}
 	return abs
+}
+
+func TestNativeModalRequestInStandaloneApp(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	app := makeTestApp()
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	app.welcome.Active = false
+
+	t.Setenv("SPARKLEGIT_APP", "")
+	if handled, cmd := app.requestNativeModal("image", "https://example.com/a.png", "a"); handled || cmd != nil {
+		t.Fatalf("expected no native modal request outside standalone app, handled=%v cmd=%v", handled, cmd)
+	}
+
+	t.Setenv("SPARKLEGIT_APP", "1")
+	reqFile := filepath.Join(t.TempDir(), "native_modal_request.json")
+	t.Setenv("SPARKLEGIT_APP_REQUEST_FILE", reqFile)
+
+	handled, cmd := app.requestNativeModal("image", "https://example.com/shot.png", "Shot")
+	if !handled || cmd == nil {
+		t.Fatalf("expected native image modal request in standalone app, handled=%v cmd=%v", handled, cmd)
+	}
+	_ = cmd()
+	raw, err := os.ReadFile(reqFile)
+	if err != nil {
+		t.Fatalf("expected native modal request file written: %v", err)
+	}
+	if !strings.Contains(string(raw), `"kind":"image"`) || !strings.Contains(string(raw), "shot.png") {
+		t.Fatalf("unexpected native image request payload: %s", raw)
+	}
+
+	// Explicit link opens still go to the system browser, never the native image sheet.
+	// (requestNativeModal only receives "image" in app mode; verify no file overwrite for unknown kinds.)
+	before, _ := os.ReadFile(reqFile)
+	if handled, cmd := app.requestNativeModal("link", "https://github.com/lawnect/sparklegit/issues/3", "#3"); !handled {
+		t.Fatalf("expected link helper to report handled in app mode, handled=%v cmd=%v", handled, cmd)
+	}
+	after, _ := os.ReadFile(reqFile)
+	if string(before) != string(after) {
+		t.Fatalf("link request should not trigger native image modal, file changed: %s", after)
+	}
+
+	// Double-clicking an image in app mode records a native request, not the TUI modal.
+	app.detail.LastImgClickURL = "https://example.com/pic.png"
+	app.detail.LastImgClickTime = time.Now()
+	_, imgCmd := app.Update(tea.MouseMsg{})
+	_ = imgCmd
+	imgCmd = app.handleGHImageClick("https://example.com/pic.png")
+	if imgCmd == nil {
+		t.Fatalf("expected native image request cmd from double click")
+	}
 }

@@ -3114,6 +3114,44 @@ func (m *App) persistSessionBeforeQuit() {
 	m.persistActiveViewState(true)
 }
 
+func (m *App) nativeModalRequestPath() string {
+	if p := strings.TrimSpace(os.Getenv("SPARKLEGIT_APP_REQUEST_FILE")); p != "" {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".config", "sparklegit", "native_modal_request.json")
+}
+
+func (m *App) requestNativeModal(kind, targetURL, title string) (bool, tea.Cmd) {
+	if !m.isStandaloneApp() {
+		return false, nil
+	}
+	targetURL = strings.TrimSpace(targetURL)
+	if targetURL == "" {
+		return true, nil
+	}
+	reqPath := m.nativeModalRequestPath()
+	if reqPath == "" {
+		return false, nil
+	}
+	data, err := json.Marshal(map[string]string{
+		"kind":  kind,
+		"url":   targetURL,
+		"title": title,
+	})
+	if err != nil {
+		return false, nil
+	}
+	return true, func() tea.Msg {
+		_ = os.WriteFile(reqPath, data, 0o600)
+		_, _ = io.WriteString(os.Stdout, "\x1b]777;notify;sparklegit:modal;"+reqPath+"\x07")
+		return nil
+	}
+}
+
 func (m *App) openExternalURL(u string) {
 	if strings.TrimSpace(u) == "" {
 		return
@@ -7414,6 +7452,9 @@ func (m *App) openImagePreviewModal(imgURL, title string) tea.Cmd {
 	imgURL = strings.TrimSpace(imgURL)
 	if imgURL == "" {
 		return nil
+	}
+	if handled, cmd := m.requestNativeModal("image", imgURL, title); handled {
+		return cmd
 	}
 	m.closeModal()
 	m.imageModalGen++
