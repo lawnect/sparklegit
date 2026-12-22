@@ -73,6 +73,7 @@ type modalBtnSpec struct {
 	Primary  bool
 	Danger   bool
 	Selected bool
+	Busy     bool
 }
 
 type imagePreviewState struct {
@@ -1046,6 +1047,7 @@ func (m *App) appendModalFooterRight(lines *[]string, innerW int, leftBtn *modal
 	rendered := make([]string, len(btns))
 	widths := make([]int, len(btns))
 	totalRightW := 0
+	busyLock := m.modalActionBusy()
 	for i, btn := range btns {
 		bg := ColorButtonBg
 		fg := ColorButtonFg
@@ -1054,6 +1056,10 @@ func (m *App) appendModalFooterRight(lines *[]string, innerW int, leftBtn *modal
 			bg = ColorSelectionBg
 			fg = ColorSelectionFg
 			bold = true
+		}
+		if busyLock && !btn.Primary {
+			fg = ColorTextDim
+			bold = false
 		}
 		if btn.Danger {
 			if btn.Selected || btn.Primary {
@@ -1064,7 +1070,13 @@ func (m *App) appendModalFooterRight(lines *[]string, innerW int, leftBtn *modal
 				fg = ColorRed
 			}
 		}
-		rendered[i] = lipgloss.NewStyle().Background(bg).Foreground(fg).Bold(bold).Padding(0, 2).Render(btn.Label)
+		if btn.Busy {
+			sp := paintSolidBg(lipgloss.NewStyle().Background(bg).Foreground(fg).Bold(true).Render(m.spinner.View()), bg)
+			rendered[i] = lipgloss.NewStyle().Background(bg).Padding(0, 1).Render(sp) +
+				lipgloss.NewStyle().Background(bg).Foreground(fg).Bold(bold).Padding(0, 1).Render(btn.Label)
+		} else {
+			rendered[i] = lipgloss.NewStyle().Background(bg).Foreground(fg).Bold(bold).Padding(0, 2).Render(btn.Label)
+		}
 		widths[i] = lipgloss.Width(rendered[i])
 		totalRightW += widths[i]
 	}
@@ -1396,9 +1408,13 @@ func (m *App) renderQuickLaunchModal(innerW int) string {
 			cancelID = "ql:new_folder_cancel"
 			submitID = "ql:new_folder_create"
 		}
+		cancelFg := ColorButtonFg
+		if m.modalActionBusy() {
+			cancelFg = ColorTextDim
+		}
 		cancelBtn := lipgloss.NewStyle().
 			Background(ColorButtonBg).
-			Foreground(ColorButtonFg).
+			Foreground(cancelFg).
 			Padding(0, 2).
 			Render(m.tr.ConfirmCancelBtn)
 		cancelW := lipgloss.Width(cancelBtn)
@@ -1406,12 +1422,26 @@ func (m *App) renderQuickLaunchModal(innerW int) string {
 		var submitBtn string
 		submitW := 0
 		if showSubmit {
-			submitBtn = lipgloss.NewStyle().
-				Background(ColorSelectionBg).
-				Foreground(ColorSelectionFg).
-				Bold(true).
-				Padding(0, 2).
-				Render(submitLabel)
+			if m.modalActionBusy() {
+				sp := paintSolidBg(lipgloss.NewStyle().Background(ColorSelectionBg).Foreground(ColorSelectionFg).Bold(true).Render(m.spinner.View()), ColorSelectionBg)
+				submitBtn = lipgloss.NewStyle().
+					Background(ColorSelectionBg).
+					Padding(0, 1).
+					Render(sp) +
+					lipgloss.NewStyle().
+						Background(ColorSelectionBg).
+						Foreground(ColorSelectionFg).
+						Bold(true).
+						Padding(0, 1).
+						Render(submitLabel)
+			} else {
+				submitBtn = lipgloss.NewStyle().
+					Background(ColorSelectionBg).
+					Foreground(ColorSelectionFg).
+					Bold(true).
+					Padding(0, 2).
+					Render(submitLabel)
+			}
 			submitW = lipgloss.Width(submitBtn)
 		}
 
@@ -2103,21 +2133,21 @@ func (m *App) renderCreatePRModal(innerW int) string {
 	lblSt := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextBright).Bold(true)
 	lines = append(lines, padStyledRight(lblSt.Render("  "+m.tr.ModalPRTitleLabel), innerW, ColorSidebarBg))
 	tStart := len(lines)
-	lines = append(lines, renderModalInputBoxFocus(&m.modal.PRTitleInput, "", "", innerW, m.modal.PRFieldFocus == 0)...)
+	lines = append(lines, renderModalInputBoxFocus(&m.modal.PRTitleInput, "", "", innerW, m.modal.PRFieldFocus == 0 && !m.modalActionBusy())...)
 	for y := tStart; y < len(lines); y++ {
 		m.modal.RelHits = append(m.modal.RelHits, modalHit{X1: 0, X2: innerW, Y: y, ID: "pr:focus:0"})
 	}
 
 	lines = append(lines, padStyledRight(lblSt.Render("  "+m.tr.ModalPRBaseLabel), innerW, ColorSidebarBg))
 	bStart := len(lines)
-	lines = append(lines, renderModalInputBoxFocus(&m.modal.PRBaseInput, "\ue725 ", "main", innerW, m.modal.PRFieldFocus == 1)...)
+	lines = append(lines, renderModalInputBoxFocus(&m.modal.PRBaseInput, "\ue725 ", "main", innerW, m.modal.PRFieldFocus == 1 && !m.modalActionBusy())...)
 	for y := bStart; y < len(lines); y++ {
 		m.modal.RelHits = append(m.modal.RelHits, modalHit{X1: 0, X2: innerW, Y: y, ID: "pr:focus:1"})
 	}
 
 	lines = append(lines, padStyledRight(lblSt.Render("  "+m.tr.ModalPRBodyLabel), innerW, ColorSidebarBg))
 	bodyStart := len(lines)
-	lines = append(lines, renderModalTextareaBox(&m.modal.PRBodyInput, innerW, m.modal.PRFieldFocus == 2)...)
+	lines = append(lines, renderModalTextareaBox(&m.modal.PRBodyInput, innerW, m.modal.PRFieldFocus == 2 && !m.modalActionBusy())...)
 	for y := bodyStart; y < len(lines); y++ {
 		m.modal.RelHits = append(m.modal.RelHits, modalHit{X1: 0, X2: innerW, Y: y, ID: "pr:focus:2"})
 	}
@@ -2138,7 +2168,7 @@ func (m *App) renderCreatePRModal(innerW int) string {
 		Label: m.tr.BtnImageLink,
 	}, []modalBtnSpec{
 		{ID: "modal:close", Label: m.tr.ConfirmCancelBtn},
-		{ID: "pr:submit", Label: "+ " + m.tr.BtnCreate, Primary: true},
+		{ID: "pr:submit", Label: "+ " + m.tr.BtnCreate, Primary: true, Busy: m.modalActionBusy()},
 	})
 	return strings.Join(lines, "\n")
 }
@@ -2151,14 +2181,14 @@ func (m *App) renderCreateIssueModal(innerW int) string {
 	lblSt := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextBright).Bold(true)
 	lines = append(lines, padStyledRight(lblSt.Render("  "+m.tr.ModalIssueTitleLabel), innerW, ColorSidebarBg))
 	tStart := len(lines)
-	lines = append(lines, renderModalInputBoxFocus(&m.modal.IssueTitleInput, "", "", innerW, m.modal.IssueFieldFocus == 0)...)
+	lines = append(lines, renderModalInputBoxFocus(&m.modal.IssueTitleInput, "", "", innerW, m.modal.IssueFieldFocus == 0 && !m.modalActionBusy())...)
 	for y := tStart; y < len(lines); y++ {
 		m.modal.RelHits = append(m.modal.RelHits, modalHit{X1: 0, X2: innerW, Y: y, ID: "issue:focus:0"})
 	}
 
 	lines = append(lines, padStyledRight(lblSt.Render("  "+m.tr.ModalIssueBodyLabel), innerW, ColorSidebarBg))
 	bodyStart := len(lines)
-	lines = append(lines, renderModalTextareaBox(&m.modal.IssueBodyInput, innerW, m.modal.IssueFieldFocus == 1)...)
+	lines = append(lines, renderModalTextareaBox(&m.modal.IssueBodyInput, innerW, m.modal.IssueFieldFocus == 1 && !m.modalActionBusy())...)
 	for y := bodyStart; y < len(lines); y++ {
 		m.modal.RelHits = append(m.modal.RelHits, modalHit{X1: 0, X2: innerW, Y: y, ID: "issue:focus:1"})
 	}
@@ -2169,7 +2199,7 @@ func (m *App) renderCreateIssueModal(innerW int) string {
 		Label: m.tr.BtnImageLink,
 	}, []modalBtnSpec{
 		{ID: "modal:close", Label: m.tr.ConfirmCancelBtn},
-		{ID: "issue:submit", Label: "+ " + m.tr.BtnCreate, Primary: true},
+		{ID: "issue:submit", Label: "+ " + m.tr.BtnCreate, Primary: true, Busy: m.modalActionBusy()},
 	})
 	return strings.Join(lines, "\n")
 }
@@ -2261,7 +2291,7 @@ func (m *App) renderCommentModal(innerW int) string {
 	m.modal.CommentInput.Placeholder = m.ghModalText("comment_placeholder")
 	lblSt := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextBright).Bold(true)
 	lines = append(lines, padStyledRight(lblSt.Render("  "+m.ghModalText("comment_label")), innerW, ColorSidebarBg))
-	lines = append(lines, renderModalTextareaBox(&m.modal.CommentInput, innerW, true)...)
+	lines = append(lines, renderModalTextareaBox(&m.modal.CommentInput, innerW, !m.modalActionBusy())...)
 	lines = append(lines, padStyledRight("", innerW, ColorSidebarBg))
 
 	m.appendModalFooterRight(&lines, innerW, &modalBtnSpec{
@@ -2269,7 +2299,7 @@ func (m *App) renderCommentModal(innerW int) string {
 		Label: m.tr.BtnImageLink,
 	}, []modalBtnSpec{
 		{ID: "modal:close", Label: m.tr.ConfirmCancelBtn},
-		{ID: "comment:submit", Label: m.ghModalText("comment_submit"), Primary: true},
+		{ID: "comment:submit", Label: m.ghModalText("comment_submit"), Primary: true, Busy: m.modalActionBusy()},
 	})
 	return strings.Join(lines, "\n")
 }
@@ -2287,14 +2317,14 @@ func (m *App) renderEditGHItemModal(innerW int) string {
 	lblSt := lipgloss.NewStyle().Background(ColorSidebarBg).Foreground(ColorTextBright).Bold(true)
 	lines = append(lines, padStyledRight(lblSt.Render("  "+m.tr.ModalIssueTitleLabel), innerW, ColorSidebarBg))
 	tStart := len(lines)
-	lines = append(lines, renderModalInputBoxFocus(&m.modal.EditTitleInput, "", "", innerW, m.modal.EditFieldFocus == 0)...)
+	lines = append(lines, renderModalInputBoxFocus(&m.modal.EditTitleInput, "", "", innerW, m.modal.EditFieldFocus == 0 && !m.modalActionBusy())...)
 	for y := tStart; y < len(lines); y++ {
 		m.modal.RelHits = append(m.modal.RelHits, modalHit{X1: 0, X2: innerW, Y: y, ID: "editgh:focus:0"})
 	}
 
 	lines = append(lines, padStyledRight(lblSt.Render("  "+m.tr.ModalIssueBodyLabel), innerW, ColorSidebarBg))
 	bodyStart := len(lines)
-	lines = append(lines, renderModalTextareaBox(&m.modal.EditBodyInput, innerW, m.modal.EditFieldFocus == 1)...)
+	lines = append(lines, renderModalTextareaBox(&m.modal.EditBodyInput, innerW, m.modal.EditFieldFocus == 1 && !m.modalActionBusy())...)
 	for y := bodyStart; y < len(lines); y++ {
 		m.modal.RelHits = append(m.modal.RelHits, modalHit{X1: 0, X2: innerW, Y: y, ID: "editgh:focus:1"})
 	}
@@ -2305,7 +2335,7 @@ func (m *App) renderEditGHItemModal(innerW int) string {
 		Label: m.tr.BtnImageLink,
 	}, []modalBtnSpec{
 		{ID: "modal:close", Label: m.tr.ConfirmCancelBtn},
-		{ID: "editgh:submit", Label: m.tr.BtnSave, Primary: true},
+		{ID: "editgh:submit", Label: m.tr.BtnSave, Primary: true, Busy: m.modalActionBusy()},
 	})
 	return strings.Join(lines, "\n")
 }
@@ -2814,7 +2844,12 @@ func (m *App) renderSettingsModal(innerW int) string {
 				btnTxt = "[" + m.tr.SettingUpdateAction + "]"
 				btnFg = ColorRed
 			}
-			checkBtnSt = lipgloss.NewStyle().Background(ColorButtonBg).Foreground(btnFg).Bold(true).Render(btnTxt)
+			if m.updateChecking || m.updateInProgress {
+				sp := paintSolidBg(lipgloss.NewStyle().Background(ColorButtonBg).Foreground(btnFg).Bold(true).Render(m.spinner.View()), ColorButtonBg)
+				checkBtnSt = sp + lipgloss.NewStyle().Background(ColorButtonBg).Foreground(btnFg).Bold(true).Render(" "+btnTxt)
+			} else {
+				checkBtnSt = lipgloss.NewStyle().Background(ColorButtonBg).Foreground(btnFg).Bold(true).Render(btnTxt)
+			}
 			checkBtnW = lipgloss.Width(checkBtnSt)
 		}
 		valW := lipgloss.Width(valSt)
@@ -4385,6 +4420,9 @@ func (m *App) renderMergeConflictModal(innerW, innerH int) string {
 	}
 
 	refreshBtn := renderToolbarPill("↻", refreshLbl, ColorBlue, false)
+	if m.busy && m.busyAction == "refresh conflicts" {
+		refreshBtn = renderToolbarPill(m.spinner.View(), refreshLbl, ColorBlue, false)
+	}
 	closeBtn := lipgloss.NewStyle().
 		Background(ColorButtonBg).
 		Foreground(ColorTextMuted).
@@ -4509,16 +4547,28 @@ func (m *App) renderMergeConflictModal(innerW, innerH int) string {
 			}
 		}
 	}
+	if m.busyAction == "stage conflict" {
+		stageIcon = m.spinner.View()
+		stageFg = ColorBlue
+	}
 	stageBtn := makePill("conflict:stage", renderConflictActionPill(stageIcon, stageLbl, stageFg, ColorButtonBg, selected != nil))
 	stageBtn.joinPrev = true
-	abortBtn := makePill("conflict:abort", renderConflictActionPill("✕", abortLbl, ColorRed, ColorButtonBg, true))
+	abortIcon := "✕"
+	if m.busyAction == "abort merge" {
+		abortIcon = m.spinner.View()
+	}
+	abortBtn := makePill("conflict:abort", renderConflictActionPill(abortIcon, abortLbl, ColorRed, ColorButtonBg, true))
 
 	allResolved := n == 0
 	compFg := ColorTextMuted
 	if allResolved {
 		compFg = ColorSelectionFg
 	}
-	completeBtn := makePill("conflict:complete", renderToolbarPill("✓", completeLbl, compFg, allResolved))
+	completeIcon := "✓"
+	if m.busyAction == "complete merge" {
+		completeIcon = m.spinner.View()
+	}
+	completeBtn := makePill("conflict:complete", renderToolbarPill(completeIcon, completeLbl, compFg, allResolved))
 	completeBtn.joinPrev = true
 
 	leftAll := []pillBtn{prevBtn, nextBtn}

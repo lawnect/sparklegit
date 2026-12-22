@@ -1628,6 +1628,8 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.repoPath != m.activeRepoPath() || msg.gen != m.diffGen {
 			return m, nil
 		}
+		m.busy = false
+		m.busyAction = ""
 		if msg.opErr != nil {
 			m.statusErr = msg.opErr.Error()
 			title := "Stage failed"
@@ -1868,6 +1870,7 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.busy = false
+		m.busyAction = ""
 		if msg.err != nil {
 			m.statusErr = "Create PR failed: " + msg.err.Error()
 			return m, nil
@@ -1928,6 +1931,7 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.busy = false
+		m.busyAction = ""
 		if msg.err != nil {
 			m.statusErr = "Create Issue failed: " + msg.err.Error()
 			return m, nil
@@ -1965,6 +1969,7 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.busy = false
+		m.busyAction = ""
 		m.ghInlineCommentSubmitting = false
 		if msg.err != nil {
 			m.statusErr = "Comment failed: " + msg.err.Error()
@@ -1988,6 +1993,7 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.busy = false
+		m.busyAction = ""
 		if msg.err != nil {
 			m.statusErr = "Update failed: " + msg.err.Error()
 			return m, nil
@@ -2431,6 +2437,7 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case repoClonedMsg:
 		m.busy = false
+		m.busyAction = ""
 		if msg.err != nil {
 			m.statusErr = "Clone failed: " + msg.err.Error()
 			m.modal.QLError = msg.err.Error()
@@ -3927,6 +3934,9 @@ func (m *App) handleDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
+	if m.modalActionBusy() {
+		return m, nil
+	}
 
 	if key == "esc" {
 		if m.modal.Kind == ModalSettings && m.settingsAutoFetchOpen {
@@ -5059,6 +5069,9 @@ func (m *App) openSetWorkspaceDirConfirm(dir string) {
 }
 
 func (m *App) submitQuickLaunch(fromOpenButton bool) tea.Cmd {
+	if m.modalActionBusy() {
+		return nil
+	}
 	if m.modal.QLTab == 0 {
 		kind, typed := m.qlPathInputKind()
 		switch kind {
@@ -5070,6 +5083,7 @@ func (m *App) submitQuickLaunch(fromOpenButton bool) tea.Cmd {
 			}
 			destDir := filepath.Join(baseDir, repoNameFromCloneURL(typed))
 			m.busy = true
+			m.busyAction = "clone"
 			m.modal.QLError = ""
 			m.statusMsg = fmt.Sprintf(m.tr.StatusCloning, typed)
 			token := ""
@@ -5146,6 +5160,7 @@ func (m *App) submitQuickLaunch(fromOpenButton bool) tea.Cmd {
 	}
 	destDir := filepath.Join(baseDir, repo.Name)
 	m.busy = true
+	m.busyAction = "clone"
 	m.statusMsg = fmt.Sprintf(m.tr.StatusCloning, repo.FullName)
 	token := ""
 	if m.cfg != nil {
@@ -5155,6 +5170,9 @@ func (m *App) submitQuickLaunch(fromOpenButton bool) tea.Cmd {
 }
 
 func (m *App) submitCreateBranch() tea.Cmd {
+	if m.modalActionBusy() {
+		return nil
+	}
 	name := strings.TrimSpace(m.modal.BranchInput.Value())
 	startPoint := m.modal.BranchStartPoint
 	if name == "" || m.gitClient == nil {
@@ -5167,6 +5185,9 @@ func (m *App) submitCreateBranch() tea.Cmd {
 }
 
 func (m *App) submitStash() tea.Cmd {
+	if m.modalActionBusy() {
+		return nil
+	}
 	stashMsg := strings.TrimSpace(m.modal.StashInput.Value())
 	m.closeModal()
 	if m.gitClient == nil {
@@ -5177,6 +5198,9 @@ func (m *App) submitStash() tea.Cmd {
 }
 
 func (m *App) submitCreatePR() tea.Cmd {
+	if m.modalActionBusy() {
+		return nil
+	}
 	title := strings.TrimSpace(m.modal.PRTitleInput.Value())
 	base := strings.TrimSpace(m.modal.PRBaseInput.Value())
 	body := strings.TrimSpace(m.modal.PRBodyInput.Value())
@@ -5192,10 +5216,14 @@ func (m *App) submitCreatePR() tea.Cmd {
 		return nil
 	}
 	m.busy = true
+	m.busyAction = "create_pr"
 	return m.createPRCmd(m.repoInfo.GitHubOwner, m.repoInfo.GitHubRepo, title, body, m.repoInfo.CurrentBranch, base, m.modal.PRDraft)
 }
 
 func (m *App) submitCreateIssue() tea.Cmd {
+	if m.modalActionBusy() {
+		return nil
+	}
 	title := strings.TrimSpace(m.modal.IssueTitleInput.Value())
 	body := strings.TrimSpace(m.modal.IssueBodyInput.Value())
 	if title == "" {
@@ -5207,6 +5235,7 @@ func (m *App) submitCreateIssue() tea.Cmd {
 		return nil
 	}
 	m.busy = true
+	m.busyAction = "create_issue"
 	return m.createIssueCmd(m.repoInfo.GitHubOwner, m.repoInfo.GitHubRepo, title, body)
 }
 
@@ -5250,6 +5279,9 @@ func (m *App) insertImageMarkdownFor(target int) tea.Cmd {
 }
 
 func (m *App) submitCreateTag() tea.Cmd {
+	if m.modalActionBusy() {
+		return nil
+	}
 	name := strings.TrimSpace(m.modal.TagInput.Value())
 	if name == "" {
 		m.statusErr = m.tagModalText("name_empty")
@@ -5267,6 +5299,9 @@ func (m *App) submitCreateTag() tea.Cmd {
 }
 
 func (m *App) submitComment() tea.Cmd {
+	if m.modalActionBusy() {
+		return nil
+	}
 	body := strings.TrimSpace(m.modal.CommentInput.Value())
 	if body == "" {
 		m.statusErr = m.ghModalText("comment_empty")
@@ -5277,10 +5312,14 @@ func (m *App) submitComment() tea.Cmd {
 		return nil
 	}
 	m.busy = true
+	m.busyAction = "comment"
 	return m.createCommentCmd(m.repoInfo.GitHubOwner, m.repoInfo.GitHubRepo, m.modal.CommentTargetNumber, body)
 }
 
 func (m *App) submitEditGHItem() tea.Cmd {
+	if m.modalActionBusy() {
+		return nil
+	}
 	title := strings.TrimSpace(m.modal.EditTitleInput.Value())
 	body := strings.TrimSpace(m.modal.EditBodyInput.Value())
 	if title == "" {
@@ -5292,6 +5331,7 @@ func (m *App) submitEditGHItem() tea.Cmd {
 		return nil
 	}
 	m.busy = true
+	m.busyAction = "edit_gh_item"
 	return m.updateGHItemCmd(m.repoInfo.GitHubOwner, m.repoInfo.GitHubRepo, m.modal.EditTargetNumber, m.modal.EditTargetIsPR, title, body)
 }
 
@@ -5306,6 +5346,9 @@ func (m *App) revertThemePreviewIfNeeded() tea.Cmd {
 }
 
 func (m *App) dismissActiveModal() tea.Cmd {
+	if m.modalActionBusy() {
+		return nil
+	}
 	if m.modal.Kind == ModalConfirm && m.modal.Confirm.ConflictReturn != nil {
 		m.restoreConflictModal(m.modal.Confirm.ConflictReturn)
 		return nil
@@ -5319,6 +5362,9 @@ func (m *App) dismissActiveModal() tea.Cmd {
 }
 
 func (m *App) dismissModalBackOrClose() tea.Cmd {
+	if m.modalActionBusy() {
+		return nil
+	}
 	if m.modal.Kind == ModalConfirm && m.modal.Confirm.ConflictReturn != nil {
 		m.restoreConflictModal(m.modal.Confirm.ConflictReturn)
 		return nil
@@ -5344,6 +5390,9 @@ func (m *App) finishModalOrReturn() {
 }
 
 func (m *App) handleModalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if m.modalActionBusy() {
+		return m, nil
+	}
 	relX := msg.X - m.modal.ContentX
 	relY := msg.Y - m.modal.ContentY
 
@@ -5780,6 +5829,9 @@ func (m *App) cycleWorkspaceFocus(dir int) tea.Cmd {
 }
 
 func (m *App) handleModalAction(id string) tea.Cmd {
+	if m.modalActionBusy() {
+		return nil
+	}
 	switch id {
 	case "confirm:cancel":
 		return m.dismissActiveModal()
@@ -7636,6 +7688,9 @@ func (m *App) openDuplicateIssuePrompt(number int, statusID, statusName string) 
 }
 
 func (m *App) submitDuplicateIssue() tea.Cmd {
+	if m.modalActionBusy() {
+		return nil
+	}
 	raw := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(m.modal.DuplicateIssueInput.Value()), "#"))
 	dupNum, err := strconv.Atoi(raw)
 	target := m.modal.DuplicateTargetNumber
@@ -8398,6 +8453,9 @@ func (m *App) switchRelativeRepoTab(delta int) tea.Cmd {
 // handleAppShortcut maps shortcut keys injected by the macOS app wrapper to
 // in-app actions (Cmd+W → close tab, Cmd+Shift+] → next tab, etc.).
 func (m *App) handleAppShortcut(key string) (bool, tea.Cmd) {
+	if m.modalActionBusy() {
+		return true, nil
+	}
 	active := m.modal.Kind == ModalNone && !m.isWelcomeVisible()
 	switch key {
 	case "ctrl+w":
@@ -8580,6 +8638,36 @@ const (
 	settingsRowAutoFetchOpt15 settingsRowID = "auto_fetch_opt_15"
 	settingsRowAutoFetchOpt30 settingsRowID = "auto_fetch_opt_30"
 )
+
+// modalActionBusy reports whether the currently open modal is waiting on an
+// in-flight action that keeps the modal visible (clone, create PR/Issue, ...).
+// While busy, modal inputs/buttons are locked and the primary action button
+// shows an inline spinner.
+func (m *App) modalActionBusy() bool {
+	if !m.busy {
+		return false
+	}
+	switch m.modal.Kind {
+	case ModalQuickLaunch:
+		return m.busyAction == "clone"
+	case ModalCreatePR:
+		return m.busyAction == "create_pr"
+	case ModalCreateIssue:
+		return m.busyAction == "create_issue"
+	case ModalComment:
+		return m.busyAction == "comment"
+	case ModalEditGHItem:
+		return m.busyAction == "edit_gh_item"
+	case ModalMergeConflict:
+		switch m.busyAction {
+		case "refresh conflicts", "reopen conflict", "resolve conflict", "stage conflict", "complete merge", "abort merge":
+			return true
+		}
+	case ModalSideBySideDiff:
+		return m.busyAction == "sbs_stage"
+	}
+	return false
+}
 
 func (m *App) isStandaloneApp() bool {
 	return os.Getenv("SPARKLEGIT_APP") == "1"
@@ -10584,6 +10672,9 @@ func (m *App) toggleSideBySideStage() tea.Cmd {
 		}
 		return m.stageFileCmd(curPath)
 	}
+	if m.busyAction == "sbs_stage" {
+		return nil
+	}
 
 	nextIdx := min(s.FileIdx, len(remaining)-1)
 	nextPath := remaining[nextIdx]
@@ -10600,6 +10691,8 @@ func (m *App) toggleSideBySideStage() tea.Cmd {
 		}
 		return nil
 	}
+	m.busy = true
+	m.busyAction = "sbs_stage"
 	return m.sbsToggleStageAndAdvanceCmd(curPath, wasStaged, nextPath, remaining, nextIdx)
 }
 

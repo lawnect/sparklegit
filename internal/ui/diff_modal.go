@@ -453,13 +453,13 @@ func buildSideBySideVisRows(sbsLines []sbsLine, leftW, rightW int, wordWrap bool
 	spaces := strings.Repeat(" ", max(0, maxW))
 
 	type kindPalette struct {
-		bg         lipgloss.Color
-		prefix     string
-		numSt      lipgloss.Style
-		txtSt      lipgloss.Style
-		hunkSt     lipgloss.Style
-		blankNumL  string
-		blankNumR  string
+		bg        lipgloss.Color
+		prefix    string
+		numSt     lipgloss.Style
+		txtSt     lipgloss.Style
+		hunkSt    lipgloss.Style
+		blankNumL string
+		blankNumR string
 	}
 	leftNumW := 5
 	if leftW < 18 {
@@ -624,13 +624,29 @@ func (m *App) appendSBSDiffFooter(lines *[]string, innerW int, s *sideBySideDiff
 		if s.Staged {
 			stageFg = ColorOrange
 		}
-		stageStr := lipgloss.NewStyle().
-			Background(ColorButtonBg).
-			Foreground(stageFg).
-			Bold(true).
-			Padding(0, 1).
-			Render(stageLbl)
+		var stageStr string
+		if m.busyAction == "sbs_stage" {
+			sp := paintSolidBg(lipgloss.NewStyle().Background(ColorButtonBg).Foreground(ColorBlue).Bold(true).Render(m.spinner.View()), ColorButtonBg)
+			stageStr = lipgloss.NewStyle().Background(ColorButtonBg).Padding(0, 1).Render(sp) +
+				lipgloss.NewStyle().Background(ColorButtonBg).Foreground(ColorTextDim).Bold(true).Render(" "+stageLbl)
+		} else {
+			stageStr = lipgloss.NewStyle().
+				Background(ColorButtonBg).
+				Foreground(stageFg).
+				Bold(true).
+				Padding(0, 1).
+				Render(stageLbl)
+		}
 		rightBtns = append(rightBtns, footerBtn{id: "sbs:toggle_stage", str: stageStr, w: lipgloss.Width(stageStr)})
+	}
+	if m.busyAction == "sbs_stage" {
+		closeBtn = lipgloss.NewStyle().
+			Background(ColorSelectionBg).
+			Foreground(ColorTextDim).
+			Bold(true).
+			Padding(0, 2).
+			Render(m.tr.BtnClose)
+		closeW = lipgloss.Width(closeBtn)
 	}
 	rightBtns = append(rightBtns, footerBtn{id: "modal:close", str: closeBtn, w: closeW})
 
