@@ -210,6 +210,9 @@ type modalState struct {
 	QLBrowseOffset   int
 	QLLastBrowseIdx  int
 	QLLastBrowseTime time.Time
+	LastPickKey      string
+	LastPickIdx      int
+	LastPickTime     time.Time
 	QLCursor         int
 	QLOffset         int
 	QLSnap           bool
@@ -505,6 +508,9 @@ func (m *App) closeModal() {
 	m.modal.QLNewFolderInput.Blur()
 	m.modal.QLCloneDest = ""
 	m.modal.QLLastBrowseIdx = -1
+	m.modal.LastPickKey = ""
+	m.modal.LastPickIdx = -1
+	m.modal.LastPickTime = time.Time{}
 	m.modal.BranchStartPoint = ""
 	m.modal.TagTarget = ""
 	m.modal.TagPushRemote = false
@@ -593,12 +599,33 @@ func (m *App) resolvedGitHubClientID() string {
 	return config.DefaultClientID()
 }
 
+// modalPickDoubleClick tracks repeated clicks on a selectable modal row and
+// reports true when the same row is clicked again within 450ms (double-click).
+func (m *App) modalPickDoubleClick(key string, idx int) bool {
+	now := time.Now()
+	if m.modal.LastPickKey == key && m.modal.LastPickIdx == idx &&
+		!m.modal.LastPickTime.IsZero() &&
+		now.Sub(m.modal.LastPickTime) <= 450*time.Millisecond {
+		m.modal.LastPickKey = ""
+		m.modal.LastPickIdx = -1
+		m.modal.LastPickTime = time.Time{}
+		return true
+	}
+	m.modal.LastPickKey = key
+	m.modal.LastPickIdx = idx
+	m.modal.LastPickTime = now
+	return false
+}
+
 func (m *App) loadQLBrowseDir(dir string) {
 	resolved, entries := readBrowseDirEntries(dir)
 	m.modal.QLBrowseDir = resolved
 	m.modal.QLBrowseEntries = entries
 	m.modal.QLBrowseCursor = 0
 	m.modal.QLBrowseOffset = 0
+	m.modal.LastPickKey = ""
+	m.modal.LastPickIdx = -1
+	m.modal.LastPickTime = time.Time{}
 }
 
 // overlayAt composites overlay onto base at (startX, startY) using ANSI-aware slicing,
@@ -1884,6 +1911,9 @@ func (m *App) loadCloneDestDir(dir string) {
 	m.modal.CloneDestCursor = 0
 	m.modal.CloneDestOffset = 0
 	m.modal.CloneDestError = ""
+	m.modal.LastPickKey = ""
+	m.modal.LastPickIdx = -1
+	m.modal.LastPickTime = time.Time{}
 }
 
 func (m *App) returnToQuickLaunchFromCloneDest() tea.Cmd {

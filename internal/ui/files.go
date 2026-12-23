@@ -66,6 +66,10 @@ type filesState struct {
 	SearchCursor        int
 	SearchOffset        int
 	SearchSnap          bool
+	LastClickIdx        int
+	LastClickTime       time.Time
+	LastClickIsSearch   bool
+	LastClickKey        string
 	SearchBoxY1         int
 	SearchBoxY2         int
 	SearchClearHit      hitRegion
@@ -112,6 +116,7 @@ func newFilesState() filesState {
 		SearchBoxY2:    -1,
 		SearchModeRowY: -1,
 		ListTopY:       9,
+		LastClickIdx:   -1,
 	}
 }
 

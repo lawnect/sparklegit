@@ -2433,6 +2433,9 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.modal.QLError = ""
 		m.modal.QLGHRepos = msg.repos
 		m.modal.QLCursor = 0
+		m.modal.LastPickKey = ""
+		m.modal.LastPickIdx = -1
+		m.modal.LastPickTime = time.Time{}
 		return m, nil
 
 	case repoClonedMsg:
@@ -2920,6 +2923,9 @@ func (m *App) handleSidebarKey(key string) (tea.Model, tea.Cmd) {
 					m.filesView.Expanded[e.RelPath] = !m.filesView.Expanded[e.RelPath]
 					m.invalidateFileExplorer()
 					m.rebuildFileExplorer()
+					m.filesView.LastClickKey = ""
+					m.filesView.LastClickIdx = -1
+					m.filesView.LastClickTime = time.Time{}
 					return m, nil
 				}
 				return m, m.loadFilePreviewCmd(*e)
@@ -3353,9 +3359,6 @@ func (m *App) activateSidebarItemValue(item sidebarItem, fromClick, isDoubleClic
 			return nil
 		}
 		if fromClick && !isDoubleClick {
-			if m.activeView == ViewCommits {
-				return m.scrollToCommitHash(item.Hash, item.Value)
-			}
 			return nil
 		}
 		if item.IsCurrent {
@@ -3368,6 +3371,9 @@ func (m *App) activateSidebarItemValue(item sidebarItem, fromClick, isDoubleClic
 			m.openCheckoutConfirm(item.Value)
 		}
 	case sbTag:
+		if fromClick && !isDoubleClick {
+			return nil
+		}
 		return m.scrollToCommitHash(item.Hash, item.Value)
 	case sbStash:
 		if fromClick && !isDoubleClick {
@@ -4501,6 +4507,9 @@ func (m *App) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			var cmd tea.Cmd
 			m.modal.QLSearchInput, cmd = m.modal.QLSearchInput.Update(msg)
 			m.modal.QLCursor = 0
+			m.modal.LastPickKey = ""
+			m.modal.LastPickIdx = -1
+			m.modal.LastPickTime = time.Time{}
 			return m, cmd
 		}
 
@@ -4995,6 +5004,9 @@ func (m *App) switchQuickLaunchTab(tab int) tea.Cmd {
 	m.modal.QLTab = tab
 	m.modal.QLCursor = 0
 	m.modal.QLError = ""
+	m.modal.LastPickKey = ""
+	m.modal.LastPickIdx = -1
+	m.modal.LastPickTime = time.Time{}
 	if m.modal.QLTab == 0 {
 		m.modal.QLSearchInput.Blur()
 		return m.modal.QLPathInput.Focus()
@@ -6098,10 +6110,10 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 			}
 			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "model:pick:")); err == nil && idx >= 0 && idx < len(models) {
 				m.modal.AgentSectionFocus = 1
-				if m.modal.Kind == ModalModelPicker && m.modal.ModelCursor == idx {
+				m.modal.ModelCursor = idx
+				if m.modal.Kind == ModalModelPicker && m.modalPickDoubleClick("model", idx) {
 					return m.applyModelPicker(models[idx])
 				}
-				m.modal.ModelCursor = idx
 			}
 		} else if strings.HasPrefix(id, "ql:browse:") {
 			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "ql:browse:")); err == nil {
@@ -6143,7 +6155,12 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "cd:dir:")); err == nil {
 				entries := m.modal.CloneDestEntries
 				if idx >= 0 && idx < len(entries) {
+					m.modal.CloneDestCursor = idx
+					isDouble := m.modalPickDoubleClick("cd:dir", idx)
 					e := entries[idx]
+					if !isDouble {
+						return nil
+					}
 					if e.IsParent {
 						parent := filepath.Dir(m.modal.CloneDestDir)
 						if parent != m.modal.CloneDestDir {
@@ -6151,24 +6168,24 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 						}
 						return nil
 					}
-					m.modal.CloneDestCursor = idx
+					m.loadCloneDestDir(e.Path)
 				}
 			}
 		} else if strings.HasPrefix(id, "theme:pick:") {
 			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "theme:pick:")); err == nil && idx >= 0 && idx < len(m.themes) {
-				if m.modal.ThemeCursor == idx {
+				m.modal.ThemeCursor = idx
+				if m.modalPickDoubleClick("theme", idx) {
 					return m.applyThemePicker()
 				}
-				m.modal.ThemeCursor = idx
 				return m.previewThemeAt(idx)
 			}
 		} else if strings.HasPrefix(id, "lang:pick:") {
 			langs := SupportedLanguages()
 			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "lang:pick:")); err == nil && idx >= 0 && idx < len(langs) {
-				if m.modal.LangCursor == idx {
+				m.modal.LangCursor = idx
+				if m.modalPickDoubleClick("lang", idx) {
 					return m.applyLangPicker(langs[idx])
 				}
-				m.modal.LangCursor = idx
 			}
 		} else if strings.HasPrefix(id, "pr:focus:") {
 			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "pr:focus:")); err == nil {
@@ -6223,10 +6240,10 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 			if idx, err := strconv.Atoi(strings.TrimPrefix(id, "ql:repo:")); err == nil {
 				filtered := m.filteredGHRepos()
 				if idx >= 0 && idx < len(filtered) {
-					if m.modal.QLCursor == idx {
+					m.modal.QLCursor = idx
+					if m.modalPickDoubleClick("ql:repo", idx) {
 						return m.submitQuickLaunch(true)
 					}
-					m.modal.QLCursor = idx
 				}
 			}
 		}
@@ -6392,6 +6409,23 @@ func (m *App) openCloseTabConfirm(idx int) {
 }
 
 // --- Mouse handling (clicks, wheel, and drag-resize) ---
+
+// filesListDoubleClick reports whether the same files-sidebar row (search or tree)
+// was clicked again within 450ms.
+func (m *App) filesListDoubleClick(isSearch bool, idx int) bool {
+	mode := "tree"
+	if isSearch {
+		mode = "search"
+	}
+	now := time.Now()
+	isDouble := m.filesView.LastClickKey == mode && m.filesView.LastClickIdx == idx &&
+		!m.filesView.LastClickTime.IsZero() &&
+		now.Sub(m.filesView.LastClickTime) <= 450*time.Millisecond
+	m.filesView.LastClickKey = mode
+	m.filesView.LastClickIdx = idx
+	m.filesView.LastClickTime = now
+	return isDouble
+}
 
 func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	sidebarW, mainW, middleH, topH, detailH := m.layout()
@@ -6887,6 +6921,9 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				idx := m.filesView.SearchOffset + bodyRow
 				if idx >= 0 && idx < len(m.filesView.SearchResults) {
 					m.filesView.SearchCursor = idx
+					if !m.filesListDoubleClick(true, idx) {
+						return m, nil
+					}
 					res := m.filesView.SearchResults[idx]
 					if m.aiPanelOpen && !m.isFilesAISplit() {
 						m.aiPanelOpen = false
@@ -6908,6 +6945,9 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 					m.filesView.Expanded[e.RelPath] = !m.filesView.Expanded[e.RelPath]
 					m.invalidateFileExplorer()
 					m.rebuildFileExplorer()
+					return m, nil
+				}
+				if !m.filesListDoubleClick(false, idx) {
 					return m, nil
 				}
 				if m.aiPanelOpen && !m.isFilesAISplit() {
