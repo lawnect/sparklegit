@@ -14,6 +14,7 @@ import (
 )
 
 func TestQuickLaunchCloneBusyLocksModalAndShowsInlineSpinner(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	app := makeTestApp()
 	app.SetTransparent(false)
 	app.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
@@ -79,6 +80,7 @@ type testError string
 func (e testError) Error() string { return string(e) }
 
 func TestCreatePRBusyShowsInlineSpinnerAndIgnoresInput(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	app := makeTestApp()
 	app.SetTransparent(false)
 	app.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
@@ -115,6 +117,7 @@ func TestCreatePRBusyShowsInlineSpinnerAndIgnoresInput(t *testing.T) {
 }
 
 func TestModalListsRequireDoubleClickToApplyOrOpen(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	app := makeTestApp()
 	app.SetTransparent(false)
 	app.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
@@ -197,6 +200,7 @@ func TestModalListsRequireDoubleClickToApplyOrOpen(t *testing.T) {
 }
 
 func TestFilesSidebarRequiresDoubleClickToPreview(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	app := makeTestApp()
 	app.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
 	repoDir := t.TempDir()
