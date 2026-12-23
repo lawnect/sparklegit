@@ -78,6 +78,9 @@ type welcomeState struct {
 	LastRepoClickIdx  int
 	LastRepoClickTime time.Time
 
+	LastBrowseClickIdx  int
+	LastBrowseClickTime time.Time
+
 	Hits []welcomeHit
 }
 
@@ -91,12 +94,13 @@ type nearbyReposLoadedMsg struct {
 func newWelcomeState() welcomeState {
 	cwd, _ := os.Getwd()
 	return welcomeState{
-		CWD:              cwd,
-		BrowseDir:        cwd,
-		SortBy:           "date",
-		SortAsc:          false,
-		RepoModTimes:     make(map[string]time.Time),
-		LastRepoClickIdx: -1,
+		CWD:                cwd,
+		BrowseDir:          cwd,
+		SortBy:             "date",
+		SortAsc:            false,
+		RepoModTimes:       make(map[string]time.Time),
+		LastRepoClickIdx:   -1,
+		LastBrowseClickIdx: -1,
 	}
 }
 
@@ -661,6 +665,8 @@ func (m *App) enterFolderBrowser(dir string) {
 	m.welcome.BrowseEntries = entries
 	m.welcome.BrowseCursor = 0
 	m.welcome.BrowseOffset = 0
+	m.welcome.LastBrowseClickIdx = -1
+	m.welcome.LastBrowseClickTime = time.Time{}
 }
 
 func (m *App) setWorkspaceDir(dir string) tea.Cmd {
@@ -1094,7 +1100,18 @@ func (m *App) handleWelcomeMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			case "browse":
 				m.welcome.BrowseCursor = h.Index
-				return m, m.activateBrowseEntry(h.Index)
+				now := time.Now()
+				isDouble := m.welcome.LastBrowseClickIdx == h.Index &&
+					!m.welcome.LastBrowseClickTime.IsZero() &&
+					now.Sub(m.welcome.LastBrowseClickTime) < 450*time.Millisecond
+				if isDouble {
+					m.welcome.LastBrowseClickIdx = -1
+					m.welcome.LastBrowseClickTime = time.Time{}
+					return m, m.activateBrowseEntry(h.Index)
+				}
+				m.welcome.LastBrowseClickIdx = h.Index
+				m.welcome.LastBrowseClickTime = now
+				return m, nil
 			case "welcome:sort_menu":
 				curBy, curAsc := m.welcomeSortState()
 				options := []string{"date", "name"}

@@ -6151,13 +6151,7 @@ func (m *App) handleModalAction(id string) tea.Cmd {
 						}
 						return nil
 					}
-					if m.modal.CloneDestCursor == idx && e.IsGitRepo {
-						// double clicking/selecting path still enters; plain click selects
-					}
 					m.modal.CloneDestCursor = idx
-					if e.IsGitRepo {
-						m.loadCloneDestDir(e.Path)
-					}
 				}
 			}
 		} else if strings.HasPrefix(id, "theme:pick:") {

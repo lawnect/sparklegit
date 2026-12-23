@@ -3512,6 +3512,42 @@ func TestSessionPersistOnDoubleCtrlCAndWelcomeInteractions(t *testing.T) {
 	}
 }
 
+func TestWelcomeBrowseListDoubleClickOpens(t *testing.T) {
+	app := makeTestApp()
+	app.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plain := filepath.Join(repoDir, "plain")
+	if err := os.MkdirAll(plain, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	app.welcome.Active = true
+	app.enterFolderBrowser(repoDir)
+	_ = app.View()
+	var browseHit *welcomeHit
+	for i := range app.welcome.Hits {
+		if app.welcome.Hits[i].Kind == "browse" && app.welcome.Hits[i].Index == 1 {
+			browseHit = &app.welcome.Hits[i]
+			break
+		}
+	}
+	if browseHit == nil {
+		t.Fatalf("expected browse hit for plain folder, hits=%+v", app.welcome.Hits)
+	}
+	// Single click only selects.
+	app.Update(tea.MouseMsg{X: browseHit.X1 + 2, Y: browseHit.Y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if app.welcome.BrowseDir != repoDir || app.welcome.BrowseCursor != 1 {
+		t.Fatalf("expected single click to only select plain folder, dir=%s cursor=%d", app.welcome.BrowseDir, app.welcome.BrowseCursor)
+	}
+	// Second click within 450ms descends into the folder.
+	app.Update(tea.MouseMsg{X: browseHit.X1 + 2, Y: browseHit.Y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if filepath.Clean(app.welcome.BrowseDir) != filepath.Clean(plain) {
+		t.Fatalf("expected double click to descend into %s, got %s", plain, app.welcome.BrowseDir)
+	}
+}
+
 func TestSingleRepoFocusedLaunchMode(t *testing.T) {
 	prevProfile := lipgloss.ColorProfile()
 	lipgloss.SetColorProfile(termenv.TrueColor)
