@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"github.com/lawnect/sparklegit/assistant/panel"
 	"context"
 	"fmt"
 	"os"
@@ -55,11 +56,8 @@ const (
 	ModalCloneDestPicker
 )
 
-type modalHit struct {
-	X1, X2 int // relative to modal content origin
-	Y      int
-	ID     string
-}
+// modalHit is relative to the modal's content origin.
+type modalHit = panel.Hit
 
 type modalHoverHit struct {
 	X1, X2 int

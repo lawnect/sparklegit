@@ -1,4 +1,4 @@
-package ai
+package agent
 
 import (
 	"bufio"
@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -17,22 +16,21 @@ const (
 	maxChatHistoryTurns = 10
 	maxChatMessageBytes = 4000
 	maxUIContextBytes   = 2500
-	gitCommandTimeout   = 30 * time.Second
 	defaultChatTimeout  = 15 * time.Minute
 )
 
-// ChatContext carries repository and live SparkleGit UI context for a chat turn.
+// ChatContext carries the application and its live state for a chat turn.
 type ChatContext struct {
-	AgentSetting  string
-	Model         string
-	RepoPath      string
-	Branch        string
-	StatusSummary string
-	RecentLog     string
-	UIContext     string
-	Lang          string
-	SessionID     string
-	AutoMode      bool
+	AgentSetting string
+	Model        string
+	Dir          string // where the CLI runs
+	Branch       string
+	Sections     []Section
+	UIContext    string
+	Lang         string
+	SessionID    string
+	AutoMode     bool
+	Profile      Profile
 }
 
 // ChatMessage represents a single turn in a Git AI Helper conversation.
@@ -63,7 +61,7 @@ type ChatStreamEvent struct {
 	Err        error
 }
 
-// SendChat invokes the configured local AI CLI inside chatCtx.RepoPath. When
+// SendChat invokes the configured local AI CLI inside chatCtx.Dir. When
 // chatCtx.SessionID is set, it resumes the native CLI session with a lean
 // follow-up prompt (live UI context delta + latest user message) and falls back
 // once to a stateless full-prompt invocation if resuming fails.
@@ -72,7 +70,7 @@ func SendChat(ctx context.Context, chatCtx ChatContext, history []ChatMessage) (
 }
 
 // SendChatStream invokes the configured local AI CLI in streaming mode inside
-// chatCtx.RepoPath, emitting incremental ChatStreamEvent updates to onEvent
+// chatCtx.Dir, emitting incremental ChatStreamEvent updates to onEvent
 // as stdout NDJSON lines arrive. If a resumed stream exits non-zero before
 // emitting any text, SendChatStream clears SessionID and retries once without
 // the resume flag.
@@ -125,7 +123,7 @@ func sendChatInternal(ctx context.Context, chatCtx ChatContext, history []ChatMe
 		prompt = buildChatPrompt(chatCtx, history)
 	}
 
-	args, err := buildChatArgsForMode(agentID, chatCtx.Model, sessionID, prompt, stream, chatCtx.AutoMode)
+	args, err := buildChatArgsForMode(agentID, chatCtx.Model, sessionID, prompt, stream, chatCtx.AutoMode, chatCtx.Profile)
 	if err != nil {
 		if stream {
 			emit(ChatStreamEvent{Done: true, Err: err})
@@ -134,7 +132,7 @@ func sendChatInternal(ctx context.Context, chatCtx ChatContext, history []ChatMe
 	}
 
 	if !stream {
-		raw, runErr := runCLICommand(ctx, agentID, spec.binary, args, chatCtx.RepoPath)
+		raw, runErr := runCLICommand(ctx, agentID, spec.binary, args, chatCtx.Dir)
 		if runErr != nil && sessionID != "" {
 			if ctx != nil && ctx.Err() != nil {
 				return ChatReply{}, runErr
@@ -143,11 +141,11 @@ func sendChatInternal(ctx context.Context, chatCtx ChatContext, history []ChatMe
 			// and retry once without resume using the full stateless prompt.
 			sessionID = ""
 			fullPrompt := buildChatPrompt(chatCtx, history)
-			fallbackArgs, argErr := buildChatArgsForMode(agentID, chatCtx.Model, "", fullPrompt, false, chatCtx.AutoMode)
+			fallbackArgs, argErr := buildChatArgsForMode(agentID, chatCtx.Model, "", fullPrompt, false, chatCtx.AutoMode, chatCtx.Profile)
 			if argErr != nil {
 				return ChatReply{}, argErr
 			}
-			raw, runErr = runCLICommand(ctx, agentID, spec.binary, fallbackArgs, chatCtx.RepoPath)
+			raw, runErr = runCLICommand(ctx, agentID, spec.binary, fallbackArgs, chatCtx.Dir)
 		}
 		if runErr != nil {
 			return ChatReply{}, runErr
@@ -165,12 +163,12 @@ func sendChatInternal(ctx context.Context, chatCtx ChatContext, history []ChatMe
 
 		return ChatReply{
 			Text:          cleanText,
-			SuggestedCmds: ExtractSuggestedGitCommands(cleanText),
+			SuggestedCmds: chatCtx.Profile.commands(cleanText),
 			SessionID:     parsedSessionID,
 		}, nil
 	}
 
-	parsedText, parsedSessionID, emittedText, runErr := runChatStream(ctx, agentID, spec.binary, args, chatCtx.RepoPath, onEvent)
+	parsedText, parsedSessionID, emittedText, runErr := runChatStream(ctx, agentID, spec.binary, args, chatCtx.Dir, onEvent)
 	if runErr != nil && sessionID != "" && !emittedText {
 		if ctx != nil && ctx.Err() != nil {
 			emit(ChatStreamEvent{Done: true, Err: runErr})
@@ -180,12 +178,12 @@ func sendChatInternal(ctx context.Context, chatCtx ChatContext, history []ChatMe
 		// without the resume flag using the full stateless prompt.
 		sessionID = ""
 		fullPrompt := buildChatPrompt(chatCtx, history)
-		fallbackArgs, argErr := buildChatArgsForMode(agentID, chatCtx.Model, "", fullPrompt, true, chatCtx.AutoMode)
+		fallbackArgs, argErr := buildChatArgsForMode(agentID, chatCtx.Model, "", fullPrompt, true, chatCtx.AutoMode, chatCtx.Profile)
 		if argErr != nil {
 			emit(ChatStreamEvent{Done: true, Err: argErr})
 			return ChatReply{}, argErr
 		}
-		parsedText, parsedSessionID, _, runErr = runChatStream(ctx, agentID, spec.binary, fallbackArgs, chatCtx.RepoPath, onEvent)
+		parsedText, parsedSessionID, _, runErr = runChatStream(ctx, agentID, spec.binary, fallbackArgs, chatCtx.Dir, onEvent)
 	}
 	if runErr != nil {
 		emit(ChatStreamEvent{Done: true, Err: runErr})
@@ -210,80 +208,30 @@ func sendChatInternal(ctx context.Context, chatCtx ChatContext, history []ChatMe
 
 	return ChatReply{
 		Text:          cleanText,
-		SuggestedCmds: ExtractSuggestedGitCommands(cleanText),
+		SuggestedCmds: chatCtx.Profile.commands(cleanText),
 		SessionID:     parsedSessionID,
 	}, nil
-}
-
-// SendChatTurn invokes the configured local AI CLI inside repoPath with repo
-// context and up to the last 10 turns of history, returning the cleaned reply
-// and any safe suggested git commands.
-func SendChatTurn(ctx context.Context, agentSetting, model, repoPath, branch, statusSummary, recentLog, lang string, history []ChatMessage) (ChatReply, error) {
-	return SendChat(ctx, ChatContext{
-		AgentSetting:  agentSetting,
-		Model:         model,
-		RepoPath:      repoPath,
-		Branch:        branch,
-		StatusSummary: statusSummary,
-		RecentLog:     recentLog,
-		Lang:          lang,
-	}, history)
 }
 
 func buildChatPrompt(chatCtx ChatContext, history []ChatMessage) string {
 	var b strings.Builder
 
-	b.WriteString("You are a helpful Git assistant for SparkleGit.\n")
-	b.WriteString(chatLanguageInstruction(chatCtx.Lang))
-	b.WriteByte('\n')
-	if chatCtx.AutoMode {
-		b.WriteString("You are running directly inside the repository directory with full workspace file read/edit and bash/git tools available, so you can directly inspect files, resolve merge conflicts, and run safe git operations when asked.\n")
-		b.WriteString("ALWAYS ask for explicit user confirmation BEFORE executing destructive or irreversible git commands (such as `git push --force`, `git reset --hard`, `git clean -fd`, `git branch -D`, or remote deletions).\n")
-		b.WriteString("When suggesting a Git command for the user to run via the UI rather than executing it yourself, wrap the exact `git ...` command(s) in a fenced ```git-cmd (or ```sh / ```bash) block — one `git ...` command per line, with no shell chaining (; && || |), subshells, or redirections.\n")
-	} else {
-		b.WriteString("You are running in Safe Approval Mode inside the repository directory: you may freely inspect files and read-only git status, diffs, and logs, and you MUST NOT modify files or execute state-changing git commands directly.\n")
-		b.WriteString("Output any state-changing `git ...` command(s) inside fenced ```git-cmd (or ```sh / ```bash) blocks — one `git ...` command per line, with no shell chaining (; && || |), subshells, or redirections — so the user can approve (실행) or reject (거부) each command inline.\n")
-	}
-
-	b.WriteString("\n<sparklegit_app_guide>\n")
-	b.WriteString("Use this reference when guiding users to SparkleGit controls or settings:\n")
-	b.WriteString("- Toolbar: Left sidebar toggle (`◧`, `Ctrl+B`), Welcome/Home (`⌂`), Quick Open (`⌘ Open`), Repo info pill (visibility icon, double-click repo name to reveal in Finder, branch, `↗` GitHub link), Show Detail (`◨` when hidden), Assistant (`✦`), Settings (`⚙`).\n")
-	b.WriteString("- Left Sidebar (`Git` tab): Local Changes, Commits/History, Stashes, Branches, Remotes, Tags, GitHub Issues & PRs, Fetch/Pull/Push.\n")
-	b.WriteString("- Left Sidebar (`Files` tab): Filename & `rg`/`git grep` content search with Regex/Case/Hidden options dropdown; right-click Open / Reveal in Finder / Copy Path.\n")
-	b.WriteString("- Commits & Detail Panel: Single-click commit for Detail Panel (`Commit`, `Changed Files` tree, `File Tree` preview, `CI` runs); double-click for full Quick Preview dialog.\n")
-	b.WriteString("- Detail Panel Controls: Top-right has Horizontal/Vertical split toggle (`◫`/`⬓`) and Close (`×`).\n")
-	b.WriteString("- Local Changes: Staged/Unstaged tree, Working Diff (double-click changed file for Side-by-Side Diff modal), Commit composer with `✦ Auto-write` AI commit message button and Amend toggle.\n")
-	b.WriteString("- AI Assistant Header: Chat History (`≡`), `+ New Chat`, Close (`×`).\n")
-	b.WriteString("- AI Assistant Input Footer: Bottom-left clickable AI Agent/Model badge (`Claude Code`, `Codex`, `Antigravity`, `OpenCode`); bottom-right `☐ Auto-run` checkbox.\n")
-	b.WriteString("- `Auto-run` Modes: OFF = Safe Approval Mode with inline `[Reject All] [Run All]` cards; ON = automatic tool execution.\n")
-	b.WriteString("- Settings (`⚙`) Layout & Look: Layout (Vertical/Horizontal), Themes (10 built-in + custom JSON), Transparent Background Mode, Compact Tags, Word Wrap.\n")
-	b.WriteString("- Settings (`⚙`) Font & Menu: Font & Size (in standalone macOS `SparkleGit.app`, also `View → Change Font... (⌘T)` and `⌘+`/`⌘-`).\n")
-	b.WriteString("- Settings (`⚙`) App & Accounts: Language (39 languages), GitHub Account (`gh` CLI / PAT / OAuth), AI Agent/Model, Default Folder, Restore Last Session, Anonymous Usage Stats, Open Source Licenses.\n")
-	b.WriteString("- Git Errors: Failed Git ops (pull/push/fetch/merge/commit) open a scrollable error dialog with `[✦ Fix with Assistant]` to start a fresh chat diagnosing the error.\n")
-	b.WriteString("</sparklegit_app_guide>\n")
-
-	if br := strings.TrimSpace(chatCtx.Branch); br != "" {
-		b.WriteString("\nCurrent branch: ")
-		b.WriteString(br)
-		b.WriteByte('\n')
+	if chatCtx.Profile.Guide != nil {
+		b.WriteString(chatCtx.Profile.Guide(chatCtx))
 	}
 
 	if uiCtx := strings.TrimSpace(chatCtx.UIContext); uiCtx != "" {
 		b.WriteString("\nLive UI screen context:\n")
-		b.WriteString(truncateText(uiCtx, maxUIContextBytes, "\n... (ui context truncated)"))
+		b.WriteString(TruncateText(uiCtx, maxUIContextBytes, "\n... (ui context truncated)"))
 		b.WriteByte('\n')
 	}
 
-	if s := strings.TrimSpace(chatCtx.StatusSummary); s != "" {
-		b.WriteString("\nGit status:\n")
-		b.WriteString(truncateText(s, maxStatusBytes, "\n... (status truncated)"))
-		b.WriteByte('\n')
-	}
-
-	if l := strings.TrimSpace(chatCtx.RecentLog); l != "" {
-		b.WriteString("\nRecent commits:\n")
-		b.WriteString(truncateText(l, maxRecentLogBytes, "\n... (log truncated)"))
-		b.WriteByte('\n')
+	for _, sec := range chatCtx.Sections {
+		if body := strings.TrimSpace(sec.Body); body != "" {
+			b.WriteString("\n" + sec.Title + ":\n")
+			b.WriteString(TruncateText(body, sec.MaxBytes, sec.Cut))
+			b.WriteByte('\n')
+		}
 	}
 
 	recent := recentChatHistory(history, maxChatHistoryTurns)
@@ -292,7 +240,7 @@ func buildChatPrompt(chatCtx ChatContext, history []ChatMessage) string {
 		for _, msg := range recent {
 			b.WriteString(chatRoleLabel(msg.Role))
 			b.WriteString(": ")
-			b.WriteString(truncateText(strings.TrimSpace(msg.Content), maxChatMessageBytes, "\n... (message truncated)"))
+			b.WriteString(TruncateText(strings.TrimSpace(msg.Content), maxChatMessageBytes, "\n... (message truncated)"))
 			b.WriteByte('\n')
 		}
 	}
@@ -306,7 +254,7 @@ func buildFollowUpPrompt(chatCtx ChatContext, history []ChatMessage) string {
 
 	if uiCtx := strings.TrimSpace(chatCtx.UIContext); uiCtx != "" {
 		b.WriteString("Live UI screen context:\n")
-		b.WriteString(truncateText(uiCtx, maxUIContextBytes, "\n... (ui context truncated)"))
+		b.WriteString(TruncateText(uiCtx, maxUIContextBytes, "\n... (ui context truncated)"))
 		b.WriteString("\n\n")
 	}
 
@@ -314,7 +262,7 @@ func buildFollowUpPrompt(chatCtx ChatContext, history []ChatMessage) string {
 	for _, msg := range trailingSystems {
 		b.WriteString(chatRoleLabel(msg.Role))
 		b.WriteString(": ")
-		b.WriteString(truncateText(strings.TrimSpace(msg.Content), maxChatMessageBytes, "\n... (message truncated)"))
+		b.WriteString(TruncateText(strings.TrimSpace(msg.Content), maxChatMessageBytes, "\n... (message truncated)"))
 		b.WriteByte('\n')
 	}
 	if len(trailingSystems) > 0 {
@@ -322,7 +270,7 @@ func buildFollowUpPrompt(chatCtx ChatContext, history []ChatMessage) string {
 	}
 
 	if latest := latestUserMessage(history); latest != "" {
-		b.WriteString(truncateText(latest, maxChatMessageBytes, "\n... (message truncated)"))
+		b.WriteString(TruncateText(latest, maxChatMessageBytes, "\n... (message truncated)"))
 	}
 
 	return strings.TrimSpace(b.String())
@@ -380,13 +328,11 @@ func isValidSessionID(id string) bool {
 	return true
 }
 
-const agySafeReadOnlySettings = `{"permissions":{"allow":["command(git log*)","command(git status*)","command(git diff*)","command(git show*)","command(git branch*)","command(git rev-parse*)","command(git rev-list*)","command(git tag*)","command(git remote*)","command(git stash list*)","command(git blame*)","command(git shortlog*)","command(git ls-files*)","command(git describe*)","command(git config --list*)","command(git config --get*)"]}}`
-
 func buildChatArgs(agentID, model, sessionID, prompt string) ([]string, error) {
-	return buildChatArgsForMode(agentID, model, sessionID, prompt, false, false)
+	return buildChatArgsForMode(agentID, model, sessionID, prompt, false, false, Profile{})
 }
 
-func buildChatArgsForMode(agentID, model, sessionID, prompt string, stream, autoMode bool) ([]string, error) {
+func buildChatArgsForMode(agentID, model, sessionID, prompt string, stream, autoMode bool, profile Profile) ([]string, error) {
 	id := strings.ToLower(strings.TrimSpace(agentID))
 	if _, ok := findSpec(id); !ok {
 		return nil, fmt.Errorf("unknown AI agent %q", agentID)
@@ -406,7 +352,10 @@ func buildChatArgsForMode(agentID, model, sessionID, prompt string, stream, auto
 	switch id {
 	case "claude":
 		var args []string
-		if autoMode {
+		if profile.NoLocalTools {
+			// No tools at all, the user's MCP servers included.
+			args = []string{"--tools", "", "--strict-mcp-config"}
+		} else if autoMode {
 			args = []string{
 				"--permission-mode", "acceptEdits",
 				"--allowedTools", "Read,Edit,Write,Glob,Grep,Bash",
@@ -439,7 +388,7 @@ func buildChatArgsForMode(agentID, model, sessionID, prompt string, stream, auto
 		if autoMode {
 			args = []string{"--mode", "accept-edits", "--dangerously-skip-permissions", "-p", prompt, "--output-format", outFmt}
 		} else {
-			args = []string{"--settings", agySafeReadOnlySettings, "-p", prompt, "--output-format", outFmt}
+			args = []string{"--settings", profile.AGYSettings, "-p", prompt, "--output-format", outFmt}
 		}
 		if sid != "" {
 			args = append(args, "--conversation", sid)
@@ -455,6 +404,9 @@ func buildChatArgsForMode(agentID, model, sessionID, prompt string, stream, auto
 			sandboxMode = "workspace-write"
 		}
 		args := []string{"exec", "--sandbox", sandboxMode}
+		if profile.NoLocalTools {
+			args = append(args, "--skip-git-repo-check") // Dir is a scratch folder
+		}
 		if sid != "" {
 			args = append(args, "resume")
 		}
@@ -1793,7 +1745,7 @@ func extractTextValue(v any) string {
 	return ""
 }
 
-func chatLanguageInstruction(lang string) string {
+func ChatLanguageInstruction(lang string) string {
 	name := languageDisplayName(lang)
 	if name == "" {
 		return "Respond concisely in the user's language (default to English if unclear)."
@@ -1836,56 +1788,7 @@ func normalizeChatText(raw string) string {
 	return strings.TrimSpace(s)
 }
 
-// ExtractSuggestedGitCommands extracts single, safe `git ...` invocations from
-// fenced markdown code blocks (such as ```git-cmd, ```sh, ```bash, or bare ```).
-func ExtractSuggestedGitCommands(text string) []string {
-	normalized := strings.ReplaceAll(text, "\r\n", "\n")
-	normalized = strings.ReplaceAll(normalized, "\r", "\n")
-	lines := strings.Split(normalized, "\n")
-
-	var cmds []string
-	seen := make(map[string]struct{})
-
-	inFence := false
-	inAllowedFence := false
-	fenceLen := 0
-
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if !inFence {
-			if n, tag, ok := parseOpeningFence(trimmed); ok {
-				inFence = true
-				fenceLen = n
-				inAllowedFence = isAllowedGitFenceTag(tag)
-			}
-			continue
-		}
-
-		if isClosingFenceWithLen(trimmed, fenceLen) {
-			inFence = false
-			inAllowedFence = false
-			fenceLen = 0
-			continue
-		}
-
-		if !inAllowedFence {
-			continue
-		}
-
-		if !isSafeSuggestedGitCommand(trimmed) {
-			continue
-		}
-		if _, dup := seen[trimmed]; dup {
-			continue
-		}
-		seen[trimmed] = struct{}{}
-		cmds = append(cmds, trimmed)
-	}
-
-	return cmds
-}
-
-func parseOpeningFence(trimmedLine string) (fenceLen int, tag string, ok bool) {
+func ParseOpeningFence(trimmedLine string) (fenceLen int, tag string, ok bool) {
 	for fenceLen < len(trimmedLine) && trimmedLine[fenceLen] == '`' {
 		fenceLen++
 	}
@@ -1903,287 +1806,9 @@ func parseOpeningFence(trimmedLine string) (fenceLen int, tag string, ok bool) {
 	return fenceLen, tag, true
 }
 
-func isClosingFenceWithLen(trimmedLine string, minLen int) bool {
+func IsClosingFence(trimmedLine string, minLen int) bool {
 	if len(trimmedLine) < minLen {
 		return false
 	}
 	return strings.Trim(trimmedLine, "`") == ""
-}
-
-func isAllowedGitFenceTag(tag string) bool {
-	switch tag {
-	case "", "git-cmd", "git", "sh", "bash", "shell", "zsh":
-		return true
-	default:
-		return false
-	}
-}
-
-func isSafeSuggestedGitCommand(cmd string) bool {
-	if !strings.HasPrefix(cmd, "git ") {
-		return false
-	}
-	if containsShellMetacharacters(cmd) {
-		return false
-	}
-	args, err := splitCommandArgs(cmd)
-	if err != nil {
-		return false
-	}
-	return validateGitArgs(args) == nil
-}
-
-func containsShellMetacharacters(s string) bool {
-	if strings.ContainsAny(s, ";|`><\n\r") {
-		return true
-	}
-	return strings.Contains(s, "&&") || strings.Contains(s, "||") || strings.Contains(s, "$(")
-}
-
-// RunSuggestedGitCommand safely tokenizes cmdLine, verifies it is a direct
-// `git` invocation without dangerous config or protocol overrides, and executes
-// it inside repoPath with LC_ALL=C and a 30s timeout, returning combined output.
-func RunSuggestedGitCommand(ctx context.Context, repoPath, cmdLine string) (string, error) {
-	trimmed := strings.TrimSpace(cmdLine)
-	if trimmed == "" {
-		return "", errors.New("empty git command")
-	}
-	if strings.ContainsAny(trimmed, "\n\r") {
-		return "", errors.New("git command must be a single line")
-	}
-
-	args, err := splitCommandArgs(trimmed)
-	if err != nil {
-		return "", err
-	}
-	if err := validateGitArgs(args); err != nil {
-		return "", err
-	}
-
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	runCtx, cancel := context.WithTimeout(ctx, gitCommandTimeout)
-	defer cancel()
-
-	cmd := exec.CommandContext(runCtx, "git", args[1:]...)
-	if strings.TrimSpace(repoPath) != "" {
-		cmd.Dir = repoPath
-	}
-	cmd.Env = append(os.Environ(), "LC_ALL=C")
-
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			return string(out), fmt.Errorf("git command timed out after %s: %w", gitCommandTimeout, err)
-		}
-		return string(out), fmt.Errorf("git %s failed: %w", args[1], err)
-	}
-	return string(out), nil
-}
-
-func validateGitArgs(args []string) error {
-	if len(args) == 0 || args[0] != "git" {
-		return errors.New("command must invoke git")
-	}
-	if len(args) < 2 {
-		return errors.New("git subcommand is required")
-	}
-	for _, arg := range args[1:] {
-		if isDangerousGitArg(arg) {
-			return fmt.Errorf("disallowed git argument %q", arg)
-		}
-	}
-	return nil
-}
-
-// IsReadOnlyGitCommand reports whether cmdLine is a strictly read-only git
-// inspection command that can safely run without mutating repository state.
-// Any unrecognized or mutating command returns false so callers can prompt
-// the user for confirmation.
-func IsReadOnlyGitCommand(cmdLine string) bool {
-	trimmed := strings.TrimSpace(cmdLine)
-	if trimmed == "" || strings.ContainsAny(trimmed, "\n\r") {
-		return false
-	}
-	args, err := splitCommandArgs(trimmed)
-	if err != nil || validateGitArgs(args) != nil {
-		return false
-	}
-	subIdx := 1
-	for subIdx < len(args) && strings.HasPrefix(args[subIdx], "-") {
-		switch args[subIdx] {
-		case "--no-pager", "--bare", "--literal-pathspecs":
-			subIdx++
-		case "-C":
-			subIdx += 2
-		default:
-			return false
-		}
-	}
-	if subIdx >= len(args) {
-		return false
-	}
-	sub := args[subIdx]
-	rest := args[subIdx+1:]
-	switch sub {
-	case "status", "log", "diff", "show", "rev-parse", "describe", "shortlog":
-		return true
-	case "branch":
-		hasListScope := false
-		for _, a := range rest {
-			switch a {
-			case "-d", "-D", "-m", "-M", "-c", "-C", "-f", "-u",
-				"--delete", "--move", "--copy", "--force", "--set-upstream-to", "--unset-upstream":
-				return false
-			}
-			if strings.HasPrefix(a, "--set-upstream-to=") || strings.HasPrefix(a, "-u") {
-				return false
-			}
-			switch a {
-			case "-l", "--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at":
-				hasListScope = true
-			}
-			if strings.HasPrefix(a, "--contains=") || strings.HasPrefix(a, "--merged=") || strings.HasPrefix(a, "--no-merged=") || strings.HasPrefix(a, "--points-at=") {
-				hasListScope = true
-			}
-			if !strings.HasPrefix(a, "-") && !hasListScope {
-				return false
-			}
-		}
-		return true
-	case "tag":
-		hasListScope := false
-		for _, a := range rest {
-			switch a {
-			case "-d", "-f", "-a", "-s", "-u", "-m", "-F",
-				"--delete", "--force", "--annotate", "--sign", "--local-user", "--message", "--file":
-				return false
-			}
-			if strings.HasPrefix(a, "-m") || strings.HasPrefix(a, "-F") || strings.HasPrefix(a, "-u") ||
-				strings.HasPrefix(a, "--message=") || strings.HasPrefix(a, "--file=") || strings.HasPrefix(a, "--local-user=") {
-				return false
-			}
-			switch a {
-			case "-l", "--list", "-v", "--verify", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at":
-				hasListScope = true
-			}
-			if strings.HasPrefix(a, "--contains=") || strings.HasPrefix(a, "--merged=") || strings.HasPrefix(a, "--no-merged=") || strings.HasPrefix(a, "--points-at=") {
-				hasListScope = true
-			}
-			if !strings.HasPrefix(a, "-") && !hasListScope {
-				return false
-			}
-		}
-		return true
-	case "stash":
-		return len(rest) >= 1 && rest[0] == "list"
-	case "remote":
-		if len(rest) == 0 {
-			return true
-		}
-		if rest[0] == "-v" || rest[0] == "--verbose" {
-			return len(rest) == 1
-		}
-		return rest[0] == "show" || rest[0] == "get-url"
-	default:
-		return false
-	}
-}
-
-func isDangerousGitArg(arg string) bool {
-	if arg == "-c" || (strings.HasPrefix(arg, "-c") && !strings.HasPrefix(arg, "--")) {
-		return true
-	}
-	if arg == "--config-env" || strings.HasPrefix(arg, "--config-env=") {
-		return true
-	}
-	if arg == "--exec-path" || strings.HasPrefix(arg, "--exec-path=") {
-		return true
-	}
-	return strings.Contains(strings.ToLower(arg), "ext::")
-}
-
-// splitCommandArgs splits a single command line into arguments, supporting
-// single quotes, double quotes, and backslash escapes without invoking a shell.
-func splitCommandArgs(cmdLine string) ([]string, error) {
-	var args []string
-	var cur strings.Builder
-	inToken := false
-	var quote byte
-	escaped := false
-
-	for i := 0; i < len(cmdLine); i++ {
-		c := cmdLine[i]
-
-		if escaped {
-			cur.WriteByte(c)
-			escaped = false
-			inToken = true
-			continue
-		}
-
-		if quote == '\'' {
-			if c == '\'' {
-				quote = 0
-			} else {
-				cur.WriteByte(c)
-			}
-			inToken = true
-			continue
-		}
-
-		if quote == '"' {
-			switch c {
-			case '\\':
-				if i+1 < len(cmdLine) {
-					next := cmdLine[i+1]
-					if next == '"' || next == '\\' || next == '$' || next == '`' {
-						cur.WriteByte(next)
-						i++
-						inToken = true
-						continue
-					}
-				} else {
-					return nil, errors.New("unterminated escape in command")
-				}
-				cur.WriteByte(c)
-			case '"':
-				quote = 0
-			default:
-				cur.WriteByte(c)
-			}
-			inToken = true
-			continue
-		}
-
-		switch c {
-		case ' ', '\t':
-			if inToken {
-				args = append(args, cur.String())
-				cur.Reset()
-				inToken = false
-			}
-		case '\\':
-			escaped = true
-			inToken = true
-		case '\'', '"':
-			quote = c
-			inToken = true
-		default:
-			cur.WriteByte(c)
-			inToken = true
-		}
-	}
-
-	if escaped {
-		return nil, errors.New("unterminated escape in command")
-	}
-	if quote != 0 {
-		return nil, errors.New("unterminated quote in command")
-	}
-	if inToken {
-		args = append(args, cur.String())
-	}
-	return args, nil
 }
