@@ -77,6 +77,7 @@ func main() {
 		tea.WithAltScreen(),
 		tea.WithMouseAllMotion(),
 	)
+	defer fmt.Print("\x1b[>0s")
 
 	if _, err := prog.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "sparklegit error: %v\n", err)

@@ -72,6 +72,17 @@ func (c *Client) StageFile(path string) error {
 	return err
 }
 
+// StageFiles stages multiple file paths in chunked git add invocations.
+func (c *Client) StageFiles(paths []string) error {
+	return c.runBatchedPaths(paths, func(chunk []string) error {
+		args := make([]string, 0, 2+len(chunk))
+		args = append(args, "add", "--")
+		args = append(args, chunk...)
+		_, err := c.run(args...)
+		return err
+	})
+}
+
 // UnstageFile removes a single file path from the index.
 func (c *Client) UnstageFile(path string) error {
 	_, err := c.run("reset", "HEAD", "--", path)
@@ -80,6 +91,47 @@ func (c *Client) UnstageFile(path string) error {
 		_, err = c.run("rm", "--cached", "--", path)
 	}
 	return err
+}
+
+// UnstageFiles removes multiple file paths from the index in chunked git invocations.
+func (c *Client) UnstageFiles(paths []string) error {
+	return c.runBatchedPaths(paths, func(chunk []string) error {
+		args := make([]string, 0, 3+len(chunk))
+		args = append(args, "reset", "HEAD", "--")
+		args = append(args, chunk...)
+		_, err := c.run(args...)
+		if err != nil && (strings.Contains(err.Error(), "ambiguous argument 'HEAD'") ||
+			strings.Contains(err.Error(), "Failed to resolve 'HEAD'")) {
+			rmArgs := make([]string, 0, 3+len(chunk))
+			rmArgs = append(rmArgs, "rm", "--cached", "--")
+			rmArgs = append(rmArgs, chunk...)
+			_, err = c.run(rmArgs...)
+		}
+		return err
+	})
+}
+
+func (c *Client) runBatchedPaths(paths []string, fn func([]string) error) error {
+	const batchSize = 100
+	clean := make([]string, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		clean = append(clean, p)
+	}
+	for i := 0; i < len(clean); i += batchSize {
+		end := i + batchSize
+		if end > len(clean) {
+			end = len(clean)
+		}
+		if err := fn(clean[i:end]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // StageAll stages all tracked and untracked changes.

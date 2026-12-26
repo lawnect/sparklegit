@@ -10,6 +10,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/papership/sparklegit/internal/config"
+	"github.com/papership/sparklegit/internal/git"
 	"github.com/papership/sparklegit/internal/github"
 )
 
@@ -24,6 +25,7 @@ type contextMenuItem struct {
 	Payload2 string
 	Flag     bool
 	Index    int
+	Files    []git.FileChange
 }
 
 type contextMenuState struct {
@@ -429,11 +431,23 @@ func (m *App) executeContextMenuItem(it contextMenuItem) tea.Cmd {
 		}
 	case "stage_file":
 		if m.gitClient != nil && it.Payload != "" {
+			m.clearChangeSelection()
 			return m.stageFileCmd(it.Payload)
 		}
 	case "unstage_file":
 		if m.gitClient != nil && it.Payload != "" {
+			m.clearChangeSelection()
 			return m.unstageFileCmd(it.Payload)
+		}
+	case "stage_files":
+		if m.gitClient != nil && len(it.Files) > 0 {
+			m.clearChangeSelection()
+			return m.stageFolderFilesCmd(pathsFromChangeFiles(it.Files), false)
+		}
+	case "unstage_files":
+		if m.gitClient != nil && len(it.Files) > 0 {
+			m.clearChangeSelection()
+			return m.stageFolderFilesCmd(pathsFromChangeFiles(it.Files), true)
 		}
 	case "discard_file":
 		if m.gitClient != nil && it.Payload != "" {
@@ -447,6 +461,21 @@ func (m *App) executeContextMenuItem(it contextMenuItem) tea.Cmd {
 				it.Flag,
 				0,
 			)
+		}
+	case "discard_files":
+		if m.gitClient != nil && len(it.Files) > 0 {
+			summary := m.discardFilesSummary(it.Files, it.Payload)
+			m.openConfirm(
+				m.tr.ConfirmDiscardTitle,
+				fmt.Sprintf(m.tr.ConfirmDiscardMsg, summary),
+				true,
+				"discard_files",
+				it.Payload,
+				"",
+				false,
+				0,
+			)
+			m.modal.Confirm.DiscardFiles = append([]git.FileChange(nil), it.Files...)
 		}
 	case "close_tab":
 		m.openCloseTabConfirm(it.Index)

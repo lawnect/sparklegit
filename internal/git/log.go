@@ -78,6 +78,39 @@ func (c *Client) Log(limit int, filter string) ([]Commit, error) {
 	return commits, nil
 }
 
+// RecentHeadCommits returns up to limit recent commits reachable from HEAD,
+// preferring non-merge commits so commit style inference reflects normal commits.
+func (c *Client) RecentHeadCommits(limit int) ([]Commit, error) {
+	if limit <= 0 {
+		limit = 15
+	}
+	const format = "%x1e%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%ar%x1f%D%x1f%s%x1f%b"
+	for _, noMerges := range []bool{true, false} {
+		args := []string{
+			"log",
+			"-n", strconv.Itoa(limit),
+		}
+		if noMerges {
+			args = append(args, "--no-merges")
+		}
+		args = append(args, "--format="+format, "HEAD")
+		out, err := c.run(args...)
+		if err != nil {
+			if strings.Contains(err.Error(), "does not have any commits yet") ||
+				strings.Contains(err.Error(), "bad default revision") ||
+				strings.Contains(err.Error(), "unknown revision") {
+				return []Commit{}, nil
+			}
+			return nil, err
+		}
+		commits := parseLogOutput(out)
+		if len(commits) > 0 || !noMerges {
+			return commits, nil
+		}
+	}
+	return []Commit{}, nil
+}
+
 func (c *Client) revListSet(args ...string) map[string]bool {
 	out, err := c.run(args...)
 	if err != nil {

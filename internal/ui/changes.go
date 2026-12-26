@@ -71,6 +71,8 @@ type changesState struct {
 	ClearBtnW       int
 	LastClickIdx    int
 	LastClickTime   time.Time
+	Selected        map[string]bool
+	SelectionAnchor int
 	Dirty           bool
 	lastStatusCount int
 	lastActiveTab   int
@@ -88,11 +90,12 @@ func newChangesState() changesState {
 	body.SetHeight(4)
 
 	return changesState{
-		Subject:       subj,
-		Body:          body,
-		Expanded:      make(map[string]bool),
-		Dirty:         true,
-		lastActiveTab: -1,
+		Subject:         subj,
+		Body:            body,
+		Expanded:        make(map[string]bool),
+		SelectionAnchor: -1,
+		Dirty:           true,
+		lastActiveTab:   -1,
 	}
 }
 
@@ -105,6 +108,9 @@ func (m *App) rebuildChangeRows() {
 		m.changesView.lastStatusCount == len(m.statusFiles) &&
 		m.changesView.lastActiveTab == m.changesView.ActiveTab {
 		return
+	}
+	if m.changesView.lastActiveTab != m.changesView.ActiveTab {
+		m.clearChangeSelection()
 	}
 	var unstaged []git.FileChange
 	var staged []git.FileChange
@@ -139,8 +145,26 @@ func (m *App) rebuildChangeRows() {
 	m.changesView.lastActiveTab = m.changesView.ActiveTab
 	if len(rows) == 0 {
 		m.changesView.Cursor = 0
+		m.clearChangeSelection()
 	} else {
 		m.changesView.Cursor = clamp(m.changesView.Cursor, 0, len(rows)-1)
+		if m.changesView.SelectionAnchor >= len(rows) {
+			m.changesView.SelectionAnchor = len(rows) - 1
+		}
+		if len(m.changesView.Selected) > 0 {
+			valid := make(map[string]bool, len(rows))
+			for _, r := range rows {
+				valid[changeRowKey(r)] = true
+			}
+			for k := range m.changesView.Selected {
+				if !valid[k] {
+					delete(m.changesView.Selected, k)
+				}
+			}
+			if len(m.changesView.Selected) == 0 {
+				m.changesView.Selected = nil
+			}
+		}
 	}
 }
 
@@ -304,6 +328,58 @@ func (m *App) workingDiffFilesOrdered(staged bool) []string {
 	return out
 }
 
+func changeRowKey(r changeRow) string {
+	if r.IsDir {
+		return "dir:" + r.FullPath
+	}
+	return "file:" + r.File.Path
+}
+
+func (m *App) clearChangeSelection() {
+	m.changesView.Selected = nil
+	m.changesView.SelectionAnchor = -1
+}
+
+func (m *App) selectChangeRange(anchor, target int) {
+	if len(m.changesView.Rows) == 0 {
+		m.clearChangeSelection()
+		return
+	}
+	a := clamp(anchor, 0, len(m.changesView.Rows)-1)
+	b := clamp(target, 0, len(m.changesView.Rows)-1)
+	lo, hi := min(a, b), max(a, b)
+	sel := make(map[string]bool, hi-lo+1)
+	for i := lo; i <= hi; i++ {
+		sel[changeRowKey(m.changesView.Rows[i])] = true
+	}
+	m.changesView.Selected = sel
+	m.changesView.SelectionAnchor = a
+	m.changesView.Cursor = b
+}
+
+func (m *App) toggleChangeSelection(idx, prevCursor int) {
+	if idx < 0 || idx >= len(m.changesView.Rows) {
+		return
+	}
+	if m.changesView.Selected == nil {
+		m.changesView.Selected = make(map[string]bool)
+		if prevCursor >= 0 && prevCursor < len(m.changesView.Rows) && prevCursor != idx {
+			m.changesView.Selected[changeRowKey(m.changesView.Rows[prevCursor])] = true
+		}
+	}
+	k := changeRowKey(m.changesView.Rows[idx])
+	if m.changesView.Selected[k] {
+		delete(m.changesView.Selected, k)
+		if len(m.changesView.Selected) == 0 {
+			m.changesView.Selected = nil
+		}
+	} else {
+		m.changesView.Selected[k] = true
+	}
+	m.changesView.SelectionAnchor = idx
+	m.changesView.Cursor = idx
+}
+
 func (m *App) selectedChangeEntry() *changeRow {
 	if len(m.changesView.Rows) == 0 {
 		return nil
@@ -313,19 +389,166 @@ func (m *App) selectedChangeEntry() *changeRow {
 	return &r
 }
 
-func (m *App) filesInChangeFolder(folderPath string, staged bool) []string {
+func (m *App) changeFilesInFolder(folderPath string, staged bool) []git.FileChange {
 	prefix := strings.TrimSuffix(filepath.ToSlash(folderPath), "/") + "/"
-	var paths []string
+	var files []git.FileChange
 	for _, f := range m.statusFiles {
 		matchTab := (staged && f.Staged) || (!staged && (f.Unstaged || f.Untracked))
 		if !matchTab {
 			continue
 		}
 		if strings.HasPrefix(filepath.ToSlash(f.Path), prefix) {
+			files = append(files, f)
+		}
+	}
+	return files
+}
+
+func (m *App) filesInChangeFolder(folderPath string, staged bool) []string {
+	files := m.changeFilesInFolder(folderPath, staged)
+	paths := make([]string, 0, len(files))
+	for _, f := range files {
+		paths = append(paths, f.Path)
+	}
+	return paths
+}
+
+func pathsFromChangeFiles(files []git.FileChange) []string {
+	paths := make([]string, 0, len(files))
+	for _, f := range files {
+		if f.Path != "" {
 			paths = append(paths, f.Path)
 		}
 	}
 	return paths
+}
+
+func (m *App) selectedChangeTargets() (files []git.FileChange, staged bool) {
+	staged = m.changesView.ActiveTab == 1
+	if len(m.changesView.Rows) == 0 {
+		return nil, staged
+	}
+	seen := make(map[string]bool)
+	addFile := func(f git.FileChange) {
+		if f.Path == "" || seen[f.Path] {
+			return
+		}
+		seen[f.Path] = true
+		files = append(files, f)
+	}
+	if len(m.changesView.Selected) > 0 {
+		for _, r := range m.changesView.Rows {
+			if !m.changesView.Selected[changeRowKey(r)] {
+				continue
+			}
+			if r.IsDir {
+				for _, f := range m.changeFilesInFolder(r.FullPath, r.Staged) {
+					addFile(f)
+				}
+			} else {
+				addFile(r.File)
+			}
+		}
+		return files, staged
+	}
+	if entry := m.selectedChangeEntry(); entry != nil {
+		if entry.IsDir {
+			for _, f := range m.changeFilesInFolder(entry.FullPath, entry.Staged) {
+				addFile(f)
+			}
+		} else {
+			addFile(entry.File)
+		}
+	}
+	return files, staged
+}
+
+func (m *App) changesBatchContextLabel(kind string, count int) string {
+	switch m.tr.Lang {
+	case "ko":
+		switch kind {
+		case "stage_folder":
+			return fmt.Sprintf("폴더 스테이지 (%d)", count)
+		case "unstage_folder":
+			return fmt.Sprintf("폴더 스테이지 해제 (%d)", count)
+		case "discard_folder":
+			return fmt.Sprintf("폴더 변경사항 되돌리기 (%d)", count)
+		case "stage_selected":
+			return fmt.Sprintf("선택 항목 스테이지 (%d)", count)
+		case "unstage_selected":
+			return fmt.Sprintf("선택 항목 스테이지 해제 (%d)", count)
+		case "discard_selected":
+			return fmt.Sprintf("선택 항목 되돌리기 (%d)", count)
+		}
+	case "ja":
+		switch kind {
+		case "stage_folder":
+			return fmt.Sprintf("フォルダをステージ (%d)", count)
+		case "unstage_folder":
+			return fmt.Sprintf("フォルダをステージ解除 (%d)", count)
+		case "discard_folder":
+			return fmt.Sprintf("フォルダの変更を破棄 (%d)", count)
+		case "stage_selected":
+			return fmt.Sprintf("選択項目をステージ (%d)", count)
+		case "unstage_selected":
+			return fmt.Sprintf("選択項目をステージ解除 (%d)", count)
+		case "discard_selected":
+			return fmt.Sprintf("選択項目の変更を破棄 (%d)", count)
+		}
+	case "zh-CN":
+		switch kind {
+		case "stage_folder":
+			return fmt.Sprintf("暂存文件夹 (%d)", count)
+		case "unstage_folder":
+			return fmt.Sprintf("取消暂存文件夹 (%d)", count)
+		case "discard_folder":
+			return fmt.Sprintf("放弃文件夹更改 (%d)", count)
+		case "stage_selected":
+			return fmt.Sprintf("暂存所选 (%d)", count)
+		case "unstage_selected":
+			return fmt.Sprintf("取消暂存所选 (%d)", count)
+		case "discard_selected":
+			return fmt.Sprintf("放弃所选更改 (%d)", count)
+		}
+	}
+	switch kind {
+	case "stage_folder":
+		return fmt.Sprintf("Stage Folder (%d)", count)
+	case "unstage_folder":
+		return fmt.Sprintf("Unstage Folder (%d)", count)
+	case "discard_folder":
+		return fmt.Sprintf("Discard Folder Changes (%d)", count)
+	case "stage_selected":
+		return fmt.Sprintf("Stage Selected (%d)", count)
+	case "unstage_selected":
+		return fmt.Sprintf("Unstage Selected (%d)", count)
+	case "discard_selected":
+		return fmt.Sprintf("Discard Selected (%d)", count)
+	default:
+		return kind
+	}
+}
+
+func (m *App) discardFilesSummary(files []git.FileChange, folderPath string) string {
+	if folderPath != "" {
+		return fmt.Sprintf("%s/ (%d)", strings.TrimSuffix(folderPath, "/"), len(files))
+	}
+	if len(files) == 1 {
+		return files[0].Path
+	}
+	maxShow := min(3, len(files))
+	lines := make([]string, 0, maxShow+1)
+	for i := 0; i < maxShow; i++ {
+		lines = append(lines, files[i].Path)
+	}
+	if len(files) > maxShow {
+		if m.tr.Lang == "ko" {
+			lines = append(lines, fmt.Sprintf("...외 %d개 파일", len(files)-maxShow))
+		} else {
+			lines = append(lines, fmt.Sprintf("...and %d more files", len(files)-maxShow))
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (m *App) selectedChangeRow() *changeRow {
@@ -503,7 +726,9 @@ func (m *App) renderChangeFileList(width, height int) []string {
 			continue
 		}
 		row := rows[idx]
-		isSel := idx == m.changesView.Cursor
+		isCursor := idx == m.changesView.Cursor
+		isMultiSel := len(m.changesView.Selected) > 0 && m.changesView.Selected[changeRowKey(row)]
+		isSel := isCursor || isMultiSel
 		bg := ColorBg
 		fg := ColorText
 		if isSel {
@@ -556,7 +781,7 @@ func (m *App) renderChangeFileList(width, height int) []string {
 			displayName = row.File.Path
 		}
 		pathAvail := max(4, contentW-lipgloss.Width(prefix)-lipgloss.Width(badge)-1)
-		pathStr := rowStyle(fg, bg, isSel).Render(padRight(displayName, pathAvail))
+		pathStr := rowStyle(fg, bg, isSel).Bold(isCursor && len(m.changesView.Selected) > 1).Render(padRight(displayName, pathAvail))
 		lines = append(lines, padRowRight(prefix+badge+space+pathStr, contentW, bg, isSel)+sb[i]+sbGap)
 	}
 

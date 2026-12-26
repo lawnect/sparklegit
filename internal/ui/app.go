@@ -1064,6 +1064,16 @@ func syncAppBackgroundCmd(t Theme) tea.Cmd {
 	}
 }
 
+func enableShiftMouseCmd() tea.Cmd {
+	if testing.Testing() {
+		return nil
+	}
+	return func() tea.Msg {
+		_, _ = io.WriteString(os.Stdout, "\x1b[>1s")
+		return nil
+	}
+}
+
 // Init kicks off initial repository load, workspace repo discovery, and spinner tick.
 func (m *App) Init() tea.Cmd {
 	m.trackEvent("app_open", map[string]any{
@@ -1075,6 +1085,7 @@ func (m *App) Init() tea.Cmd {
 		m.spinner.Tick,
 		m.windowTitleCmd(),
 		syncAppBackgroundCmd(m.theme),
+		enableShiftMouseCmd(),
 		m.loadNearbyReposCmd(),
 	}
 	if m.cfg.IsAutoUpdateCheckEnabled() {
@@ -2123,8 +2134,25 @@ func (m *App) updateCore(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.statusErr = ""
-		m.changesView.Subject.SetValue(msg.subject)
-		m.changesView.Body.SetValue(msg.body)
+		existingSubj := strings.TrimSpace(m.changesView.Subject.Value())
+		if existingSubj == "" {
+			m.changesView.Subject.SetValue(msg.subject)
+			m.changesView.Body.SetValue(msg.body)
+		} else {
+			bodyOut := strings.TrimSpace(msg.body)
+			if bodyOut == "" {
+				trimmedSubj := strings.TrimSpace(msg.subject)
+				if strings.HasPrefix(trimmedSubj, "- ") || strings.HasPrefix(trimmedSubj, "* ") {
+					bodyOut = trimmedSubj
+				}
+			}
+			if bodyOut != "" {
+				m.changesView.Body.SetValue(msg.body)
+				if strings.TrimSpace(msg.body) == "" {
+					m.changesView.Body.SetValue(bodyOut)
+				}
+			}
+		}
 		m.statusMsg = fmt.Sprintf(m.tr.StatusAIGenerated, msg.agent)
 		if m.activeView == ViewLocalChanges && m.focus == FocusDetail && m.modal.Kind == ModalNone {
 			if m.changesView.SubFocus == changesFocusBody {
@@ -3643,12 +3671,42 @@ func (m *App) handleMainKey(key string) (tea.Model, tea.Cmd) {
 		case "up", "k":
 			m.changesView.Cursor = clamp(m.changesView.Cursor-1, 0, max(0, len(m.changesView.Rows)-1))
 			m.changesView.SnapToCursor = true
+			m.clearChangeSelection()
+			m.changesView.SelectionAnchor = m.changesView.Cursor
 		case "down", "j":
 			m.changesView.Cursor = clamp(m.changesView.Cursor+1, 0, max(0, len(m.changesView.Rows)-1))
 			m.changesView.SnapToCursor = true
+			m.clearChangeSelection()
+			m.changesView.SelectionAnchor = m.changesView.Cursor
+		case "shift+up":
+			if len(m.changesView.Rows) > 0 {
+				anchor := m.changesView.SelectionAnchor
+				if anchor < 0 || anchor >= len(m.changesView.Rows) {
+					anchor = clamp(prev, 0, len(m.changesView.Rows)-1)
+				}
+				next := clamp(prev-1, 0, len(m.changesView.Rows)-1)
+				m.selectChangeRange(anchor, next)
+				m.changesView.SnapToCursor = true
+			}
+		case "shift+down":
+			if len(m.changesView.Rows) > 0 {
+				anchor := m.changesView.SelectionAnchor
+				if anchor < 0 || anchor >= len(m.changesView.Rows) {
+					anchor = clamp(prev, 0, len(m.changesView.Rows)-1)
+				}
+				next := clamp(prev+1, 0, len(m.changesView.Rows)-1)
+				m.selectChangeRange(anchor, next)
+				m.changesView.SnapToCursor = true
+			}
+		case "esc":
+			if len(m.changesView.Selected) > 0 {
+				m.clearChangeSelection()
+				return m, nil
+			}
 		case "enter":
 			if entry := m.selectedChangeEntry(); entry != nil {
 				if entry.IsDir {
+					m.clearChangeSelection()
 					if m.changesView.Expanded == nil {
 						m.changesView.Expanded = make(map[string]bool)
 					}
@@ -3672,37 +3730,98 @@ func (m *App) handleMainKey(key string) (tea.Model, tea.Cmd) {
 		case "alt+g":
 			return m, m.triggerAIGenerateCommit()
 		case " ":
-			if entry := m.selectedChangeEntry(); entry != nil && m.gitClient != nil {
-				if entry.IsDir {
-					paths := m.filesInChangeFolder(entry.FullPath, entry.Staged)
-					return m, m.stageFolderFilesCmd(paths, entry.Staged)
+			if m.gitClient != nil {
+				if len(m.changesView.Selected) > 0 {
+					files, staged := m.selectedChangeTargets()
+					m.clearChangeSelection()
+					if len(files) > 0 {
+						return m, m.stageFolderFilesCmd(pathsFromChangeFiles(files), staged)
+					}
+					return m, nil
 				}
-				if entry.Staged {
-					return m, m.unstageFileCmd(entry.File.Path)
+				if entry := m.selectedChangeEntry(); entry != nil {
+					if entry.IsDir {
+						paths := m.filesInChangeFolder(entry.FullPath, entry.Staged)
+						return m, m.stageFolderFilesCmd(paths, entry.Staged)
+					}
+					if entry.Staged {
+						return m, m.unstageFileCmd(entry.File.Path)
+					}
+					return m, m.stageFileCmd(entry.File.Path)
 				}
-				return m, m.stageFileCmd(entry.File.Path)
 			}
 		case "a":
 			if m.gitClient != nil {
+				m.clearChangeSelection()
 				return m, m.stageAllCmd()
 			}
 		case "u":
 			if m.gitClient != nil {
+				m.clearChangeSelection()
 				return m, m.unstageAllCmd()
 			}
 		case "d":
-			if row := m.selectedChangeRow(); row != nil && !row.Staged && m.gitClient != nil {
-				m.openConfirm(
-					m.tr.ConfirmDiscardTitle,
-					fmt.Sprintf(m.tr.ConfirmDiscardMsg, row.File.Path),
-					true,
-					"discard_file",
-					row.File.Path,
-					"",
-					row.File.Untracked,
-					0,
-				)
-				return m, nil
+			if m.gitClient != nil {
+				if len(m.changesView.Selected) > 0 {
+					files, staged := m.selectedChangeTargets()
+					if !staged && len(files) > 0 {
+						if len(files) == 1 {
+							m.openConfirm(
+								m.tr.ConfirmDiscardTitle,
+								fmt.Sprintf(m.tr.ConfirmDiscardMsg, files[0].Path),
+								true,
+								"discard_file",
+								files[0].Path,
+								"",
+								files[0].Untracked,
+								0,
+							)
+							return m, nil
+						}
+						m.openConfirm(
+							m.tr.ConfirmDiscardTitle,
+							fmt.Sprintf(m.tr.ConfirmDiscardMsg, m.discardFilesSummary(files, "")),
+							true,
+							"discard_files",
+							"",
+							"",
+							false,
+							0,
+						)
+						m.modal.Confirm.DiscardFiles = append([]git.FileChange(nil), files...)
+						return m, nil
+					}
+				} else if entry := m.selectedChangeEntry(); entry != nil && !entry.Staged {
+					if entry.IsDir {
+						files := m.changeFilesInFolder(entry.FullPath, false)
+						if len(files) > 0 {
+							m.openConfirm(
+								m.tr.ConfirmDiscardTitle,
+								fmt.Sprintf(m.tr.ConfirmDiscardMsg, m.discardFilesSummary(files, entry.FullPath)),
+								true,
+								"discard_files",
+								entry.FullPath,
+								"",
+								false,
+								0,
+							)
+							m.modal.Confirm.DiscardFiles = append([]git.FileChange(nil), files...)
+							return m, nil
+						}
+					} else {
+						m.openConfirm(
+							m.tr.ConfirmDiscardTitle,
+							fmt.Sprintf(m.tr.ConfirmDiscardMsg, entry.File.Path),
+							true,
+							"discard_file",
+							entry.File.Path,
+							"",
+							entry.File.Untracked,
+							0,
+						)
+						return m, nil
+					}
+				}
 			}
 		}
 		if m.changesView.Cursor != prev {
@@ -6289,7 +6408,15 @@ func (m *App) executeConfirmedAction() tea.Cmd {
 			return nil
 		}
 		m.busy = true
+		m.clearChangeSelection()
 		return m.discardFileCmd(c.Payload, c.Flag)
+	case "discard_files":
+		if m.gitClient == nil || len(c.DiscardFiles) == 0 {
+			return nil
+		}
+		m.busy = true
+		m.clearChangeSelection()
+		return m.discardFilesCmd(c.DiscardFiles)
 	case "delete_branch":
 		if m.gitClient == nil {
 			return nil
@@ -7199,6 +7326,31 @@ func (m *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				m.changesView.Body.Blur()
 				idx := m.changesView.Offset + innerY
 				if idx >= 0 && idx < len(m.changesView.Rows) {
+					prevCursor := m.changesView.Cursor
+					if msg.Shift {
+						anchor := m.changesView.SelectionAnchor
+						if anchor < 0 || anchor >= len(m.changesView.Rows) {
+							anchor = clamp(prevCursor, 0, len(m.changesView.Rows)-1)
+						}
+						m.selectChangeRange(anchor, idx)
+						m.changesView.LastClickIdx = idx
+						m.changesView.LastClickTime = time.Time{}
+						if r := m.selectedChangeEntry(); r != nil && !r.IsDir {
+							return m, m.loadWorkingDiffCmd(r.File.Path, r.Staged)
+						}
+						return m, nil
+					}
+					if msg.Ctrl {
+						m.toggleChangeSelection(idx, prevCursor)
+						m.changesView.LastClickIdx = idx
+						m.changesView.LastClickTime = time.Time{}
+						if r := m.selectedChangeEntry(); r != nil && !r.IsDir {
+							return m, m.loadWorkingDiffCmd(r.File.Path, r.Staged)
+						}
+						return m, nil
+					}
+					m.clearChangeSelection()
+					m.changesView.SelectionAnchor = idx
 					now := time.Now()
 					isDouble := idx == m.changesView.LastClickIdx && now.Sub(m.changesView.LastClickTime) <= 450*time.Millisecond
 					m.changesView.LastClickIdx = idx
@@ -8395,9 +8547,79 @@ func (m *App) handleRightClick(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			innerY := relY - 2
 			leftW, _ := m.changesSplitWidths(mainW)
 			if innerY >= 0 && innerX < leftW {
+				m.rebuildChangeRows()
 				idx := m.changesView.Offset + innerY
 				if idx >= 0 && idx < len(m.changesView.Rows) {
+					clicked := m.changesView.Rows[idx]
+					inMultiSel := len(m.changesView.Selected) > 1 && m.changesView.Selected[changeRowKey(clicked)]
+					if inMultiSel {
+						m.changesView.Cursor = idx
+						files, staged := m.selectedChangeTargets()
+						if len(files) > 0 {
+							var items []contextMenuItem
+							if staged {
+								items = append(items, contextMenuItem{
+									Label:  m.changesBatchContextLabel("unstage_selected", len(files)),
+									Action: "unstage_files",
+									Files:  files,
+								})
+							} else {
+								items = append(items,
+									contextMenuItem{
+										Label:  m.changesBatchContextLabel("stage_selected", len(files)),
+										Action: "stage_files",
+										Files:  files,
+									},
+									contextMenuItem{
+										Label:  m.changesBatchContextLabel("discard_selected", len(files)),
+										Danger: true,
+										Action: "discard_files",
+										Files:  files,
+									},
+								)
+							}
+							m.openContextMenu(msg.X, msg.Y, items)
+							if !clicked.IsDir {
+								return m, m.loadWorkingDiffCmd(clicked.File.Path, clicked.Staged)
+							}
+						}
+						return m, nil
+					}
+					m.clearChangeSelection()
 					m.changesView.Cursor = idx
+					m.changesView.SelectionAnchor = idx
+					if clicked.IsDir {
+						files := m.changeFilesInFolder(clicked.FullPath, clicked.Staged)
+						if len(files) > 0 {
+							var items []contextMenuItem
+							if clicked.Staged {
+								items = append(items, contextMenuItem{
+									Label:   m.changesBatchContextLabel("unstage_folder", len(files)),
+									Action:  "unstage_files",
+									Payload: clicked.FullPath,
+									Files:   files,
+								})
+							} else {
+								items = append(items,
+									contextMenuItem{
+										Label:   m.changesBatchContextLabel("stage_folder", len(files)),
+										Action:  "stage_files",
+										Payload: clicked.FullPath,
+										Files:   files,
+									},
+									contextMenuItem{
+										Label:   m.changesBatchContextLabel("discard_folder", len(files)),
+										Danger:  true,
+										Action:  "discard_files",
+										Payload: clicked.FullPath,
+										Files:   files,
+									},
+								)
+							}
+							m.openContextMenu(msg.X, msg.Y, items)
+						}
+						return m, nil
+					}
 					if r := m.selectedChangeRow(); r != nil {
 						var items []contextMenuItem
 						if r.Staged {
@@ -9898,6 +10120,7 @@ func (m *App) resetRepoState() {
 	m.changesView.Offset = 0
 	m.changesView.Rows = nil
 	m.changesView.Expanded = make(map[string]bool)
+	m.clearChangeSelection()
 	m.invalidateChangeRows()
 	m.changesView.SubFocus = changesFocusFiles
 	m.changesView.Subject.SetValue("")
@@ -10176,6 +10399,108 @@ func (m *App) triggerAIGenerateCommit() tea.Cmd {
 	return m.generateAICommitMsgCmd()
 }
 
+func buildAICommitPromptInputs(client *git.Client, statusFiles []git.FileChange) (statusSummary, diffText string) {
+	hasStaged := false
+	for _, f := range statusFiles {
+		if f.Staged {
+			hasStaged = true
+			break
+		}
+	}
+
+	var statusLines []string
+	var diffParts []string
+	for _, f := range statusFiles {
+		if hasStaged && !f.Staged {
+			continue
+		}
+		if !hasStaged && f.Staged {
+			continue
+		}
+		st := f.WorkStatus
+		prefix := "U"
+		if f.Staged {
+			st = f.IndexStatus
+			prefix = "S"
+		} else if f.Untracked {
+			st = "?"
+		}
+		statusLines = append(statusLines, fmt.Sprintf("%s %s %s", prefix, st, f.Path))
+		if client != nil {
+			d, derr := client.WorkingDiff(f.Path, f.Staged)
+			if derr == nil && strings.TrimSpace(d) != "" {
+				diffParts = append(diffParts, d)
+			}
+		}
+	}
+	statusSummary = strings.Join(statusLines, "\n")
+	diffText = strings.Join(diffParts, "\n")
+	if strings.TrimSpace(diffText) == "" {
+		diffText = statusSummary
+	}
+	return statusSummary, diffText
+}
+
+func formatRecentCommitSamples(commits []git.Commit) string {
+	if len(commits) == 0 {
+		return ""
+	}
+	const maxSamples = 10
+	selected := make([]git.Commit, 0, maxSamples)
+	for _, c := range commits {
+		subj := strings.TrimSpace(c.Subject)
+		if subj == "" {
+			continue
+		}
+		if len(c.Parents) > 1 || strings.HasPrefix(subj, "Merge ") {
+			continue
+		}
+		selected = append(selected, c)
+		if len(selected) >= maxSamples {
+			break
+		}
+	}
+	if len(selected) == 0 {
+		for _, c := range commits {
+			if strings.TrimSpace(c.Subject) == "" {
+				continue
+			}
+			selected = append(selected, c)
+			if len(selected) >= maxSamples {
+				break
+			}
+		}
+	}
+	if len(selected) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	for i, c := range selected {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "%d. %s", i+1, strings.TrimSpace(c.Subject))
+		body := strings.ReplaceAll(strings.TrimSpace(c.Body), "\r\n", "\n")
+		if body != "" {
+			bodyCount := 0
+			for _, rawLine := range strings.Split(body, "\n") {
+				ln := strings.TrimRight(rawLine, " \t")
+				if strings.TrimSpace(ln) == "" {
+					continue
+				}
+				b.WriteString("\n   ")
+				b.WriteString(ln)
+				bodyCount++
+				if bodyCount >= 4 {
+					break
+				}
+			}
+		}
+	}
+	return b.String()
+}
+
 func (m *App) generateAICommitMsgCmd() tea.Cmd {
 	client := m.gitClient
 	if client == nil {
@@ -10193,13 +10518,10 @@ func (m *App) generateAICommitMsgCmd() tea.Cmd {
 		modelSetting = strings.TrimSpace(m.cfg.AIModel)
 	}
 	statusFiles := append([]git.FileChange(nil), m.statusFiles...)
-	var recentLines []string
-	for i := 0; i < len(m.commits) && i < 5; i++ {
-		if subj := strings.TrimSpace(m.commits[i].Subject); subj != "" {
-			recentLines = append(recentLines, subj)
-		}
-	}
-	recentLog := strings.Join(recentLines, "\n")
+	draftSubject := strings.TrimSpace(m.changesView.Subject.Value())
+	draftBody := strings.TrimSpace(m.changesView.Body.Value())
+	fallbackN := min(len(m.commits), 20)
+	fallbackCommits := append([]git.Commit(nil), m.commits[:fallbackN]...)
 	lang := m.lang
 
 	return func() tea.Msg {
@@ -10208,45 +10530,24 @@ func (m *App) generateAICommitMsgCmd() tea.Cmd {
 			return aiCommitMsgLoadedMsg{repoPath: repoPath, gen: gen, err: err}
 		}
 
-		var statusLines []string
-		hasStaged := false
-		for _, f := range statusFiles {
-			if f.Staged {
-				hasStaged = true
-			}
-			st := f.WorkStatus
-			if f.Staged {
-				st = f.IndexStatus
-			} else if f.Untracked {
-				st = "?"
-			}
-			prefix := "U"
-			if f.Staged {
-				prefix = "S"
-			}
-			statusLines = append(statusLines, fmt.Sprintf("%s %s %s", prefix, st, f.Path))
+		statusSummary, diffText := buildAICommitPromptInputs(client, statusFiles)
+		recentCommits, logErr := client.RecentHeadCommits(15)
+		if logErr != nil || len(recentCommits) == 0 {
+			recentCommits = fallbackCommits
 		}
-		statusSummary := strings.Join(statusLines, "\n")
+		recentLog := formatRecentCommitSamples(recentCommits)
 
-		var diffParts []string
-		for _, f := range statusFiles {
-			if hasStaged && !f.Staged {
-				continue
-			}
-			if !hasStaged && f.Staged {
-				continue
-			}
-			d, derr := client.WorkingDiff(f.Path, f.Staged)
-			if derr == nil && strings.TrimSpace(d) != "" {
-				diffParts = append(diffParts, d)
-			}
-		}
-		diffText := strings.Join(diffParts, "\n")
-		if strings.TrimSpace(diffText) == "" {
-			diffText = statusSummary
-		}
-
-		subject, body, err := ai.GenerateCommitMessage(context.Background(), agentSetting, modelSetting, repoPath, diffText, statusSummary, recentLog, lang)
+		subject, body, err := ai.GenerateCommitMessageWithOptions(context.Background(), ai.CommitMessageOptions{
+			AgentSetting:  agentSetting,
+			Model:         modelSetting,
+			RepoPath:      repoPath,
+			Diff:          diffText,
+			StatusSummary: statusSummary,
+			RecentLog:     recentLog,
+			DraftSubject:  draftSubject,
+			DraftBody:     draftBody,
+			Lang:          lang,
+		})
 		return aiCommitMsgLoadedMsg{
 			repoPath: repoPath,
 			gen:      gen,
@@ -12081,20 +12382,18 @@ func (m *App) stageFolderFilesCmd(paths []string, unstage bool) tea.Cmd {
 	repoPath := client.RepoPath
 	list := append([]string(nil), paths...)
 	return func() tea.Msg {
-		for _, p := range list {
-			var err error
+		var err error
+		if unstage {
+			err = client.UnstageFiles(list)
+		} else {
+			err = client.StageFiles(list)
+		}
+		if err != nil {
+			act := "Stage"
 			if unstage {
-				err = client.UnstageFile(p)
-			} else {
-				err = client.StageFile(p)
+				act = "Unstage"
 			}
-			if err != nil {
-				act := "Stage"
-				if unstage {
-					act = "Unstage"
-				}
-				return gitOpDoneMsg{repoPath: repoPath, action: act, err: err, reload: true}
-			}
+			return gitOpDoneMsg{repoPath: repoPath, action: act, err: err, reload: true}
 		}
 		if unstage {
 			return gitOpDoneMsg{repoPath: repoPath, action: "Unstage", message: fmt.Sprintf("Unstaged %d files", len(list)), reload: true}
@@ -12136,6 +12435,23 @@ func (m *App) discardFileCmd(path string, untracked bool) tea.Cmd {
 	return func() tea.Msg {
 		err := client.DiscardFile(path, untracked)
 		return gitOpDoneMsg{repoPath: repoPath, action: "Discard", message: "Discarded " + path, err: err, reload: true}
+	}
+}
+
+func (m *App) discardFilesCmd(files []git.FileChange) tea.Cmd {
+	client := m.gitClient
+	if client == nil || len(files) == 0 {
+		return nil
+	}
+	repoPath := client.RepoPath
+	list := append([]git.FileChange(nil), files...)
+	return func() tea.Msg {
+		for _, f := range list {
+			if err := client.DiscardFile(f.Path, f.Untracked); err != nil {
+				return gitOpDoneMsg{repoPath: repoPath, action: "Discard", err: err, reload: true}
+			}
+		}
+		return gitOpDoneMsg{repoPath: repoPath, action: "Discard", message: fmt.Sprintf("Discarded %d files", len(list)), reload: true}
 	}
 }
 

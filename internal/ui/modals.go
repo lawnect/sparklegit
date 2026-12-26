@@ -1,9 +1,9 @@
 package ui
 
 import (
-	"github.com/lawnect/sparklegit/assistant/panel"
 	"context"
 	"fmt"
+	"github.com/lawnect/sparklegit/assistant/panel"
 	"os"
 	"path"
 	"path/filepath"
@@ -123,6 +123,7 @@ type confirmState struct {
 	Flag           bool
 	Index          int
 	Cursor         int // 0 = Confirm, 1 = Cancel
+	DiscardFiles   []git.FileChange
 	ConflictFiles  []git.ConflictFile
 	ConflictReturn *conflictModalSnapshot
 }

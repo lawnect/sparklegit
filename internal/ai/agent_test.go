@@ -170,6 +170,26 @@ EOF
 	}
 }
 
+func TestBuildCommitPromptIncludesDraftAndRecentStyle(t *testing.T) {
+	prompt := buildCommitPromptWithOptions(CommitMessageOptions{
+		Diff:          "diff --git a/a.go b/a.go\n+ok",
+		StatusSummary: "S M a.go",
+		RecentLog:     "1. feat(ui): sample\n   - detail",
+		DraftSubject:  "fix(ui): keep my title",
+		DraftBody:     "- existing note",
+		Lang:          "ko",
+	})
+	for _, want := range []string{
+		"User draft subject (preserve intent):\nfix(ui): keep my title",
+		"User draft body:\n- existing note",
+		"Recent commits:\n1. feat(ui): sample\n   - detail",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, prompt)
+		}
+	}
+}
+
 func TestTruncateDiffUTF8Safe(t *testing.T) {
 	// Construct a string > maxDiffBytes with multi-byte UTF-8 runes.
 	chunk := strings.Repeat("가", 5000) // 15,000 bytes

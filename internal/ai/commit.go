@@ -10,15 +10,42 @@ import (
 
 const (
 	maxStatusBytes    = 4000
-	maxRecentLogBytes = 2000
+	maxRecentLogBytes = 3500
 	maxDiffBytes      = 12000
 )
+
+// CommitMessageOptions configures AI commit message generation.
+type CommitMessageOptions struct {
+	AgentSetting  string
+	Model         string
+	RepoPath      string
+	Diff          string
+	StatusSummary string
+	RecentLog     string
+	DraftSubject  string
+	DraftBody     string
+	Lang          string
+}
 
 // GenerateCommitMessage invokes the configured local AI CLI inside repoPath to
 // generate a git commit subject and optional body from the provided git state.
 func GenerateCommitMessage(ctx context.Context, agentSetting, model, repoPath, diff, statusSummary, recentLog, lang string) (subject, body string, err error) {
-	prompt := buildCommitPrompt(diff, statusSummary, recentLog, lang)
-	agentID, raw, err := agent.RunPrompt(ctx, agentSetting, model, repoPath, prompt)
+	return GenerateCommitMessageWithOptions(ctx, CommitMessageOptions{
+		AgentSetting:  agentSetting,
+		Model:         model,
+		RepoPath:      repoPath,
+		Diff:          diff,
+		StatusSummary: statusSummary,
+		RecentLog:     recentLog,
+		Lang:          lang,
+	})
+}
+
+// GenerateCommitMessageWithOptions invokes the configured local AI CLI using full options
+// including optional user draft subject/body and recent commit samples.
+func GenerateCommitMessageWithOptions(ctx context.Context, opts CommitMessageOptions) (subject, body string, err error) {
+	prompt := buildCommitPromptWithOptions(opts)
+	agentID, raw, err := agent.RunPrompt(ctx, opts.AgentSetting, opts.Model, opts.RepoPath, prompt)
 	if err != nil {
 		return "", "", err
 	}
@@ -84,33 +111,56 @@ func ParseCommitMessage(raw string) (subject, body string) {
 }
 
 func buildCommitPrompt(diff, statusSummary, recentLog, lang string) string {
+	return buildCommitPromptWithOptions(CommitMessageOptions{
+		Diff:          diff,
+		StatusSummary: statusSummary,
+		RecentLog:     recentLog,
+		Lang:          lang,
+	})
+}
+
+func buildCommitPromptWithOptions(opts CommitMessageOptions) string {
 	var b strings.Builder
 
 	b.WriteString("Write a git commit message for the changes below.\n")
 	b.WriteString("Output ONLY the raw commit message. Do NOT include markdown code fences, quotes, preamble, or explanation.\n")
 	b.WriteString("Format:\n")
-	b.WriteString("- Line 1: concise subject (<= 72 chars, imperative mood) matching the style of the recent commits.\n")
-	b.WriteString("- Optional: one blank line followed by concise bullet points for key details.\n")
+	b.WriteString("- Line 1: concise subject (<= 72 chars) strictly matching the convention, prefix/scope format, tone, and language of the repository's recent commits.\n")
+	b.WriteString("- Optional: one blank line followed by concise bullet points for key details (match the body style of recent commits if they include bullet points).\n")
+	if strings.TrimSpace(opts.DraftSubject) != "" {
+		b.WriteString("- The user has already written a draft subject below. Respect and preserve its intent/direction (keep it on line 1 or closely aligned with it) and generate a detailed, accurate body that complements it for the changes below.\n")
+	}
 
-	if langInstr := agent.LanguageInstruction(lang); langInstr != "" {
+	if langInstr := agent.LanguageInstruction(opts.Lang); langInstr != "" {
 		b.WriteString("- ")
 		b.WriteString(langInstr)
 		b.WriteByte('\n')
 	}
 
-	if s := strings.TrimSpace(statusSummary); s != "" {
+	if ds := strings.TrimSpace(opts.DraftSubject); ds != "" {
+		b.WriteString("\nUser draft subject (preserve intent):\n")
+		b.WriteString(ds)
+		b.WriteByte('\n')
+	}
+	if db := strings.TrimSpace(opts.DraftBody); db != "" {
+		b.WriteString("\nUser draft body:\n")
+		b.WriteString(agent.TruncateText(db, maxStatusBytes, "\n... (draft truncated)"))
+		b.WriteByte('\n')
+	}
+
+	if s := strings.TrimSpace(opts.StatusSummary); s != "" {
 		b.WriteString("\nGit status:\n")
 		b.WriteString(agent.TruncateText(s, maxStatusBytes, "\n... (status truncated)"))
 		b.WriteByte('\n')
 	}
 
-	if l := strings.TrimSpace(recentLog); l != "" {
+	if l := strings.TrimSpace(opts.RecentLog); l != "" {
 		b.WriteString("\nRecent commits:\n")
 		b.WriteString(agent.TruncateText(l, maxRecentLogBytes, "\n... (log truncated)"))
 		b.WriteByte('\n')
 	}
 
-	if d := strings.TrimSpace(diff); d != "" {
+	if d := strings.TrimSpace(opts.Diff); d != "" {
 		b.WriteString("\nDiff:\n")
 		b.WriteString(truncateDiff(d, maxDiffBytes))
 		b.WriteByte('\n')
